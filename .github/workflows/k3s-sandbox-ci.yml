@@ -9,6 +9,20 @@ on:
       - 'k3s-*'
       - 'k3s/**'
   workflow_dispatch:
+    inputs:
+      build_all:
+        description: Explicitly rebuild and publish all 29 K3s images.
+        type: boolean
+        default: false
+      images:
+        description: Optional comma-separated images to rebuild, for example tasks-api,front.
+        type: string
+        required: false
+        default: ''
+      no_cache:
+        description: Ignore Docker build cache for manually selected images.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,6 +32,73 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Same incremental release rule as develop-build.yml: only affected images,
+  # diffed against the LAST SUCCESSFUL run (not merely the previous push).
+  # First use after switching from the old eight-image workflow bootstraps all 29.
+  changes:
+    name: 01 | Select affected OCI images
+    if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      matrix: ${{ steps.impact.outputs.matrix }}
+      count: ${{ steps.impact.outputs.count }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Select only images affected since last successful release
+        id: impact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_IMAGES: ${{ inputs.images || '' }}
+          BUILD_ALL: ${{ inputs.build_all || false }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/k3s-image-impact.py --validate
+          changed="$RUNNER_TEMP/k3s-changed-paths.txt"
+          : > "$changed"
+          # A failed or cancelled workflow is not a baseline. This carries
+          # image changes through retries even when an intermediate push fails.
+          baseline="$(gh api -X GET \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/k3s-sandbox-ci.yml/runs" \
+            -f branch="$GITHUB_REF_NAME" -f event=push -f status=success -F per_page=1 \
+            --jq '.workflow_runs[0].head_sha // empty')"
+          force_all=false
+          if [[ "$BUILD_ALL" == 'true' ]]; then
+            echo 'Manual full rebuild requested.'
+            force_all=true
+          elif [[ -n "$baseline" ]] && git cat-file -e "${baseline}^{commit}" 2>/dev/null \
+            && git merge-base --is-ancestor "$baseline" "$GITHUB_SHA"; then
+            # Old K3s workflow only published eight images. Its green status
+            # cannot authorize a partial catalog. Bootstrap ONCE after cutover.
+            if git cat-file -e "$baseline:scripts/ci/k3s-image-impact.py" 2>/dev/null; then
+              echo "Last successful K3s release baseline: $baseline"
+              git diff --name-only "$baseline" "$GITHUB_SHA" > "$changed"
+            else
+              echo "First complete K3s image release (old baseline: $baseline)"
+              force_all=true
+            fi
+          else
+            echo 'No usable successful K3s release baseline; initial full build required.'
+            force_all=true
+          fi
+          args=(--changed-file "$changed")
+          if [[ "$force_all" == true ]]; then args+=(--all); fi
+          if [[ -n "$REQUESTED_IMAGES" ]]; then args+=(--images "$REQUESTED_IMAGES"); fi
+          python3 scripts/ci/k3s-image-impact.py "${args[@]}" --explain
+          python3 scripts/ci/k3s-image-impact.py "${args[@]}" > "$RUNNER_TEMP/k3s-image-matrix.json"
+          echo "matrix=$(cat "$RUNNER_TEMP/k3s-image-matrix.json")" >> "$GITHUB_OUTPUT"
+          python3 - "$RUNNER_TEMP/k3s-image-matrix.json" "$GITHUB_OUTPUT" <<'PYMATRIX'
+          import json,sys
+          count=len(json.load(open(sys.argv[1]))['include'])
+          with open(sys.argv[2],'a') as output: output.write(f'count={count}\n')
+          print(f'Selected {count} of 29 images')
+          PYMATRIX
+
   k3s-manifests:
     name: 01 | Repository & Kubernetes validation
     if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
@@ -37,6 +118,8 @@ jobs:
         run: python3 scripts/ci/check-k3s-workflow-trigger.py
       - name: Validate Docker build contexts
         run: python3 scripts/ci/check-k3s-docker-context.py
+      - name: Test changed-image classification and complete OCI inventory
+        run: python3 scripts/ci/test-k3s-image-impact.py
       - name: Audit rendered K3s release and network boundaries
         run: python3 scripts/ci/check-k3s-release-boundaries.py
       - name: Validate EF migration jobs and YSQL compatibility
@@ -259,57 +342,10 @@ jobs:
         shell: bash
         run: bash scripts/ci/yugabyte-smoke.sh cleanup
 
-  docker-build-smoke:
-    name: 03 | OCI image build - ${{ matrix.name }}
-    needs: k3s-manifests
-    if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: identity-api
-            context: .
-            file: services/identity/api/Dockerfile
-          - name: education-api
-            context: .
-            file: services/education/api/Dockerfile
-          - name: content-api
-            context: services/content/api
-            file: services/content/api/Dockerfile
-          - name: tasks-api
-            context: .
-            file: services/tasks/assignment-api/Dockerfile
-          - name: solutions-api
-            context: .
-            file: services/solutions/api/Dockerfile
-          - name: execution-api
-            context: .
-            file: services/execution/api/Dockerfile
-          - name: rating-worker
-            context: .
-            file: services/solutions/rating-worker/Dockerfile
-          - name: front
-            context: apps/web
-            file: apps/web/Dockerfile
-    steps:
-      - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v3
-      - name: Build and validate runtime container
-        uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          push: false
-          platforms: linux/amd64
-          cache-from: type=gha,scope=k3s-sandbox-${{ matrix.name }}
-          cache-to: type=gha,scope=k3s-sandbox-${{ matrix.name }},mode=max
-
   publish-lab-images:
     name: 04 | GHCR release - ${{ matrix.name }}
-    needs: [k3s-manifests, dotnet-build, frontend, yugabyte-migrations, docker-build-smoke]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
+    needs: [changes, k3s-manifests, dotnet-build, frontend, yugabyte-migrations]
+    if: needs.changes.outputs.count != '0' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -317,39 +353,22 @@ jobs:
       packages: write
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: identity-api
-            context: .
-            file: services/identity/api/Dockerfile
-          - name: education-api
-            context: .
-            file: services/education/api/Dockerfile
-          - name: content-api
-            context: services/content/api
-            file: services/content/api/Dockerfile
-          - name: tasks-api
-            context: .
-            file: services/tasks/assignment-api/Dockerfile
-          - name: solutions-api
-            context: .
-            file: services/solutions/api/Dockerfile
-          - name: execution-api
-            context: .
-            file: services/execution/api/Dockerfile
-          - name: rating-worker
-            context: .
-            file: services/solutions/rating-worker/Dockerfile
-          - name: front
-            context: apps/web
-            file: apps/web/Dockerfile
+      max-parallel: 8
+      matrix: ${{ fromJson(needs.changes.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v5
       - uses: docker/setup-buildx-action@v3
       - name: Resolve isolated registry namespace
         id: owner
         shell: bash
-        run: echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          echo "owner=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_OUTPUT"
+          # Mutable per-branch tag, like develop's stable tags. Unchanged images
+          # retain their previous digest; each rebuilt image also has an SHA tag.
+          branch_tag="$(printf '%s' "$GITHUB_REF_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9_.-]+/-/g')"
+          [[ "$branch_tag" =~ ^[a-z0-9][a-z0-9_.-]*$ ]] || exit 2
+          echo "branch_tag=$branch_tag" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -361,8 +380,12 @@ jobs:
           file: ${{ matrix.file }}
           push: true
           platforms: linux/amd64
-          tags: ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/${{ matrix.name }}:${{ github.sha }}
+          tags: |
+            ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/${{ matrix.name }}:${{ github.sha }}
+            ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/${{ matrix.name }}:${{ steps.owner.outputs.branch_tag }}
           cache-from: type=gha,scope=k3s-sandbox-${{ matrix.name }}
+          cache-to: type=gha,scope=k3s-sandbox-${{ matrix.name }},mode=max,ignore-error=true
+          no-cache: ${{ inputs.no_cache == true }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -374,5 +397,7 @@ jobs:
             echo '### Published OCI artifact'
             echo '`ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/${{ matrix.name }}:${{ github.sha }}`'
             echo ''
+            echo 'Incremental K3s release: only affected images are rebuilt.'
+            echo 'Unchanged images remain available under the stable branch tag.'
             echo 'Isolated experimental image; no production deployment was triggered.'
           } >> "$GITHUB_STEP_SUMMARY"

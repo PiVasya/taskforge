@@ -37,8 +37,8 @@ def check():
     ]:
         assert (ROOT/name).is_file(), f'Missing K3s/YSQL source: {name}'
     # The GitHub graph is an explicit release gate, not a collection of independent builds.
-    release_gate = 'needs: [k3s-manifests, dotnet-build, frontend, yugabyte-migrations, docker-build-smoke]'
-    assert release_gate in text, 'Image publication must depend on source, APIs, React, YSQL and OCI builds'
+    release_gate = 'needs: [changes, k3s-manifests, dotnet-build, frontend, yugabyte-migrations]'
+    assert release_gate in text, 'Image publication must depend on source, APIs, React and YSQL gates'
     for stage in ('start', 'create', 'migrate', 'verify', 'diagnose', 'cleanup'):
         assert f'bash scripts/ci/yugabyte-smoke.sh {stage}' in text, f'Missing YSQL stage: {stage}'
     assert 'name: Upload YugabyteDB diagnostics' in text
@@ -48,7 +48,14 @@ def check():
     assert text.count('runs-on: ubuntu-24.04') == 6, 'All CI runners must use a pinned Ubuntu image'
     assert 'actions/checkout@v4' not in text and 'actions/setup-dotnet@v4' not in text
     assert 'ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/' in text
-    print('PASS: isolated branch triggers, six CI jobs, gated GHCR release, YSQL lifecycle and failure artifacts')
+    assert 'git diff --name-only "$baseline" "$GITHUB_SHA"' in text, 'Image selection must use last successful workflow run'
+    assert 'git cat-file -e "$baseline:scripts/ci/k3s-image-impact.py"' in text, 'First complete image release must bootstrap all images once'
+    assert 'python3 scripts/ci/test-k3s-image-impact.py' in text, 'Changed-image regression tests must run in CI'
+    assert 'matrix: ${{ fromJson(needs.changes.outputs.matrix) }}' in text, 'Build only affected OCI images'
+    assert "needs.changes.outputs.count != '0'" in text, 'No image changes must skip Docker builds'
+    assert '${{ matrix.name }}:${{ steps.owner.outputs.branch_tag }}' in text, 'Unchanged images need stable branch tags'
+    assert 'docker-build-smoke:' not in text, 'Do not build every changed image twice'
+    print('PASS: branch triggers, six CI jobs, incremental GHCR release, YSQL lifecycle and failure artifacts')
 
 if __name__ == '__main__':
     try: check()
