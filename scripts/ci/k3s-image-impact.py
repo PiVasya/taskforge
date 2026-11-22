@@ -51,12 +51,12 @@ IMAGES: tuple[Image, ...] = (
     Image("pascal-runner", "services/execution/runners/pascal-runner/Dockerfile", "services/execution/runners/pascal-runner", ("services/execution/runners/pascal-runner/",)),
     Image("python-runner", "services/execution/runners/python-runner/Dockerfile", "services/execution/runners/python-runner", ("services/execution/runners/python-runner/",)),
     Image("onec-runner", "services/execution/runners/onec-runner/Dockerfile", "services/execution/runners/onec-runner", ("services/execution/runners/onec-runner/",)),
-    root_dotnet("ai-api", "services/ai/api"),
+    root_dotnet("ai-api", "services/ai/api", "services/shared/Import/"),
     Image("code-analyzer", "services/analyzers/code-analyzer/Dockerfile", "services/analyzers/code-analyzer", ("services/analyzers/code-analyzer/",)),
     Image("image-analyzer", "services/analyzers/image-analyzer/Dockerfile", "services/analyzers/image-analyzer", ("services/analyzers/image-analyzer/",)),
-    root_dotnet("support-api", "services/support/api"),
+    root_dotnet("support-api", "services/support/api", "services/shared/Cluster/"),
     root_dotnet("support-bot", "services/bots/support-bot"),
-    root_dotnet("minecraft-api", "services/minecraft/api"),
+    root_dotnet("minecraft-api", "services/minecraft/api", "services/shared/Cluster/"),
     root_dotnet("files-api", "services/files/api"),
     root_dotnet("notifications-api", "services/notifications/api"),
     root_dotnet("observability-api", "services/observability/api"),
@@ -109,12 +109,35 @@ def select(changed: list[str], *, all_images: bool = False, requested: str = "")
     ]
 
 
+def selected_dotnet(selected: list[Image]) -> dict:
+    """Mirror the OCI image impact to avoid rebuilding unrelated .NET projects."""
+    projects = []
+    for image in selected:
+        docker = ROOT / image.file
+        if 'RUN dotnet publish ' not in docker.read_text(encoding='utf-8'):
+            continue
+        project_paths = sorted(docker.parent.glob('*.csproj'))
+        if len(project_paths) != 1:
+            raise ValueError(f'Expected one .NET project next to {image.file}')
+        project = project_paths[0]
+        tests = sorted(project.parent.glob('tests/**/*.csproj'))
+        if len(tests) > 1:
+            raise ValueError(f'Ambiguous test projects for {image.name}: {tests}')
+        projects.append({
+            'service': image.name,
+            'project': project.relative_to(ROOT).as_posix(),
+            'test_project': tests[0].relative_to(ROOT).as_posix() if tests else '',
+        })
+    return {'include': projects}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--all", action="store_true", help="explicit first-time bootstrap or manual full rebuild")
     parser.add_argument("--images", default="", help="optional comma-separated image names")
     parser.add_argument("--changed-file", type=Path, help="file with paths changed since last successful release")
     parser.add_argument("--validate", action="store_true", help="validate Dockerfile coverage only")
+    parser.add_argument("--dotnet", action="store_true", help="return affected .NET project/test matrix")
     parser.add_argument("--explain", action="store_true", help="human-readable selection")
     args = parser.parse_args()
     try:
@@ -127,7 +150,9 @@ def main() -> int:
         else:
             changed = sys.stdin.read().splitlines()
         affected = select(changed, all_images=args.all, requested=args.images)
-        if args.explain:
+        if args.dotnet:
+            print(json.dumps(selected_dotnet(affected), separators=(",", ":")))
+        elif args.explain:
             print(f"Changed paths: {len(changed)}; selected images: {len(affected)} / {len(IMAGES)}")
             for image in affected:
                 print(f"  {image.name}: {image.file} (context: {image.context})")

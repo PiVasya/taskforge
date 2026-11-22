@@ -48,8 +48,8 @@ function podContainer(service,options,migration){
     env:configEnv(service,migration,options),
     ...(migration?{}:{
       ports:[{name:'http',containerPort:8080}],
-      readinessProbe:{tcpSocket:{port:'http'},periodSeconds:5,timeoutSeconds:2},
-      startupProbe:{tcpSocket:{port:'http'},failureThreshold:30,periodSeconds:5},
+      readinessProbe:{httpGet:{path:'/health/ready',port:'http'},periodSeconds:5,timeoutSeconds:3},
+      startupProbe:{httpGet:{path:'/health/live',port:'http'},failureThreshold:30,periodSeconds:5,timeoutSeconds:3},
       resources:{requests:{cpu:'100m',memory:'256Mi'},limits:{memory:'1Gi'}},
     }),
     securityContext:{allowPrivilegeEscalation:false,capabilities:{drop:['ALL']}},

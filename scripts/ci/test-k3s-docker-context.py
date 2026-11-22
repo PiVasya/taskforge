@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Negative regression for cross-service C# sources missing from Docker builds."""
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / 'scripts/ci/check-k3s-docker-context.py'
+spec = importlib.util.spec_from_file_location('taskforge_k3s_docker_context', SOURCE)
+assert spec and spec.loader
+checker = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = checker
+spec.loader.exec_module(checker)
+
+
+class AllDotnetDockerContextTests(unittest.TestCase):
+    def test_every_dotnet_image_is_checked(self):
+        self.assertEqual(len(checker.project_specs(checker.load_images())), 18)
+        checker.check()
+
+    def test_missing_shared_copy_is_detectable_before_push(self):
+        for path, shared in (
+            ('services/ai/api/Dockerfile', 'services/shared/Import/PostgresImportLock.cs'),
+            ('services/support/api/Dockerfile', 'services/shared/Cluster/DistributedSignalR.cs'),
+            ('services/minecraft/api/Dockerfile', 'services/shared/Cluster/DistributedSignalR.cs'),
+        ):
+            with self.subTest(dockerfile=path), tempfile.TemporaryDirectory() as tmp:
+                original = (ROOT / path).read_text(encoding='utf-8')
+                directory = Path(shared).parent.as_posix()
+                copy = f'COPY {directory} {directory}\n'
+                self.assertIn(copy, original)
+                broken = Path(tmp) / 'Dockerfile'
+                broken.write_text(original.replace(copy, '', 1), encoding='utf-8')
+                copied = checker.published_sources(broken, ROOT)
+                self.assertNotIn(Path(shared), copied)
+                self.assertIn(Path('services') / Path(path).parts[1] / 'api' /
+                              next((ROOT / path).parent.glob('*.csproj')).name, copied)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

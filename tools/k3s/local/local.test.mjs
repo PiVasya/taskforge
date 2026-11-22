@@ -40,6 +40,11 @@ test('Core deploys six DB-owning APIs plus rating worker, front, gateway and loc
  for(const obj of m.apps.filter(x=>x.kind==='Deployment')){
   assert.equal(obj.spec.replicas,1);
   assert.equal(obj.spec.template.spec.containers[0].imagePullPolicy,'Never');
+  if(obj.metadata.name.endsWith('-api')){
+   const c=obj.spec.template.spec.containers[0];
+   assert.equal(c.readinessProbe.httpGet.path,'/health/ready');
+   assert.equal(c.startupProbe.httpGet.path,'/health/live');
+  }
  }
  assert.deepEqual(m.web.find(x=>x.metadata.name==='front').spec.template.spec.containers[0].image,`${LOCAL_IMAGE_PREFIX}/front:${LOCAL_IMAGE_TAG}`);
 });

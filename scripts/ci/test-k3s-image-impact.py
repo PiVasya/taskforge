@@ -52,9 +52,9 @@ class K3sImageImpactTests(unittest.TestCase):
         self.assertEqual(affected('services/shared/Sql/Foo.cs'),
                          {'tasks-api', 'solutions-api', 'execution-api'})
         self.assertEqual(affected('services/shared/Import/Foo.cs'),
-                         {'tasks-api', 'education-api'})
+                         {'tasks-api', 'education-api', 'ai-api'})
         self.assertEqual(affected('services/shared/Cluster/Foo.cs'),
-                         {'tasks-api', 'education-api'})
+                         {'tasks-api', 'education-api', 'support-api', 'minecraft-api'})
 
     def test_front_gateway_and_language_runners_are_isolated(self):
         self.assertEqual(affected('apps/web/src/App.jsx'), {'front'})
@@ -78,6 +78,17 @@ class K3sImageImpactTests(unittest.TestCase):
         self.assertNotIn('gateway', root_images)
         self.assertNotIn('sql-worker', root_images)
         self.assertNotIn('content-api', root_images)
+
+    def test_dotnet_matrix_reuses_image_selection_and_tests(self):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), '--dotnet'],
+            input='services/ai/api/Program.cs\nservices/solutions/api/Program.cs\napps/web/src/App.jsx',
+            text=True, capture_output=True, check=True, cwd=ROOT,
+        )
+        rows = json.loads(proc.stdout)['include']
+        self.assertEqual({row['service'] for row in rows}, {'ai-api', 'solutions-api'})
+        self.assertTrue(all(row['test_project'].endswith('.csproj') for row in rows))
+        self.assertEqual(len(affected(extra=('--all',))), 29)
 
     def test_manual_subset(self):
         self.assertEqual(affected(extra=('--images', 'front,sql-worker')),

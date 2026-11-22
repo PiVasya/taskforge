@@ -17,7 +17,13 @@ builder.Services.Configure<S3Options>(builder.Configuration.GetSection("S3"));
 builder.Services.Configure<TaskForgeOptions>(builder.Configuration.GetSection("TaskForge"));
 
 builder.Services.AddDbContext<TelegramQuizDbContext>(options =>
-    options.UseNpgsql(builder.Configuration.GetConnectionString("TelegramQuizDb")));
+{
+    options.UseNpgsql(builder.Configuration.GetConnectionString("TelegramQuizDb"));
+    if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
+        builder.Configuration.GetValue("Database:MigrationJobOnly", false))
+        options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
+            TaskForge.Yugabyte.SingleJobYugabyteHistoryRepository>();
+});
 
 builder.Services.AddHttpClient<TaskForgeApiClient>();
 

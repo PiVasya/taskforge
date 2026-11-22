@@ -33,7 +33,14 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddTaskForgeSignalR(builder.Configuration, "support-api");
 builder.Services.AddHttpClient();
-builder.Services.AddDbContext<SupportDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+builder.Services.AddDbContext<SupportDbContext>(options =>
+{
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
+        builder.Configuration.GetValue("Database:MigrationJobOnly", false))
+        options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
+            TaskForge.Yugabyte.SingleJobYugabyteHistoryRepository>();
+});
 var app = builder.Build();
 
 // Explicit, opt-in protection for the new K3s environment: never silently send

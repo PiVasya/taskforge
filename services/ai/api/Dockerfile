@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/ai/api/TaskForge.Ai.Api.csproj services/ai/api/
 RUN dotnet restore services/ai/api/TaskForge.Ai.Api.csproj
 COPY services/ai/api services/ai/api
+COPY services/shared/Import services/shared/Import
 RUN dotnet publish services/ai/api/TaskForge.Ai.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0

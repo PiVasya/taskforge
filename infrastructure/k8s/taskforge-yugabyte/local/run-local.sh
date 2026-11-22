@@ -75,7 +75,7 @@ kubectl -n taskforge-k3s-lab apply -f "$RENDER/04-web.json.yaml"
 for dep in identity-api education-api content-api tasks-api solutions-api execution-api rating-worker front; do
   kubectl -n taskforge-k3s-lab rollout restart "deployment/$dep"
 done
-for dep in identity-api education-api content-api tasks-api solutions-api execution-api front local-gateway; do
+for dep in identity-api education-api content-api tasks-api solutions-api execution-api rating-worker front local-gateway; do
   echo "Checking deployment/$dep"
   kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=300s || { kubectl -n taskforge-k3s-lab get pods; exit 1; }
 done

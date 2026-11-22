@@ -11,6 +11,13 @@ paths=[
  'services/tasks/assignment-api',
  'services/solutions/api',
  'services/execution/api',
+ 'services/ai/api',
+ 'services/support/api',
+ 'services/minecraft/api',
+ 'services/files/api',
+ 'services/notifications/api',
+ 'services/observability/api',
+ 'services/bots/telegram-quiz-bot',
 ]
 try:
  for d in paths:
@@ -25,7 +32,7 @@ try:
   assert 'MigrateAsync()' in source, d
   print('OK: dedicated YSQL migration Job only:',d)
  workflow=(root/'.github/workflows/k3s-sandbox-ci.yml').read_text(encoding='utf-8')
- assert 'python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education' in workflow, 'CI must block unscaffolded EF model changes before migration'
+ assert 'python3 scripts/ci/check-ef-migrations.py --targets all' in workflow, 'CI must block unscaffolded EF model changes before migration'
  assert workflow.index('Reject pending schema changes before touching YugabyteDB') < workflow.index('Initialize disposable YugabyteDB and validate YSQL connectivity'), 'EF preflight must run before starting disposable database'
  job_source=(root/'tools/k3s/manifest.mjs').read_text(encoding='utf-8')
  assert "boolEnv('Database__MigrationJobOnly',migration)" in job_source

@@ -28,7 +28,14 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddTaskForgeSignalR(builder.Configuration, "minecraft-api");
 builder.Services.AddHttpClient();
-builder.Services.AddDbContext<MinecraftDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+builder.Services.AddDbContext<MinecraftDbContext>(options =>
+{
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
+        builder.Configuration.GetValue("Database:MigrationJobOnly", false))
+        options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
+            TaskForge.Yugabyte.SingleJobYugabyteHistoryRepository>();
+});
 
 var app = builder.Build();
 

@@ -41,7 +41,14 @@ builder.Services.Configure<FormOptions>(options =>
     options.ValueLengthLimit = 1024 * 1024;
     options.MultipartHeadersLengthLimit = 64 * 1024;
 });
-builder.Services.AddDbContext<FilesDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+builder.Services.AddDbContext<FilesDbContext>(options =>
+{
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
+        builder.Configuration.GetValue("Database:MigrationJobOnly", false))
+        options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
+            TaskForge.Yugabyte.SingleJobYugabyteHistoryRepository>();
+});
 builder.Services.AddSingleton<IAmazonS3>(sp =>
 {
     var cfg = sp.GetRequiredService<IConfiguration>();

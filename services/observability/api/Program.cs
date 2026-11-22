@@ -49,7 +49,14 @@ builder.Services.AddSingleton<IAmazonS3>(sp =>
 builder.Services.AddSingleton<ClusterDiagnosticsArchiveStore>();
 builder.Services.AddSingleton<ClusterTelemetryService>();
 builder.Services.AddHostedService<ClusterTelemetryService>(sp => sp.GetRequiredService<ClusterTelemetryService>());
-builder.Services.AddDbContext<ObservabilityDbContext>(options => options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+builder.Services.AddDbContext<ObservabilityDbContext>(options =>
+{
+    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
+        builder.Configuration.GetValue("Database:MigrationJobOnly", false))
+        options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
+            TaskForge.Yugabyte.SingleJobYugabyteHistoryRepository>();
+});
 var app = builder.Build();
 
 // Explicit, opt-in protection for the new K3s environment: never silently send

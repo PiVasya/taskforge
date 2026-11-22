@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/support/api/TaskForge.Support.Api.csproj services/support/api/
 RUN dotnet restore services/support/api/TaskForge.Support.Api.csproj
 COPY services/support/api services/support/api
+COPY services/shared/Cluster services/shared/Cluster
 RUN dotnet publish services/support/api/TaskForge.Support.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0
