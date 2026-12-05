@@ -82,7 +82,7 @@ test('every mutating script uses fail-closed local KUBECONFIG guard',()=>{
 test('YSQL lab database list has no production schema names, RF1 is explicit',()=>{
  const s=fs.readFileSync(path.join(lab,'db/create-k3s-lab-databases.sql'),'utf8');
  assert.match(s,/taskforge_k3s_identity/);
- assert.match(s,/taskforge_k3s_telegram_quiz/);
+ assert.doesNotMatch(s,/taskforge_k3s_(?:content|telegram_quiz)/);
  assert.doesNotMatch(s,/\('taskforge_identity'\)/);
  assert.match(read('helm-values-single.yaml'),/replicas:\s*\n\s*master: 1\s*\n\s*tserver: 1/);
 });

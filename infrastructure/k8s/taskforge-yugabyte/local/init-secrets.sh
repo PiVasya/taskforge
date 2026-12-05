@@ -79,12 +79,11 @@ kubectl -n taskforge-k3s-lab create secret generic taskforge-s3-secrets --from-e
 kubectl -n taskforge-k3s-lab create secret generic taskforge-app-secrets --from-env-file="$TMP/app.env" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 # No authentication/TLS in the SINGLE-NODE Yugabyte lab. The password below is
 # deliberately dummy (YSQL's auth is disabled), not a production credential.
-DBS=(identity education content tasks solutions execution ai support minecraft files notifications observability)
+DBS=(identity education tasks solutions execution ai support minecraft files notifications observability)
 for svc in "${DBS[@]}"; do
   printf '%s-api=Host=taskforge-k3s-lab-yb-yb-tservers.taskforge-k3s-lab-db.svc.cluster.local;Port=5433;Database=taskforge_k3s_%s;Username=yugabyte;Password=local-only-not-authenticated;SSL Mode=Disable;Timeout=10;Command Timeout=90\n' "$svc" "$svc" >> "$TMP/db.env"
 done
 printf 'rating-worker=Host=taskforge-k3s-lab-yb-yb-tservers.taskforge-k3s-lab-db.svc.cluster.local;Port=5433;Database=taskforge_k3s_solutions;Username=yugabyte;Password=local-only-not-authenticated;SSL Mode=Disable;Timeout=10;Command Timeout=90\n' >> "$TMP/db.env"
-printf 'telegram-quiz-bot=Host=taskforge-k3s-lab-yb-yb-tservers.taskforge-k3s-lab-db.svc.cluster.local;Port=5433;Database=taskforge_k3s_telegram_quiz;Username=yugabyte;Password=local-only-not-authenticated;SSL Mode=Disable;Timeout=10;Command Timeout=90\n' >> "$TMP/db.env"
 # Kubernetes Secret data keys may contain hyphens; --from-env-file parses them as
 # shell env names and is not portable, so use file keys instead.
 source_keys=()

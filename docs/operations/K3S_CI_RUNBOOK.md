@@ -98,7 +98,7 @@ Compose and develop workflows are never required.
 # Python, Node, shell, migration history, ownership and both K3s profiles:
 bash scripts/tests/repository.sh
 
-# In addition: .NET 10 Release builds/tests for six APIs, frontend Node tests,
+# In addition: .NET 10 Release builds/tests for five core APIs, frontend Node tests,
 # and native SQL Go gate (requires compiler and client libraries):
 bash scripts/tests/fast.sh
 

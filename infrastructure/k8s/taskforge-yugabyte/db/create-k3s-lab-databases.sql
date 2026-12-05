@@ -4,7 +4,6 @@ SELECT format('CREATE DATABASE %I;', n)
 FROM (VALUES
     ('taskforge_k3s_identity'),
     ('taskforge_k3s_education'),
-    ('taskforge_k3s_content'),
     ('taskforge_k3s_tasks'),
     ('taskforge_k3s_solutions'),
     ('taskforge_k3s_execution'),
@@ -13,8 +12,7 @@ FROM (VALUES
     ('taskforge_k3s_minecraft'),
     ('taskforge_k3s_files'),
     ('taskforge_k3s_notifications'),
-    ('taskforge_k3s_observability'),
-    ('taskforge_k3s_telegram_quiz')
+    ('taskforge_k3s_observability')
 ) AS databases(n)
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = n)
 ORDER BY n

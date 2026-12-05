@@ -9,7 +9,6 @@ BUILD_CONFIGURATION="${DOTNET_BUILD_CONFIGURATION:-Debug}"
 ITEMS=(
   "identity|services/identity/api/TaskForge.Identity.Api.csproj|IdentityDbContext|Migrations"
   "education|services/education/api/TaskForge.Education.Api.csproj|EducationDbContext|Migrations"
-  "content|services/content/api/learning-content-service.csproj|LearningDbContext|Migrations"
   "assignment|services/tasks/assignment-api/TaskForge.Tasks.Api.csproj|TasksDbContext|Migrations"
   "solutions|services/solutions/api/TaskForge.Solutions.Api.csproj|SolutionsDbContext|Migrations"
   "execution|services/execution/api/TaskForge.Execution.Api.csproj|ExecutionDbContext|Migrations"
@@ -19,7 +18,6 @@ ITEMS=(
   "files|services/files/api/TaskForge.Files.Api.csproj|FilesDbContext|Migrations"
   "notifications|services/notifications/api/TaskForge.Notifications.Api.csproj|NotificationsDbContext|Migrations"
   "observability|services/observability/api/TaskForge.Observability.Api.csproj|ObservabilityDbContext|Migrations"
-  "telegram-quiz|services/bots/telegram-quiz-bot/TelegramQuizBot.csproj|TelegramQuizDbContext|Data/Migrations"
 )
 
 usage() {

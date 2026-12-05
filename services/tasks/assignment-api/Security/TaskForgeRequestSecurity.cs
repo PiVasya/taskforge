@@ -144,8 +144,6 @@ public static class TaskForgeRequestSecurity
         if (!path.StartsWith("/api") && !path.StartsWith("/hubs")) return Requirement.Public;
         if (path.Contains("/schema-owner")) return Requirement.Admin;
         if (path.StartsWith("/api/internal/")) return Requirement.Internal;
-        if (string.Equals(service, "content", StringComparison.OrdinalIgnoreCase) && path.StartsWith("/api/admin/learning")) return Requirement.Editor;
-        if (string.Equals(service, "quiz", StringComparison.OrdinalIgnoreCase) && path.StartsWith("/api/admin/quiz")) return Requirement.Editor;
         if (string.Equals(service, "tasks", StringComparison.OrdinalIgnoreCase) && path.StartsWith("/api/admin/assignments")) return Requirement.Editor;
         if (path.StartsWith("/api/admin/")) return Requirement.Admin;
         if (path.StartsWith("/hubs/")) return Requirement.Authenticated;
@@ -168,8 +166,6 @@ public static class TaskForgeRequestSecurity
         if (path.StartsWith("/api/agent")) return Requirement.Authenticated;
         if (path.StartsWith("/api/telegram")) return Requirement.Internal;
 
-        if (path.StartsWith("/api/learning")) return safeMethod ? Requirement.Public : Requirement.Editor;
-        if (path.StartsWith("/api/quiz")) return path.StartsWith("/api/quiz/me") || writeMethod ? Requirement.Authenticated : Requirement.Public;
 
         // learning-map/delta is a learner-side state refresh, not a course edit.
         // Keep it authenticated while all other unsafe /api/courses/* operations stay Editor-only.

@@ -1,6 +1,6 @@
-# TaskForge Stage 5 — K3s + YugabyteDB YSQL
+# TaskForge — independent K3s + YugabyteDB YSQL
 
-Stage 5 is a **cumulative source patch on top of Stage 4**; apply it to the exact clean develop commit noted in READ_FIRST.txt. Do not apply Stage 4 separately.
+This is the independent cluster-v2 source tree. No legacy checkout or production data is required.
 
 ## Invariant: replication is the database's responsibility
 
@@ -10,8 +10,8 @@ This directory provides:
 
 - `db/helm-values-lab.yaml`: a three-node, **single-K3s-cluster lab**, with distinct-node affinity, persistent local disks and no public load balancer.
 - `db/install-lab.sh`, `db/verify-lab.sh`, `db/create-lab-databases.sh`: explicit lab setup and checks; never safe to treat as a production deployment.
-- `tools/k3s/generate.mjs` at the repository root: 12 API deployments/services, rating worker and independent Telegram bot deployments, plus 13 one-shot EF migration jobs, using existing K8s Secrets.
-- Program.cs changes in 12 API projects: opt-in Yugabyte engine guard and `Database:MigrationJobOnly` mode. The rating worker and Telegram quiz bot also reject a wrong SQL engine in K3s. Legacy Compose is untouched unless these flags are set.
+- `tools/k3s/generate.mjs` at the repository root: 11 API deployments/services, rating worker, plus 11 one-shot EF migration jobs, using existing K8s Secrets.
+- Program.cs changes in 11 API projects: opt-in Yugabyte engine guard and `Database:MigrationJobOnly` mode. The rating worker also rejects a wrong SQL engine in K3s.
 
 **Not included:** cluster networking, Cross-Cluster Kubernetes DNS, K3s install, YugabyteDB Anywhere/Operator installation, external HTTPS gateway, Redis/RabbitMQ/S3, execution worker/runner deployment, production credentials or TLS provisioning. Without those, a complete public TaskForge production rollout is not ready.
 
@@ -62,18 +62,18 @@ node tools/k3s/generate.mjs \
 
 Generated:
 
-- `01-db-migrations.yaml`: one Kubernetes Job for each of 12 DB-owning APIs, plus a separate migration Job for the preserved Telegram quiz bot. They run the existing EF Core migrations and exit **without listening on HTTP**, without hosted worker loops. Do NOT run Jobs in parallel with any other migrator touching the same logical DB.
-- `02-api-deployments.yaml`: two-replica Deployments and ClusterIP Services for 12 APIs, plus single-replica Deployments for `rating-worker` and the independent Telegram quiz bot. The workers do not get HTTP Services. All core APIs set `Database__RequireYugabyte=true`, `Database__MigrateOnStartup=false`, `Database__MigrationJobOnly=false`, and `Cluster__MultiNode=true`.
-- `database-ownership.json`: the exact current DB-to-service mapping. Historical `taskforge_telegram_quiz` is preserved. `content-api` correctly uses `ConnectionStrings__LearningConnection`.
+- `01-db-migrations.yaml`: one Kubernetes Job for each of 11 DB-owning APIs. They run the existing EF Core migrations and exit **without listening on HTTP**, without hosted worker loops. Do NOT run Jobs in parallel with any other migrator touching the same logical DB.
+- `02-api-deployments.yaml`: two-replica Deployments and ClusterIP Services for 11 APIs, plus one single-replica Deployment for `rating-worker`. The worker does not get an HTTP Service. All core APIs set `Database__RequireYugabyte=true`, `Database__MigrateOnStartup=false`, `Database__MigrationJobOnly=false`, and `Cluster__MultiNode=true`.
+- `database-ownership.json`: the exact current DB-to-service mapping.
 
 Expected existing objects in namespace `taskforge-v2` (label `taskforge.io/use=k3s-v2`):
 
-- Secret **taskforge-db-connections** with 14 keys named exactly after each API or worker image/service name. Each value is a complete Npgsql connection string for its **respective logical YugabyteDB database**, with host, YSQL port 5433, dedicated role/password, `SSL Mode=VerifyFull` and valid CA path for production.
+- Secret **taskforge-db-connections** with 12 keys named exactly after each API or worker image/service name. Each value is a complete Npgsql connection string for its **respective logical YugabyteDB database**, with host, YSQL port 5433, dedicated role/password, `SSL Mode=VerifyFull` and valid CA path for production.
 - ConfigMap **taskforge-app-config** with the non-secret settings and other service URLs.
 - Secret **taskforge-app-secrets** with internal service keys, Redis/RabbitMQ auth, JWT and required application secrets.
 - Optional registry pull Secret **ghcr-pull** for private GHCR images. You must also arrange TLS trust bundles and working K3s service discovery.
 
-`ConnectionStrings__LearningConnection` is used only for `content-api`. All other APIs and the rating worker use `ConnectionStrings__DefaultConnection`. Telegram quiz bot uses `ConnectionStrings__TelegramQuizDb` and disables its automatic startup migrations. This prevents an accidental write to an unconfigured implicit local PostgreSQL.
+All APIs and the rating worker use `ConnectionStrings__DefaultConnection`. This prevents an accidental write to an unconfigured implicit local PostgreSQL.
 
 Before applying workloads, bring up Redis, RabbitMQ, S3, gateways, dependency APIs, execution workers/runners, ingress and Secrets. External integrations are opt-in and must use fresh credentials and explicit new endpoints. Do not stop or reuse a bot from another installation. These generated Deployments are a baseline, **not** a complete application rollout. Some image-specific runtime settings/resources still need tuning. The TCP probe is only startup readiness, not an application-specific health gate.
 

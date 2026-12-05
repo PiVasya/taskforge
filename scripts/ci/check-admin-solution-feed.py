@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fail closed if the admin feed ceases to be durable, admin-only or region-safe."""
 from pathlib import Path
+from local_gateway_contract import assert_admin_feed_gateway
 import sys
 root = Path(__file__).resolve().parents[2]
 def body(path):return (root/path).read_text(encoding='utf-8-sig')
@@ -24,7 +25,7 @@ try:
     assert 'MapGet("/api/admin/task-solution-events", Stream)' in route
     js = body('apps/web/src/api/adminSolutionEvents.js')
     assert "const FEED_PATHS = ['/api/admin/solution-events'];" in js
-    assert "['^/api/admin/task-solution-events$','solutions-api']" in body('tools/k3s/local/generate.mjs')
+    assert_admin_feed_gateway()
     assert 'location = /api/admin/task-solution-events' in body('apps/gateway/snippets/api-routes.conf')
     assert not (root/'services/tasks/assignment-api/Endpoints/Realtime/AdminTaskSolutionEventsEndpoints.cs').exists()
     assert not (root/'services/shared/Realtime/AdminSolutionEventPublisher.cs').exists()

@@ -39,9 +39,9 @@ done
 echo 'Applying one-shot EF migrations (fresh local YSQL database only).'
 # Job pod templates are immutable. Recreate only COMPLETED sandbox migration Jobs
 # on re-deploy so a new local image runs its latest EF migrations.
-for db in identity education content tasks solutions execution ai support minecraft files notifications observability; do
+for db in identity education tasks solutions execution ai support minecraft files notifications observability; do
   if [[ "$PROFILE" == core ]]; then
-    case "$db" in identity|education|content|tasks|solutions|execution) ;; *) continue ;; esac
+    case "$db" in identity|education|tasks|solutions|execution) ;; *) continue ;; esac
   fi
   job="migrate-$db-api-lab1"
   if kubectl -n taskforge-k3s-lab get job "$job" >/dev/null 2>&1; then
@@ -53,9 +53,9 @@ done
 # Migrate ONE logical service database at a time. Running many concurrent EF
 # DDL migrations against a tiny RF1 YSQL cluster can race on catalog metadata.
 # The migration lock override is safe ONLY because each DB has one Job at a time.
-for db in identity education content tasks solutions execution ai support minecraft files notifications observability; do
+for db in identity education tasks solutions execution ai support minecraft files notifications observability; do
   if [[ "$PROFILE" == core ]]; then
-    case "$db" in identity|education|content|tasks|solutions|execution) ;; *) continue ;; esac
+    case "$db" in identity|education|tasks|solutions|execution) ;; *) continue ;; esac
   fi
   job="migrate-$db-api-lab1"
   echo "Applying migration Job: $job"
@@ -95,6 +95,7 @@ for dep in "${deployments[@]}"; do
   kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=300s || { kubectl -n taskforge-k3s-lab get pods; exit 1; }
 done
 "$THIS/verify-storage.sh" gateway
+"$THIS/retire-language-workloads.sh"
 echo
 printf '%s\n' 'K3s starter deployed. In a new terminal run:' \
   '  kubectl -n taskforge-k3s-lab port-forward --address 127.0.0.1 svc/local-gateway 18080:8080' \

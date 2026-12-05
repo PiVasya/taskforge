@@ -16,11 +16,11 @@ spec.loader.exec_module(module)
 
 
 targets = module.load_targets()
-assert len(targets) == 13, len(targets)
+assert len(targets) == 11, len(targets)
 assert targets[0].alias == "identity"
 assert targets[0].context == "IdentityDbContext"
-assert targets[-1].alias == "telegram-quiz"
-assert targets[-1].context == "TelegramQuizDbContext"
+assert targets[-1].alias == "observability"
+assert targets[-1].context == "ObservabilityDbContext"
 assert len({target.alias for target in targets}) == len(targets)
 assert len({target.context for target in targets}) == len(targets)
 

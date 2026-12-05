@@ -106,7 +106,6 @@ migrate() {
   local entries=(
     'identity services/identity/api/TaskForge.Identity.Api.csproj DefaultConnection'
     'education services/education/api/TaskForge.Education.Api.csproj DefaultConnection'
-    'content services/content/api/learning-content-service.csproj LearningConnection'
     'tasks services/tasks/assignment-api/TaskForge.Tasks.Api.csproj DefaultConnection'
     'solutions services/solutions/api/TaskForge.Solutions.Api.csproj DefaultConnection'
     'execution services/execution/api/TaskForge.Execution.Api.csproj DefaultConnection'
@@ -116,7 +115,6 @@ migrate() {
     'files services/files/api/TaskForge.Files.Api.csproj DefaultConnection'
     'notifications services/notifications/api/TaskForge.Notifications.Api.csproj DefaultConnection'
     'observability services/observability/api/TaskForge.Observability.Api.csproj DefaultConnection'
-    'telegram_quiz services/bots/telegram-quiz-bot/TelegramQuizBot.csproj TelegramQuizDb'
   )
   for entry in "${entries[@]}"; do
     read -r db project key <<< "$entry"
@@ -158,7 +156,7 @@ verify() {
     fail "RF=1 probe tablet placement invalid: total|healthy=$replica_counts"
   fi
   summary '- **Replication:** RF=1 tablet placement query passed against real YSQL.'
-  for db in identity education content tasks solutions execution ai support minecraft files notifications observability telegram_quiz; do
+  for db in identity education tasks solutions execution ai support minecraft files notifications observability; do
     name="taskforge_k3s_${db}"
     count="$(ysql "$name" --no-align --tuples-only --quiet --command 'SELECT count(*) FROM "__EFMigrationsHistory";')" \
       || fail "Migration history unreadable: $name"

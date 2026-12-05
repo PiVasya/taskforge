@@ -25,12 +25,13 @@ class K3sImageImpactTests(unittest.TestCase):
     def test_full_inventory(self):
         proc = subprocess.run([sys.executable, str(SCRIPT), '--validate'],
                               capture_output=True, text=True, cwd=ROOT, check=True)
-        self.assertIn('29', proc.stdout)
+        self.assertIn('27', proc.stdout)
         all_images = affected(extra=('--all',))
-        self.assertEqual(len(all_images), 29)
+        self.assertEqual(len(all_images), 27)
         self.assertNotIn('postgres-ha', all_images)
         self.assertIn('browser-api', all_images)
-        self.assertIn('telegram-quiz-bot', all_images)
+        self.assertNotIn('telegram-quiz-bot', all_images)
+        self.assertNotIn('content-api', all_images)
         self.assertIn('gateway', all_images)
         self.assertIn('front', all_images)
 
@@ -88,7 +89,7 @@ class K3sImageImpactTests(unittest.TestCase):
         rows = json.loads(proc.stdout)['include']
         self.assertEqual({row['service'] for row in rows}, {'ai-api', 'solutions-api'})
         self.assertTrue(all(row['test_project'].endswith('.csproj') for row in rows))
-        self.assertEqual(len(affected(extra=('--all',))), 29)
+        self.assertEqual(len(affected(extra=('--all',))), 27)
 
     def test_manual_subset(self):
         self.assertEqual(affected(extra=('--images', 'front,sql-worker')),

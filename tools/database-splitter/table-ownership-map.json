@@ -19,13 +19,6 @@
     "Groups",
     "ServiceSchemaMarkers"
   ],
-  "content": [
-    "ConspectTaskLinks",
-    "Conspects",
-    "CourseTaskLinks",
-    "Courses",
-    "Pages"
-  ],
   "tasks": [
     "AssignmentActivityEvents",
     "AssignmentCodeSnapshots",
@@ -105,23 +98,5 @@
   "observability": [
     "PageViews",
     "ServiceSchemaMarkers"
-  ],
-  "telegram-quiz": [
-    "authorized_teachers",
-    "categories",
-    "category_stats",
-    "diagnostic_results",
-    "diagnostic_tests",
-    "progress",
-    "quizzes",
-    "smart_progress",
-    "start_log",
-    "student_contacts",
-    "subcategory_stats",
-    "technical_break",
-    "test_questions",
-    "user_answers",
-    "user_settings",
-    "whitelist"
   ]
 }

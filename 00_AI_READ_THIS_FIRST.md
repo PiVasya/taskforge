@@ -31,6 +31,11 @@ are cleaned up. RF3/multi-region remains a separate future deployment design.
   quotas, leaderboard, rating and one durable admin solution event feed.
 - **Execution** owns technical execution jobs, not submission history.
 
+The separate Russian-language exam catalog and its training bots are retired.
+Do not restore their services, seed content, routes, databases or images. Keep
+all five ordinary assignment types, course maps, course notes, support and
+account integrations.
+
 There is no Ownership V2 relay, backfill, shadow attempt table or duplicate
 owner. The K3s namespace, databases and credentials are isolated.
 

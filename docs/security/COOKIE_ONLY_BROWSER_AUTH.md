@@ -1,13 +1,11 @@
 # Historical auth design note
 
-> Stage 4 retired the separate CT/Masha frontend. References to `apps/web-ct` below describe a historical rollout, not current build or deployment instructions. See `docs/architecture/CT_RETIREMENT_STAGE4.md`.
-
 # Cookie-only browser authentication
 
 ## Scope
 
 This source update removes the duplicate JavaScript copy of the TaskForge JWT from
-both `apps/web` and `apps/web-ct`. It does not replace JWT with an opaque server-side
+`apps/web`. It does not replace JWT with an opaque server-side
 session, rotate signing keys, revoke existing credentials, change database models,
 or modify the standalone cluster package. Server-side token revocation is a
 separate, still-open requirement.
@@ -45,7 +43,7 @@ access cookie; it does not renew it. The request has `Cache-Control: no-store` o
 the response. `/api/auth/remember` uses the access cookie and returns preference
 metadata rather than requiring a duplicate Bearer credential.
 
-Both frontends now keep `user`, `isAuthenticated`, `expiresAtUtc`, and the
+The frontend now keeps `user`, `isAuthenticated`, `expiresAtUtc`, and the
 remember-device preference instead of an `access` JWT. UI roles come from the
 profile; backend authorization remains authoritative. There is no JWT decoding,
 access-token module state, token factory, or page-global token injection.
@@ -63,7 +61,7 @@ This is a non-secret request marker, NOT a token or second login credential.
 Raw activity/keepalive fetch calls carry it too. Activity unload uses keepalive
 fetch rather than sendBeacon, because the latter cannot carry the required header.
 
-The existing request-security middleware in all 13 applicable APIs checks unsafe
+The existing request-security middleware in the applicable APIs checks unsafe
 cookie-authenticated requests and all unsafe `/api/auth` requests, including
 login with no existing cookie. It requires the custom header, rejects foreign
 Origin values and cross-site/same-site Fetch Metadata values, and compares an
@@ -125,10 +123,10 @@ header. A new Identity API with an old frontend, or an old Identity API with the
 new frontend, is not a supported transitional combination.
 
 Build and test this release first in staging. Deploy the matching API images,
-main frontend, CT frontend and Browser API as a coordinated release through the
+main frontend and Browser API as a coordinated release through the
 existing image deployment process. A maintenance window is safer than allowing
 users to operate mixed versions. All affected service-local security middleware
-copies must be updated. Reload already-open tabs, and verify login on both sites.
+copies must be updated. Reload already-open tabs, and verify login.
 No new cluster service/container, standalone server-bundle update, volume reset,
 quorum operation or EF migration is required for these source changes.
 
@@ -144,7 +142,7 @@ shared JWT key as an unplanned substitute for per-session revocation.
   new cookie-auth/realtime behavior tests using real production helpers and
   injected/mock transports/builders, not a live web deployment.
 - The auth test suite also passed in an isolated main-frontend build context:
-  20 tests, without requiring a sibling `apps/web-ct` directory.
+  20 tests.
 - Frontend architecture checks passed (46 SPA routes).
 - All 345 source JavaScript/JSX files transpiled syntactically without errors.
   This is not module linking, ESLint, a type check, or a production build.
@@ -158,8 +156,7 @@ shared JWT key as an unplanned substitute for per-session revocation.
   refresh-token rejection, logout cookie deletion and delegated requests, but
   were NOT executed because the .NET SDK is absent.
 - Full frontend gate stopped at `npm ci`: the environment cannot resolve the
-  npm registry and the required packages are not in the offline cache. CT's
-  dependency install is blocked as well. React/Jest/ESLint and production builds
+  npm registry and the required packages are not in the offline cache. React/Jest/ESLint and production builds
   were therefore NOT completed.
 - No live browser/SignalR, Docker-image, HTTPS proxy, production deployment,
   cluster-failover or server-side token-revocation test was performed.
@@ -169,12 +166,6 @@ Required follow-up validation on a dependency-capable build host:
 ```bash
 bash scripts/tests/dotnet.sh
 bash scripts/tests/frontend.sh
-(
-  cd apps/web-ct
-  npm ci
-  CI=true npm test -- --watchAll=false --runInBand
-  CI=true npm run build
-)
 bash scripts/security/check-browser-api-security.sh
 bash scripts/security/check-oj-security.sh
 ```

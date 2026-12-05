@@ -26,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[2]
 SUFFIX = '.taskforge-k3s-lab.svc.cluster.local'
-NAMES = ['identity-api','education-api','content-api','tasks-api','solutions-api',
+NAMES = ['identity-api','education-api','tasks-api','solutions-api',
          'execution-api','ai-api','support-api','minecraft-api','files-api',
          'notifications-api','observability-api','front','seaweedfs']
 BUCKET = '/taskforge-k3s-lab-files/'
@@ -236,7 +236,7 @@ class GatewayTests(unittest.TestCase):
                            ('/api/sql/datasets','tasks-api'),('/api/sql-solutions/check','solutions-api'),
                            ('/api/code-solutions/submit','solutions-api'),('/api/admin/solution-users','solutions-api'),
                            ('/api/admin/users/abc/groups','education-api'),('/api/admin/users/abc','identity-api'),
-                           ('/api/learning','content-api'),('/api/compiler/run','execution-api'),
+                           ('/api/compiler/run','execution-api'),
                            ('/api/admin/ai/account-manager','ai-api'),('/api/support/tickets','support-api'),
                            ('/api/minecraft','minecraft-api'),('/api/files/images','files-api'),
                            ('/api/notifications','notifications-api'),('/api/activity/page-view','observability-api'),
@@ -246,7 +246,9 @@ class GatewayTests(unittest.TestCase):
                 detail=json.loads(body); self.assertEqual(detail['service'],owner); self.assert_contract(detail)
 
     def test_unknown_routes_and_legacy_sql_fail_closed(self):
-        for path in ('/api/unknown','/api/solutions/sql/run','/hubs/unknown'):
+        for path in ('/api/unknown','/api/solutions/sql/run','/hubs/unknown',
+                     '/api/learning', '/api/learning/courses', '/api/admin/learning/courses',
+                     '/api/conspects', '/api/quiz', '/api/admin/quiz'):
             with self.subTest(path=path): self.assertEqual(self.request(path)[0],404)
 
     def test_s3_preserves_signed_host_and_raw_uri(self):

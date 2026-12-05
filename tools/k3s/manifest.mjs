@@ -3,7 +3,6 @@
 export const DATABASE_SERVICES = Object.freeze([
   {name:'identity-api',database:'taskforge_identity',connection:'DefaultConnection'},
   {name:'education-api',database:'taskforge_education',connection:'DefaultConnection'},
-  {name:'content-api',database:'taskforge_content',connection:'LearningConnection'},
   {name:'tasks-api',database:'taskforge_tasks',connection:'DefaultConnection'},
   {name:'solutions-api',database:'taskforge_solutions',connection:'DefaultConnection'},
   {name:'execution-api',database:'taskforge_execution',connection:'DefaultConnection'},
@@ -16,9 +15,8 @@ export const DATABASE_SERVICES = Object.freeze([
 ]);
 export const BACKGROUND_DB_CONSUMERS = Object.freeze([
   {name:'rating-worker',database:'taskforge_solutions',connection:'DefaultConnection',migrate:false},
-  {name:'telegram-quiz-bot',database:'taskforge_telegram_quiz',connection:'TelegramQuizDb',migrate:true},
-]); // Telegram bot is preserved; only the retired CT quiz-api was removed.
-export const EXTRA_DATABASES = Object.freeze(['taskforge_telegram_quiz']);
+]);
+export const EXTRA_DATABASES = Object.freeze([]);
 
 const boolEnv=(name,value)=>({name,value:String(value).toLowerCase()});
 const configEnv=(service,migration,options)=>[
@@ -33,7 +31,6 @@ const configEnv=(service,migration,options)=>[
   boolEnv('Database__EnsureCreated',false),
   boolEnv('Cluster__MultiNode',true),
   ...(migration?[boolEnv('Seed__InitialCatalog',false)]:[]),
-  ...(service.name==='telegram-quiz-bot'?[boolEnv('TelegramQuiz__ApplyMigrationsOnStartup',false)]:[]),
 ];
 
 function podContainer(service,options,migration){
@@ -83,7 +80,7 @@ export function makeDeployment(service,options){
 }
 export function makeWorkerDeployment(service,options){
   const pod=podSpec(service,options,false);
-  // Only one bot poller and one rating projection worker until leader election is added.
+  // One rating projection worker until leader election is added.
   delete pod.containers[0].ports;
   delete pod.containers[0].readinessProbe;
   delete pod.containers[0].startupProbe;

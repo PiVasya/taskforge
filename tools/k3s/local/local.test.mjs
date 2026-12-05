@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
+import {render, DATABASE_SERVICES, BACKGROUND_DB_CONSUMERS, EXTRA_DATABASES} from '../manifest.mjs';
 import {CORE_NAMES,OPTIONAL_NAMES,buildLocalManifests,gatewayConfig,writeLocalFiles,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG,GATEWAY_IMAGE,GATEWAY_VERSION} from './generate.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
@@ -23,12 +24,12 @@ test('One-node Helm values use RF1 and persistent local-path disks; never preten
  assert.match(install,/local-development-only/);
 });
 
-test('Core deploys six DB-owning APIs plus rating worker, front, gateway and local stores',()=>{
+test('Core deploys five DB-owning APIs plus rating worker, front, gateway and local stores',()=>{
  const m=buildLocalManifests('core');
- assert.equal(CORE_NAMES.length,6);
+ assert.equal(CORE_NAMES.length,5);
  assert.equal(OPTIONAL_NAMES.length,6);
- assert.equal(m.jobs.length,6);
- assert.equal(m.apps.filter(x=>x.kind==='Deployment').length,7);
+ assert.equal(m.jobs.length,5);
+ assert.equal(m.apps.filter(x=>x.kind==='Deployment').length,6);
  assert.equal(m.apps.filter(x=>x.metadata.name==='rating-worker'&&x.kind==='Deployment').length,1);
  assert.ok(!m.apps.some(x=>x.metadata.name==='rating-worker'&&x.kind==='Service'), 'Worker must not expose an HTTP service');
  assert.deepEqual(new Set(m.dbNames),new Set(CORE_NAMES.map(s=>`taskforge_${s.replace('-api','')}`)));
@@ -55,7 +56,7 @@ test('No stale CT/LLM worker, real Yugabyte mandatory, no external port exposed'
   const m=buildLocalManifests(profile);
   assert.ok(m.jobs.every(x=>x.spec.template.spec.containers[0].env.some(v=>v.name==='Database__RequireYugabyte'&&v.value==='true')));
   const all=[...m.infra,...m.jobs,...m.apps,...m.web];
-  assert.ok(!all.some(x=>/(quiz-api|web-ct|front-ct|ai-worker)/.test(x.metadata.name)));
+  assert.ok(!all.some(x=>/(quiz-api|web-ct|front-ct|ai-worker|content-api|telegram-quiz-bot)/.test(x.metadata.name)));
   assert.ok(!all.some(x=>x.kind==='Service'&&['NodePort','LoadBalancer'].includes(x.spec.type)));
   assert.ok(!JSON.stringify(all).includes('Password=real-password'));
  }
@@ -156,4 +157,24 @@ test('SeaweedFS uses dedicated volume, scoped credentials, private S3 and indepe
   assert.equal(config.S3__PublicEndpoint,'http://127.0.0.1:18080');
   assert.equal(config.ClusterTelemetry__AgentUrls,'');
  }
+});
+
+
+test('Retired language project absent from local and distributed service inventories',()=>{
+ const expected=['identity-api','education-api','tasks-api','solutions-api','execution-api','ai-api','support-api','minecraft-api','files-api','notifications-api','observability-api'];
+ assert.deepEqual(DATABASE_SERVICES.map(x=>x.name),expected);
+ assert.deepEqual(BACKGROUND_DB_CONSUMERS.map(x=>x.name),['rating-worker']);
+ assert.deepEqual(EXTRA_DATABASES,[]);
+ const local=buildLocalManifests('all-api');
+ assert.equal(local.jobs.length,11);
+ assert.equal(local.apps.filter(x=>x.kind==='Deployment').length,12);
+ const remote=render({namespace:'taskforge-v2',release:'test1',imagePrefix:'ghcr.io/pivasya/taskforge-k3s-lab',imageTag:'sha-abc123',replicas:2});
+ assert.equal(remote.jobs.length,11);
+ assert.equal(remote.apps.filter(x=>x.kind==='Deployment').length,12);
+ for(const source of [local,remote]){
+  assert.doesNotMatch(JSON.stringify(source),/content-api|telegram-quiz-bot|taskforge_(?:k3s_)?(?:content|telegram_quiz)|Services__ContentApi/);
+ }
+ assert.match(gatewayConfig(),/test-assignments/);
+ assert.match(gatewayConfig(),/math-assignments/);
+ assert.match(gatewayConfig(),/support-api/);
 });

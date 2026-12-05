@@ -7,7 +7,6 @@ root=Path(__file__).resolve().parents[2]
 paths=[
  'services/identity/api',
  'services/education/api',
- 'services/content/api',
  'services/tasks/assignment-api',
  'services/solutions/api',
  'services/execution/api',
@@ -17,7 +16,6 @@ paths=[
  'services/files/api',
  'services/notifications/api',
  'services/observability/api',
- 'services/bots/telegram-quiz-bot',
 ]
 try:
  for d in paths:

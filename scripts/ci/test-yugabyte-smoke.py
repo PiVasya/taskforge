@@ -147,7 +147,7 @@ echo mock dotnet build
             self.run_phase(phase)
         summary=(self.path/'summary.md').read_text()
         self.assertIn('YugabyteDB startup', summary)
-        for db in ('identity','education','content','tasks','solutions','execution', 'ai', 'support', 'minecraft', 'files', 'notifications', 'observability', 'telegram_quiz'):
+        for db in ('identity','education','tasks','solutions','execution', 'ai', 'support', 'minecraft', 'files', 'notifications', 'observability'):
             self.assertIn('taskforge_k3s_'+db, summary)
             self.assertIn('EF Core ('+db+')', summary)
         self.assertFalse((self.path/'running').exists())

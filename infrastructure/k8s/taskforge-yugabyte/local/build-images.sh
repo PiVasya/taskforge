@@ -33,7 +33,7 @@ python3 "$ROOT/scripts/ci/check-database-table-ownership.py" || {
 }
 PREFIX='ghcr.io/pivasya/taskforge-k3s-lab'
 TAG='lab-local-v1'
-images=(identity-api education-api content-api tasks-api solutions-api execution-api rating-worker)
+images=(identity-api education-api tasks-api solutions-api execution-api rating-worker)
 if [[ "$PROFILE" == all-api ]]; then
   images+=(ai-api support-api minecraft-api files-api notifications-api observability-api)
 fi
@@ -45,7 +45,6 @@ build(){
   case "$name" in
     identity-api) dockerfile=services/identity/api/Dockerfile; context=. ;;
     education-api) dockerfile=services/education/api/Dockerfile; context=. ;;
-    content-api) dockerfile=services/content/api/Dockerfile; context=services/content/api ;;
     tasks-api) dockerfile=services/tasks/assignment-api/Dockerfile; context=. ;;
     solutions-api) dockerfile=services/solutions/api/Dockerfile; context=. ;;
     execution-api) dockerfile=services/execution/api/Dockerfile; context=. ;;

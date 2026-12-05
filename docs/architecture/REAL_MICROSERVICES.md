@@ -8,7 +8,6 @@
 |---|---|---|
 | `identity-api` | `taskforge_identity` | users, auth, roles, UI settings |
 | `education-api` | `taskforge_education` | courses, groups, visibility, ownership |
-| `content-api` | `taskforge_content` | learning pages, conspects, content tree |
 | `tasks-api` | `taskforge_tasks` | определения всех пяти видов заданий, тестовые и математические проверки (без хранения попыток) |
 | `solutions-api` | `taskforge_solutions` | попытки всех пяти типов заданий, вердикты, квоты, рейтинг |
 | `rating-worker` | `taskforge_solutions` | updates `UserRatings` and `LeaderboardEntries` from events |

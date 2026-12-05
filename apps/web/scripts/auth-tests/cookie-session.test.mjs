@@ -3,11 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 
 const webRoot = new URL('../../', import.meta.url);
-const sourceFile = path => path.startsWith('apps/web/')
-  ? new URL(path.slice('apps/web/'.length), webRoot)
-  : new URL(`../web-ct/${path.slice('apps/web-ct/'.length)}`, webRoot);
+const sourceFile = path => new URL(path.slice('apps/web/'.length), webRoot);
 const applications = ['web'];
-try { await fs.access(sourceFile('apps/web-ct/src/auth/cookieSession.js')); applications.push('web-ct'); } catch {}
 
 let sequence = 0;
 const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).toString('base64')}`;

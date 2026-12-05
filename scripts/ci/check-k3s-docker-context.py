@@ -89,7 +89,7 @@ def project_specs(images):
 def check(root: Path = ROOT):
     images = load_images()
     specs = project_specs(images)
-    if len(specs) < 17:
+    if len(specs) != 16:
         raise AssertionError(f'Missing .NET coverage: only {len(specs)} / {len(images)} images inspected')
     for image, proj_path in specs:
         relative_project = proj_path.relative_to(root / image.context)

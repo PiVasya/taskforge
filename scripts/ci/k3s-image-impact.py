@@ -37,7 +37,6 @@ IMAGES: tuple[Image, ...] = (
     Image("front", "apps/web/Dockerfile", "apps/web", ("apps/web/",)),
     root_dotnet("identity-api", "services/identity/api"),
     root_dotnet("education-api", "services/education/api", "services/shared/Import/", "services/shared/Cluster/"),
-    Image("content-api", "services/content/api/Dockerfile", "services/content/api", ("services/content/api/",)),
     root_dotnet("tasks-api", "services/tasks/assignment-api", "services/shared/Sql/", "services/shared/Realtime/", "services/shared/Import/", "services/shared/Cluster/"),
     root_dotnet("solutions-api", "services/solutions/api", "services/shared/Sql/", "services/shared/Realtime/"),
     root_dotnet("rating-worker", "services/solutions/rating-worker"),
@@ -61,7 +60,6 @@ IMAGES: tuple[Image, ...] = (
     root_dotnet("notifications-api", "services/notifications/api"),
     root_dotnet("observability-api", "services/observability/api"),
     root_dotnet("browser-api", "services/browser/api"),
-    Image("telegram-quiz-bot", "services/bots/telegram-quiz-bot/Dockerfile", "services/bots/telegram-quiz-bot", ("services/bots/telegram-quiz-bot/",)),
 )
 
 
@@ -92,7 +90,7 @@ def validate(root: Path = ROOT) -> None:
     }
     if expected != discovered:
         raise ValueError(f"Dockerfile coverage mismatch: missing={sorted(discovered - expected)}, obsolete={sorted(expected - discovered)}")
-    if len(IMAGES) != 29:
+    if len(IMAGES) != 27:
         raise ValueError(f"Unexpected Docker inventory size: {len(IMAGES)}; review additions/deletions")
 
 

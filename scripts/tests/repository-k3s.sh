@@ -7,6 +7,8 @@ printf '\n========== K3S LAB: REPOSITORY AND RELEASE BOUNDARIES ==========\n'
 python3 scripts/ci/check-k3s-branch-layout.py
 python3 scripts/ci/check-k3s-workflow-trigger.py
 python3 scripts/ci/check-k3s-docker-context.py
+python3 scripts/ci/test-k3s-docker-context.py
+python3 scripts/ci/test-k3s-image-impact.py
 python3 scripts/ci/check-k3s-migration-contract.py
 python3 scripts/ci/check-k3s-release-boundaries.py
 python3 scripts/ci/check-database-table-ownership.py
@@ -20,7 +22,6 @@ python3 scripts/ci/test-generate-migrations-cli.py
 for directory in \
   services/identity/api/Migrations \
   services/education/api/Migrations \
-  services/content/api/Migrations \
   services/tasks/assignment-api/Migrations \
   services/solutions/api/Migrations \
   services/execution/api/Migrations; do
@@ -32,6 +33,8 @@ python3 scripts/ci/check-attempt-ownership-source.py
 python3 scripts/ci/test-yugabyte-smoke.py
 python3 scripts/ci/test-k3s-yugabyte-replication.py
 python3 scripts/ci/test-fedora-installer.py
+python3 scripts/ci/test-k3s-retired-language-contract.py
+python3 scripts/ci/test-retire-language-workloads.py
 python3 scripts/ci/test-s3-storage.py
 
 printf '\n========== K3S LAB: KUBERNETES GENERATOR ==========\n'

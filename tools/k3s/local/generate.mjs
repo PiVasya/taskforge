@@ -11,7 +11,7 @@ import {
 } from '../manifest.mjs';
 
 export const CORE_NAMES = Object.freeze([
-  'identity-api','education-api','content-api','tasks-api','solutions-api','execution-api'
+  'identity-api','education-api','tasks-api','solutions-api','execution-api'
 ]);
 export const OPTIONAL_NAMES = Object.freeze(DATABASE_SERVICES.map(x=>x.name).filter(x=>!CORE_NAMES.includes(x)));
 export const LOCAL_IMAGE_PREFIX='ghcr.io/pivasya/taskforge-k3s-lab';
@@ -98,8 +98,6 @@ const routes=[
  ['^/api/integrations/(?:telegram|discord|messengers)(?:/|$)','identity-api'],
  ['^/api/(?:courses|groups)(?:/|$)','education-api'],
  ['^/api/admin/groups(?:/|$)','education-api'],
- ['^/api/learning(?:/|$)','content-api'],
- ['^/api/admin/learning(?:/|$)','content-api'],
  ['^/api/(?:assignments|tests)(?:/|$)','tasks-api'],
  ['^/api/admin/(?:assignments|test-attempts|math-attempts)(?:/|$)','tasks-api'],
  ['^/api/me/(?:test-attempts|math-attempts)(?:/|$)','tasks-api'],

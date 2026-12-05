@@ -6,11 +6,11 @@
 
 - Полные исходники TaskForge, фронтенд и серверные проекты, для отдельной ветки K3s.
 - K3s на одном Linux ПК / VM, один YugabyteDB YSQL universe (один master, один tserver, RF=1, постоянные PVC). **RF=1 не обеспечивает отказоустойчивость** и не создаёт три копии данных.
-- Локальный профиль `core`: фронтенд, gateway, 6 API (`identity`, `education`, `content`, `tasks`, `solutions`, `execution`), `rating-worker`, Redis, RabbitMQ и SeaweedFS 4.56 (S3).
+- Локальный профиль `core`: фронтенд, gateway, 5 API (`identity`, `education`, `tasks`, `solutions`, `execution`), `rating-worker`, Redis, RabbitMQ и SeaweedFS 4.56 (S3).
 - Отдельные пространства имён `taskforge-k3s-lab` и `taskforge-k3s-lab-db`; базы `taskforge_k3s_*`; секреты создаются локально; доступ к сайту через `127.0.0.1:18080`.
-- Новый CI `.github/workflows/k3s-sandbox-ci.yml`: проверка Kubernetes и Docker-контекстов, .NET 10 build и тесты, все фронтенд-тесты, сборка всех 7 Docker-образов без публикации, EF-миграции на временной YugabyteDB и отдельные GHCR-образы `taskforge-k3s-lab` с SHA-тегами. **Никакого автоматического деплоя на VPS или в production.**
+- Новый CI `.github/workflows/k3s-sandbox-ci.yml`: проверка Kubernetes и Docker-контекстов, .NET 10 build и тесты, все фронтенд-тесты, выбор затронутых OCI-образов из 27, EF-миграции на временной YugabyteDB и отдельные GHCR-образы `taskforge-k3s-lab` с SHA-тегами. **Никакого автоматического деплоя на VPS или в production.**
 - В исходниках сохранён необязательный функционал других микросервисов, но в режиме `core` он **не развёрнут**. Компиляторные runner'ы и SQL-песочницы тоже не поднимаются.
-- Старая CT SPA, выделенный CT quiz-api, LLM-агент и прежние `deploy/prod`, `deploy/dev`, `deploy/cluster`, `scripts/prod`, `develop-*` workflows удалены из **этого дерева**. Обычные тестовые и математические задания остались.
+- Отдельный проект подготовки по русскому языку (каталог, части A/B, учебные Telegram-боты), LLM-агент и прежние `deploy/prod`, `deploy/dev`, `deploy/cluster`, `scripts/prod`, `develop-*` workflows удалены из **этого дерева**. Обычные тестовые и математические задания остались.
 
 **Важно:** живую совместимость каждого EF Core migration с YugabyteDB и запуск сайта можно подтвердить только на реальном K3s. Локальные Node-тесты и статические проверки не заменяют этот запуск. Данные со старого PostgreSQL здесь НЕ импортированы.
 
@@ -37,10 +37,10 @@ rating-worker. Проверку на реальной YugabyteDB выполни�
 При push ветки `cluster-v2` или `k3s-*`/`k3s/**` выполняется `.github/workflows/k3s-sandbox-ci.yml`:
 
 1. Проверяет изоляцию манифестов, Docker-контексты и скрипты K3s.
-2. Собирает шесть API на .NET 10, запускает их тесты и **все** фронтенд-тесты; собирает React.
-3. Отдельный job собирает **восемь настоящих Docker-образов без публикации**, проверяя ровно те build context, которые используются локально.
-4. Поднимает **временную** YugabyteDB YSQL RF1 в GitHub Actions, создаёт отдельные базы `taskforge_k3s_*`, пытается применить все шесть наборов EF-миграций и проверяет таблицы и запись/чтение.
-5. Только после успешных проверок публикует восемь образов в отдельном GHCR-каталоге `ghcr.io/<owner>/taskforge-k3s-lab/<image>:<SHA>`.
+2. Собирает затронутые .NET-проекты, запускает их тесты и **все** фронтенд-тесты; собирает React.
+3. Проверяет настоящий Nginx и SeaweedFS в CI.
+4. Поднимает **временную** YugabyteDB YSQL RF1 в GitHub Actions, создаёт 11 отдельных баз `taskforge_k3s_*`, применяет EF-миграции и проверяет таблицы и запись/чтение.
+5. Только после успешных проверок собирает и публикует затронутые образы в отдельном GHCR-каталоге `ghcr.io/<owner>/taskforge-k3s-lab/<image>:<SHA>`.
 
 CI не использует работающий PostgreSQL, старые GHCR-теги `:develop`/`:latest`, SSH к VPS или production secrets. GitHub Actions не умеет сам развёртывать на домашний ПК без отдельного self-hosted runner — поэтому для первого локального запуска используются следующие команды.
 

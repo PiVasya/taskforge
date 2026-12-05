@@ -16,12 +16,12 @@ TF_K3S_DB_SECRET_JSON="$secrets" python3 - <<'PY'
 import base64,json,os,re,sys
 names={
   'identity-api':'taskforge_identity','education-api':'taskforge_education',
-  'content-api':'taskforge_content','tasks-api':'taskforge_tasks',
+  'tasks-api':'taskforge_tasks',
   'solutions-api':'taskforge_solutions','execution-api':'taskforge_execution',
   'ai-api':'taskforge_ai','support-api':'taskforge_support',
   'minecraft-api':'taskforge_minecraft','files-api':'taskforge_files',
   'notifications-api':'taskforge_notifications','observability-api':'taskforge_observability',
-  'rating-worker':'taskforge_solutions','telegram-quiz-bot':'taskforge_telegram_quiz',
+  'rating-worker':'taskforge_solutions',
 }
 secret=json.loads(os.environ['TF_K3S_DB_SECRET_JSON'])
 data=secret.get('data') or {}
@@ -49,5 +49,5 @@ for name,db in names.items():
 if errors:
   for msg in errors:print('ERROR:',msg,file=sys.stderr)
   sys.exit(1)
-print('PASS: checked all 14 DB connection secrets (no credential values printed).')
+print('PASS: checked all 12 DB connection secrets (no credential values printed).')
 PY

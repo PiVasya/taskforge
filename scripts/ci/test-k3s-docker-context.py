@@ -19,7 +19,7 @@ spec.loader.exec_module(checker)
 
 class AllDotnetDockerContextTests(unittest.TestCase):
     def test_every_dotnet_image_is_checked(self):
-        self.assertEqual(len(checker.project_specs(checker.load_images())), 18)
+        self.assertEqual(len(checker.project_specs(checker.load_images())), 16)
         checker.check()
 
     def test_missing_shared_copy_is_detectable_before_push(self):

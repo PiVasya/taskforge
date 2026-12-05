@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       build_all:
-        description: Explicitly rebuild and publish all 29 K3s images.
+        description: Explicitly rebuild and publish all 27 K3s images.
         type: boolean
         default: false
       images:
@@ -104,7 +104,7 @@ jobs:
               dotnet_count=len(json.load(source)['include'])
           with open(sys.argv[2], 'a') as output:
               output.write(f'dotnet_count={dotnet_count}\n')
-          print(f'Selected {count} of 29 images ({dotnet_count} .NET projects)')
+          print(f'Selected {count} of 27 images ({dotnet_count} .NET projects)')
           PYMATRIX
 
   k3s-manifests:
@@ -145,7 +145,6 @@ jobs:
           for dir in \
             services/identity/api/Migrations \
             services/education/api/Migrations \
-            services/content/api/Migrations \
             services/tasks/assignment-api/Migrations \
             services/solutions/api/Migrations \
             services/execution/api/Migrations; do
@@ -172,6 +171,10 @@ jobs:
         run: python3 scripts/ci/test-k3s-yugabyte-replication.py
       - name: Regression-test Fedora lab installer and network preflight
         run: python3 scripts/ci/test-fedora-installer.py
+      - name: Verify retired service inventories and guarded local cleanup
+        run: |
+          python3 scripts/ci/test-k3s-retired-language-contract.py
+          python3 scripts/ci/test-retire-language-workloads.py
       - name: Regression-test S3 protocol, authorization and cleanup
         run: python3 scripts/ci/test-s3-storage.py
       - name: Real isolated SeaweedFS S3 integration test
@@ -325,7 +328,7 @@ jobs:
       - name: Initialize isolated service databases
         shell: bash
         run: bash scripts/ci/yugabyte-smoke.sh create
-      - name: Apply EF Core migrations (all thirteen service databases)
+      - name: Apply EF Core migrations (all eleven service databases)
         shell: bash
         run: bash scripts/ci/yugabyte-smoke.sh migrate
       - name: Validate schema and read/write operations

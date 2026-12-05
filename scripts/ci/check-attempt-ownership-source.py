@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Guard the local-only K3s split: Tasks definitions, Solutions all attempts."""
 from pathlib import Path
+from local_gateway_contract import assert_admin_feed_gateway
 root = Path(__file__).resolve().parents[2]
 def source(p): return (root/p).read_text(encoding='utf-8-sig')
 tasks = source('services/tasks/assignment-api/Data/TasksDbContext.cs')
@@ -26,5 +27,5 @@ files = [* (root/'services/tasks/assignment-api/Endpoints').rglob('*.cs'),
 for p in files:
     text = p.read_text(encoding='utf-8-sig')
     assert 'db.Attempts' not in text, p
-assert "['^/api/admin/task-solution-events$','solutions-api']" in source('tools/k3s/local/generate.mjs')
+assert_admin_feed_gateway()
 print('PASS: single Solutions attempt owner for five types, Tasks definitions only, single SSE owner')

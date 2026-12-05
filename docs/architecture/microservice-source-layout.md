@@ -52,4 +52,4 @@ Migrations/                   # EF Core migrations
 - policy/analyzer helpers отдельно от runner/http pipeline;
 - DTO/records отдельно от сценарных классов, если они разрастаются.
 
-Текущий проход дополнительно разделил AI worker, execution worker и Telegram quiz bot, где после первичного разнесения ещё оставались файлы по 700-1400 строк.
+Текущий проход дополнительно разделил execution worker, где после первичного разнесения ещё оставались файлы по 700-1400 строк.

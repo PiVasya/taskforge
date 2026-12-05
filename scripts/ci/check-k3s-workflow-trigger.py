@@ -27,6 +27,7 @@ def check():
         '.github/workflows/minecraft-plugins-build.yml',
         'deploy/prod', 'deploy/dev', 'deploy/cluster',
         'services/ai/worker', 'apps/web-ct', 'services/tasks/quiz-api',
+        'services/content/api', 'services/bots/telegram-quiz-bot',
     ]
     extra = [str(p) for name in legacy if (p := ROOT/name).exists()]
     assert not extra, f'Legacy files will break CI or compromise isolation: {extra}'

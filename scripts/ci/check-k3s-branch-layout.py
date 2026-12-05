@@ -15,6 +15,8 @@ FORBIDDEN=(
     'services/ai/worker',
     'apps/web-ct',
     'services/tasks/quiz-api',
+    'services/content/api',
+    'services/bots/telegram-quiz-bot',
     'deploy/prod',
     'deploy/dev',
     'deploy/cluster',
