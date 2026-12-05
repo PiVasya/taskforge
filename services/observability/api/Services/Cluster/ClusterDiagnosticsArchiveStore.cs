@@ -57,7 +57,7 @@ public sealed class ClusterDiagnosticsArchiveStore(
         else if (!input.CanSeek) throw new InvalidOperationException("Diagnostics archive stream is non-seekable and has no Content-Length.");
         await _s3.PutObjectAsync(put, ct);
 
-        // Read metadata back from MinIO instead of trusting the upstream Content-Length.
+        // Read metadata back from S3 instead of trusting the upstream Content-Length.
         // This also verifies that the object is visible before we remove the in-memory job.
         var metadata = await _s3.GetObjectMetadataAsync(new GetObjectMetadataRequest
         {
@@ -69,7 +69,7 @@ public sealed class ClusterDiagnosticsArchiveStore(
             EncodeId(key), safeNode, safeJob, safeFile, metadata.ContentLength,
             createdAt, createdAt.AddDays(RetentionDays));
         _logger.LogInformation(
-            "Stored cluster diagnostics archive in MinIO: node={Node} job={JobId} key={Key} bytes={Bytes} retentionDays={RetentionDays}",
+            "Stored cluster diagnostics archive in S3: node={Node} job={JobId} key={Key} bytes={Bytes} retentionDays={RetentionDays}",
             safeNode, safeJob, key, metadata.ContentLength, RetentionDays);
         return archive;
     }
@@ -130,7 +130,7 @@ public sealed class ClusterDiagnosticsArchiveStore(
             await _s3.DeleteObjectAsync(new DeleteObjectRequest { BucketName = _bucket, Key = key }, ct);
         }
         if (expired.Count > 0)
-            _logger.LogInformation("Deleted {Count} expired cluster diagnostics archives from MinIO (retention {RetentionDays} days).", expired.Count, RetentionDays);
+            _logger.LogInformation("Deleted {Count} expired cluster diagnostics archives from S3 (retention {RetentionDays} days).", expired.Count, RetentionDays);
         return expired.Count;
     }
 

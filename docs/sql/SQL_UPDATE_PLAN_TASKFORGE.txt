@@ -1028,7 +1028,7 @@ Student sandbox не должен иметь:
 - Internet egress;
 - доступ к identity-api;
 - доступ к gateway;
-- доступ к MinIO credentials;
+- доступ к S3 credentials;
 - server admin права.
 
 Обычный database sandbox может разрешать:
@@ -1182,7 +1182,7 @@ sql-postgres для заданий НЕ является production PostgreSQL T
 --------------------------------
 Авторитетный источник:
 - SqlDataset/SqlDatasetVersion в business DB;
-- immutable logical artifacts/manifest при необходимости в MinIO.
+- immutable logical artifacts/manifest при необходимости в S3.
 
 A/B могут независимо восстановить свои локальные materialization/golden/pool.
 

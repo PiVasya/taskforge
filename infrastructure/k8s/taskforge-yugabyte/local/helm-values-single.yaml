@@ -9,9 +9,19 @@ yugabytedUi:
   enabled: false
 tls:
   enabled: false
+# In single-AZ mode the Yugabyte chart derives replication_factor from replicas.master.
+# The verifier checks the effective RF of the running universe, not this YAML.
 replicas:
   master: 1
   tserver: 1
+# Helm --wait must wait for the database, not merely running containers.
+# Chart-native Master HTTP and TServer YSQL/YCQL readiness checks.
+master:
+  readinessProbe:
+    enabled: true
+tserver:
+  readinessProbe:
+    enabled: true
 storage:
   ephemeral: false
   master:

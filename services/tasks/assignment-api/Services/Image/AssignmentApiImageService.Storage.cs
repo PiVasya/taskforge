@@ -33,7 +33,7 @@ internal static partial class AssignmentApiImageService
             AddInternalKey(msg, cfg);
             using var response = await client.SendAsync(msg, ct);
             var bytes = await response.Content.ReadAsByteArrayAsync(ct);
-            if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Не удалось получить эталонную картинку из MinIO/files-api: {(int)response.StatusCode} {System.Text.Encoding.UTF8.GetString(bytes)}");
+            if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Не удалось получить эталонную картинку из S3/files-api: {(int)response.StatusCode} {System.Text.Encoding.UTF8.GetString(bytes)}");
             var contentType = response.Content.Headers.ContentType?.MediaType ?? test.ExpectedImageContentType ?? "image/png";
             return new LoadedImageBytes(bytes, contentType, test.ExpectedImageFileName ?? Path.GetFileName(test.ExpectedImageKey));
         }
@@ -62,7 +62,7 @@ internal static partial class AssignmentApiImageService
         AddInternalKey(msg, cfg);
         using var response = await client.SendAsync(msg, ct);
         var raw = await response.Content.ReadAsStringAsync(ct);
-        if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"files-api не сохранил expected image в MinIO: {(int)response.StatusCode} {raw}");
+        if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"files-api не сохранил expected image в S3: {(int)response.StatusCode} {raw}");
         using var doc = JsonDocument.Parse(raw);
         var root = doc.RootElement;
         var key = root.TryGetProperty("key", out var k) ? k.GetString() : null;

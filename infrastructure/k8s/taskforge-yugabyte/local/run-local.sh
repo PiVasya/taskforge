@@ -26,13 +26,16 @@ node "$SOURCE/tools/k3s/local/generate.mjs" "$PROFILE" "$RENDER"
 "$THIS/smoke-write.sh"
 "$THIS/init-secrets.sh"
 kubectl apply -f "$RENDER/01-infra.json.yaml"
-echo 'Waiting for Redis, RabbitMQ and MinIO...'
-for dep in redis rabbitmq minio; do
-  kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=240s || { kubectl -n taskforge-k3s-lab get pods; exit 1; }
+echo 'Waiting for Redis, RabbitMQ and SeaweedFS...'
+for dep in redis rabbitmq seaweedfs; do
+  if ! kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=360s; then
+    kubectl -n taskforge-k3s-lab get pods -o wide >&2 || true
+    kubectl -n taskforge-k3s-lab describe "deployment/$dep" >&2 || true
+    kubectl -n taskforge-k3s-lab get events --sort-by=.lastTimestamp | tail -30 >&2 || true
+    exit 1
+  fi
 done
-# MinIO bucket used by TaskForge. Idempotent, without public credentials in YAML.
-kubectl -n taskforge-k3s-lab apply -f "$THIS/minio-bucket-job.yaml"
-kubectl -n taskforge-k3s-lab wait --for=condition=complete job/taskforge-k3s-lab-minio-bucket --timeout=180s || { kubectl -n taskforge-k3s-lab logs job/taskforge-k3s-lab-minio-bucket; exit 1; }
+"$THIS/verify-storage.sh" direct
 echo 'Applying one-shot EF migrations (fresh local YSQL database only).'
 # Job pod templates are immutable. Recreate only COMPLETED sandbox migration Jobs
 # on re-deploy so a new local image runs its latest EF migrations.
@@ -70,15 +73,28 @@ PYDB
 done
 kubectl -n taskforge-k3s-lab apply -f "$RENDER/03-apis.json.yaml"
 kubectl -n taskforge-k3s-lab apply -f "$RENDER/04-web.json.yaml"
-# Images are imported into containerd with a local-only tag. A repeated apply
-# does not change the PodSpec, so restart Deployments to use the rebuilt image.
-for dep in identity-api education-api content-api tasks-api solutions-api execution-api rating-worker front; do
+# Derive deployment names from the exact selected manifests. Previously all-api
+# only restarted/checked the core subset, hiding failures in optional APIs.
+python3 - "$RENDER/03-apis.json.yaml" "$RENDER/04-web.json.yaml" > "$RENDER/deployments.list" <<'PYDEP'
+import json,sys
+for path in sys.argv[1:]:
+    for segment in open(path,encoding='utf-8').read().strip().split('\n---\n'):
+        item=json.loads(segment)
+        if item['kind']=='Deployment':
+            print(item['metadata']['name'])
+PYDEP
+mapfile -t deployments < "$RENDER/deployments.list"
+((${#deployments[@]})) || { echo 'No rendered deployments' >&2; exit 1; }
+# Images use a local-only mutable tag. Restart every rendered deployment so a
+# repeated installation actually uses the rebuilt image, including optional APIs.
+for dep in "${deployments[@]}"; do
   kubectl -n taskforge-k3s-lab rollout restart "deployment/$dep"
 done
-for dep in identity-api education-api content-api tasks-api solutions-api execution-api rating-worker front local-gateway; do
+for dep in "${deployments[@]}"; do
   echo "Checking deployment/$dep"
   kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=300s || { kubectl -n taskforge-k3s-lab get pods; exit 1; }
 done
+"$THIS/verify-storage.sh" gateway
 echo
 printf '%s\n' 'K3s starter deployed. In a new terminal run:' \
   '  kubectl -n taskforge-k3s-lab port-forward --address 127.0.0.1 svc/local-gateway 18080:8080' \

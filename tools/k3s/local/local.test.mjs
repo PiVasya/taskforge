@@ -1,9 +1,10 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {CORE_NAMES,OPTIONAL_NAMES,buildLocalManifests,gatewayConfig,writeLocalFiles,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG} from './generate.mjs';
+import {CORE_NAMES,OPTIONAL_NAMES,buildLocalManifests,gatewayConfig,writeLocalFiles,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG,GATEWAY_IMAGE,GATEWAY_VERSION} from './generate.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
 const patchLab=path.resolve(root,'../../../payload/infrastructure/k8s/taskforge-yugabyte/local');
@@ -32,10 +33,10 @@ test('Core deploys six DB-owning APIs plus rating worker, front, gateway and loc
  assert.ok(!m.apps.some(x=>x.metadata.name==='rating-worker'&&x.kind==='Service'), 'Worker must not expose an HTTP service');
  assert.deepEqual(new Set(m.dbNames),new Set(CORE_NAMES.map(s=>`taskforge_${s.replace('-api','')}`)));
  assert.equal(m.web.filter(x=>x.kind==='Deployment').length,2);
- assert.deepEqual(new Set(m.infra.filter(x=>x.kind==='Deployment').map(x=>x.metadata.name)),new Set(['redis','rabbitmq','minio']));
+ assert.deepEqual(new Set(m.infra.filter(x=>x.kind==='Deployment').map(x=>x.metadata.name)),new Set(['redis','rabbitmq','seaweedfs']));
  assert.equal(m.infra.filter(x=>x.kind==='PersistentVolumeClaim').length,3);
  assert.equal(m.infra.filter(x=>x.kind==='Namespace').length,1);
- assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,1);
+ assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,3);
  assert.ok(m.infra.some(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config'));
  for(const obj of m.apps.filter(x=>x.kind==='Deployment')){
   assert.equal(obj.spec.replicas,1);
@@ -82,14 +83,16 @@ test('Gateway prioritizes assignment/solution types, routes auth, course, live W
   assert.match(block[1],/proxy_set_header Connection "";/);
  }
  assert.match(s,/location \^~ \/taskforge-k3s-lab-files\//);
- assert.match(s,/minio\.taskforge-k3s-lab\.svc\.cluster\.local:9000/);
- assert.match(s,/proxy_set_header Host \$http_host/);
+ assert.match(s,/seaweedfs\.taskforge-k3s-lab\.svc\.cluster\.local:8333/);
+ assert.match(s,/proxy_set_header Host \$tf_public_host/);
 });
 
 test('Local generator is deterministic and refuses overwriting existing output',()=>{
  const dir=fs.mkdtempSync(path.join((process.env.TMPDIR||'/tmp'),'tf-k3s-test-'));
  try{
   writeLocalFiles(dir+'/generated','core');
+  const inventory=JSON.parse(fs.readFileSync(dir+'/generated/inventory.json','utf8'));
+  assert.ok(inventory.thirdPartyImages.includes(GATEWAY_IMAGE));
   const a=fs.readFileSync(dir+'/generated/03-apis.json.yaml','utf8');
   assert.throws(()=>writeLocalFiles(dir+'/generated','core'),/Refusing to overwrite/);
   writeLocalFiles(dir+'/again','core');
@@ -103,8 +106,15 @@ test('gateway ConfigMap mounts as read-only directory, not fragile file subPath'
  const m=buildLocalManifests('core');
  const gateway=m.web.find(x=>x.kind==='Deployment'&&x.metadata.name==='local-gateway');
  const c=gateway.spec.template.spec.containers[0];
+ assert.equal(c.image,'docker.io/library/nginx:1.30.8-alpine');
+ assert.equal(c.image,GATEWAY_IMAGE);
+ assert.ok(c.args.join(' ').includes('nginx version: nginx/'+GATEWAY_VERSION));
+ assert.match(c.args.join(' '),/nginx -t;/);
  assert.deepEqual(c.volumeMounts,[{name:'gateway-config',mountPath:'/etc/nginx/taskforge-lab',readOnly:true}]);
  assert.match(c.args.join(' '),/\/etc\/nginx\/taskforge-lab\/site\.conf/);
+ const site=m.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config').data['site.conf'];
+ assert.match(site,/http2 on;/);
+ assert.equal(gateway.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256'],createHash('sha256').update(site).digest('hex'));
 });
 
 test('K3s runtime scripts use local-only acknowledgement and no app-level multi-write',()=>{
@@ -117,4 +127,33 @@ test('K3s runtime scripts use local-only acknowledgement and no app-level multi-
  assert.match(s,/--from-file=/);
  assert.doesNotMatch(s,/postgres:5432/);
  assert.match(s,/Port=5433/);
+});
+
+test('SeaweedFS uses dedicated volume, scoped credentials, private S3 and independent endpoints',()=>{
+ for(const profile of ['core','all-api']){
+  const m=buildLocalManifests(profile);
+  const all=[...m.infra,...m.jobs,...m.apps,...m.web];
+  assert.doesNotMatch(JSON.stringify(all),/minio|taskforge-prod|https?:\/\/(?:[a-z0-9-]+\.)?taskforge\.by/i);
+  const store=m.infra.find(x=>x.kind==='Deployment'&&x.metadata.name==='seaweedfs');
+  const pod=store.spec.template.spec;
+  const c=pod.containers[0];
+  assert.equal(c.image,'docker.io/chrislusf/seaweedfs:4.56');
+  assert.equal(pod.volumes[0].persistentVolumeClaim.claimName,'seaweedfs-data');
+  assert.equal(pod.automountServiceAccountToken,false);
+  assert.equal(c.startupProbe.tcpSocket.port,8333);
+  assert.equal(c.readinessProbe.tcpSocket.port,8333);
+  assert.equal(c.env.find(x=>x.name==='AWS_ACCESS_KEY_ID').valueFrom.secretKeyRef.name,'taskforge-s3-secrets');
+  assert.equal(c.env.find(x=>x.name==='AWS_SECRET_ACCESS_KEY').valueFrom.secretKeyRef.key,'S3_SECRET_KEY');
+  assert.equal(c.env.find(x=>x.name==='S3_BUCKET').value,'taskforge-k3s-lab-files');
+  assert.ok(c.args.includes('-admin.allowInsecureBind=false'));
+  assert.ok(c.args.includes('-webdav.allowInsecureBind=false'));
+  const svc=m.infra.find(x=>x.kind==='Service'&&x.metadata.name==='seaweedfs');
+  assert.deepEqual(svc.spec.ports.map(x=>x.port),[8333]);
+  const ingress=m.infra.find(x=>x.metadata.name==='seaweedfs-s3-only');
+  assert.deepEqual(ingress.spec.ingress,[{from:[{podSelector:{}}],ports:[{protocol:'TCP',port:8333}]}]);
+  const config=m.infra.find(x=>x.metadata.name==='taskforge-app-config').data;
+  assert.equal(config.S3__Endpoint,'http://seaweedfs:8333');
+  assert.equal(config.S3__PublicEndpoint,'http://127.0.0.1:18080');
+  assert.equal(config.ClusterTelemetry__AgentUrls,'');
+ }
 });

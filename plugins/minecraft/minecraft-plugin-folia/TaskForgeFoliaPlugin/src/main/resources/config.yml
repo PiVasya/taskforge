@@ -9,7 +9,7 @@ security:
   allowedIps: []
 
 taskforge:
-  apiBaseUrl: "https://taskforge.by"
+  apiBaseUrl: "" # Explicit URL of this independent installation
   pluginKey: ""
   timeoutSeconds: 5
 

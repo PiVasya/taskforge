@@ -1,0 +1,374 @@
+#!/usr/bin/env python3
+"""Behavioral regression tests for Fedora's installer/preflight; no root or cluster required."""
+import base64
+import importlib.util
+import json
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+LOCAL = ROOT / 'infrastructure/k8s/taskforge-yugabyte/local'
+spec = importlib.util.spec_from_file_location('fedora_preflight', LOCAL / 'fedora-preflight.py')
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cred_spec = importlib.util.spec_from_file_location('local_credentials', LOCAL / 'check-local-credentials.py')
+creds = importlib.util.module_from_spec(cred_spec)
+cred_spec.loader.exec_module(creds)
+
+
+def result(code=0, stdout='', stderr=''):
+    return subprocess.CompletedProcess([], code, stdout, stderr)
+
+
+class FakeFirewall(mod.Firewall):
+    def __init__(self, *, runtime=None, saved=None, default=mod.ZONE, forward=True, active=True, save_fails=False):
+        super().__init__()
+        self.current, self.saved = runtime, saved
+        self.default, self.forward, self.active = default, forward, active
+        self.save_fails = save_fails
+        self.changes = []
+
+    def fw(self, *args, check=True):
+        permanent = '--permanent' in args
+        if '--state' in args:
+            return result(0, 'running') if self.active else result(252, 'not running')
+        if '--get-default-zone' in args:
+            return result(stdout=self.default)
+        if '--get-zone-of-interface=cni0' in args:
+            zone = self.saved if permanent else self.current
+            # Upstream firewall-cmd fail('no zone') -> stderr, exit 2.
+            return result(stdout=zone) if zone else result(2, stderr='no zone\n')
+        if '--query-forward' in args:
+            return result(0 if self.forward else 1, 'yes' if self.forward else 'no')
+        if '--add-interface=cni0' in args:
+            self.changes.append(('add', permanent))
+            if permanent and self.save_fails:
+                raise mod.Blocked('simulated permanent save error')
+            if permanent:
+                self.saved = mod.ZONE
+            else:
+                self.current = mod.ZONE
+            return result(stdout='success')
+        if '--remove-interface=cni0' in args:
+            self.changes.append(('remove', permanent))
+            if permanent:
+                self.saved = None
+            else:
+                self.current = None
+            return result(stdout='success')
+        raise AssertionError(args)
+
+
+class FirewallTests(unittest.TestCase):
+    def setUp(self):
+        self.which = patch.object(mod.shutil, 'which', return_value='/usr/bin/firewall-cmd')
+        self.which.start()
+        self.addCleanup(self.which.stop)
+
+    def test_unbound_interface_output_contract(self):
+        fw = mod.Firewall()
+        for permanent in (False, True):
+            expected = ('--permanent', '--get-zone-of-interface=cni0') if permanent else ('--get-zone-of-interface=cni0',)
+            for response in (result(2, stderr='no zone\n'), result(0, stdout='no zone\n'),
+                             result(1, stdout='no zone\n'), result(2, stdout='no zone\n')):
+                with self.subTest(permanent=permanent, response=response):
+                    with patch.object(fw, 'fw', return_value=response) as cmd:
+                        self.assertIsNone(fw.binding(permanent))
+                        cmd.assert_called_once_with(*expected, check=False)
+
+    def test_zone_lookup_does_not_ignore_real_failures(self):
+        fw = mod.Firewall()
+        for response in (result(2, stderr='Authorization failed'), result(252, stderr='not running'),
+                         result(2), result(0), result(2, stdout='no zone', stderr='DBus error'),
+                         result(254, stderr='no zone'), result(0, stdout='invalid zone response'),
+                         result(0, stdout='FedoraWorkstation', stderr='unexpected error')):
+            with self.subTest(response=response), patch.object(fw, 'fw', return_value=response):
+                with self.assertRaisesRegex(mod.Blocked, r'permanent, exit '):
+                    fw.binding(True)
+
+    def test_user_report_runtime_zone_and_missing_permanent_binding(self):
+        fw = FakeFirewall(runtime=mod.ZONE)
+        seen = []
+        def probe():
+            seen.append((fw.current, fw.saved, list(fw.changes)))
+        mod.configure_network(fw, probe)
+        self.assertEqual(seen, [(mod.ZONE, None, [])])
+        self.assertEqual(fw.changes, [('add', True)])
+        self.assertEqual(fw.saved, mod.ZONE)
+        mod.configure_network(fw, lambda: None)
+        self.assertEqual(fw.changes, [('add', True)])
+
+    def test_exact_fedora_fix_and_persistence_after_probe(self):
+        fw = FakeFirewall()
+        def probe():
+            self.assertEqual(fw.current, mod.ZONE)
+            self.assertIsNone(fw.saved)
+        mod.configure_network(fw, probe)
+        self.assertEqual(fw.changes, [('add', False), ('add', True)])
+        self.assertEqual(fw.saved, mod.ZONE)
+        self.assertEqual(fw.current, mod.ZONE)
+
+    def test_failure_rolls_back_only_new_runtime_change(self):
+        fw = FakeFirewall()
+        def probe():
+            raise mod.Blocked('Pod -> Pod: no route to host')
+        with self.assertRaisesRegex(mod.Blocked, 'no route to host'):
+            mod.configure_network(fw, probe)
+        self.assertEqual(fw.changes, [('add', False), ('remove', False)])
+        self.assertIsNone(fw.current)
+        self.assertIsNone(fw.saved)
+
+    def test_manual_runtime_fix_is_saved_without_replacing(self):
+        fw = FakeFirewall(runtime=mod.ZONE)
+        mod.configure_network(fw, lambda: None)
+        self.assertEqual(fw.changes, [('add', True)])
+
+    def test_repeat_is_noop(self):
+        fw = FakeFirewall(runtime=mod.ZONE, saved=mod.ZONE)
+        mod.configure_network(fw, lambda: None)
+        self.assertEqual(fw.changes, [])
+
+    def test_saved_binding_restored_without_rewriting(self):
+        fw = FakeFirewall(saved=mod.ZONE)
+        mod.configure_network(fw, lambda: None)
+        self.assertEqual(fw.changes, [('add', False)])
+
+    def test_foreign_zone_forward_disabled_and_inactive_are_untouched(self):
+        for fw in (FakeFirewall(runtime='trusted'), FakeFirewall(saved='internal'),
+                   FakeFirewall(default='custom'), FakeFirewall(forward=False),
+                   FakeFirewall(active=False)):
+            with self.subTest(fw=fw.__dict__):
+                mod.configure_network(fw, lambda: None)
+                self.assertEqual(fw.changes, [])
+
+    def test_probe_failure_preserves_existing_rule(self):
+        fw = FakeFirewall(runtime=mod.ZONE)
+        with self.assertRaises(mod.Blocked):
+            mod.configure_network(fw, lambda: (_ for _ in ()).throw(mod.Blocked('failed')))
+        self.assertEqual(fw.changes, [])
+        self.assertEqual(fw.current, mod.ZONE)
+        self.assertIsNone(fw.saved)
+
+    def test_persistence_error_undoes_new_runtime_binding(self):
+        fw = FakeFirewall(save_fails=True)
+        with self.assertRaisesRegex(mod.Blocked, 'save error'):
+            mod.configure_network(fw, lambda: None)
+        self.assertEqual(fw.changes, [('add', False), ('add', True), ('remove', False)])
+        self.assertIsNone(fw.current)
+
+    def test_interruption_rolls_back(self):
+        fw = FakeFirewall()
+        with self.assertRaises(KeyboardInterrupt):
+            mod.configure_network(fw, lambda: (_ for _ in ()).throw(KeyboardInterrupt()))
+        self.assertEqual(fw.changes, [('add', False), ('remove', False)])
+
+
+class HostTests(unittest.TestCase):
+    def test_user_route_inventory_and_own_cni_routes(self):
+        routes = [{'dst': 'default', 'dev': 'hy2tun', 'table': 24682},
+                  {'dst': '10.42.0.0/24', 'dev': 'cni0'},
+                  {'dst': '10.42.0.0', 'dev': 'flannel.1', 'table': 'local'},
+                  {'dst': '10.42.0.1', 'dev': 'cni0', 'table': 'local'},
+                  {'dst': '10.50.0.0/24', 'dev': 'vadim'},
+                  {'dst': '10.203.0.0/30', 'dev': 'hy2-host'},
+                  {'dst': '172.20.0.0/16', 'dev': 'docker0'}]
+        self.assertEqual(mod.route_conflicts(routes, existing=True), [])
+        self.assertEqual(len(mod.route_conflicts(routes)), 3)
+
+    def test_foreign_route_overlap_blocks_even_on_existing_cluster(self):
+        self.assertTrue(mod.route_conflicts([{'dst': '10.42.0.0/16', 'dev': 'tun0'}], existing=True))
+        self.assertTrue(mod.route_conflicts([{'dst': '10.43.5.0/24', 'dev': 'br-old-taskforge'}], existing=True))
+        self.assertFalse(mod.route_conflicts([{'dst': '172.19.0.0/16', 'dev': 'docker0'}]))
+
+    def test_old_docker_network_without_route_detected(self):
+        with patch.object(mod, 'run', side_effect=[result(stdout='old123\n'), result(stdout='[{"Subnet":"10.43.0.0/24"}]')]):
+            with self.assertRaisesRegex(mod.Blocked, 'Docker network old123 overlaps'):
+                mod.check_docker_networks()
+
+    def test_namespace_ownership_and_foreign_cluster(self):
+        def ns(name, use=None):
+            return {'metadata': {'name': name, 'labels': {'taskforge.io/use': use}}}
+        allowed = [ns(x) for x in mod.SYSTEM] + [ns(name, label) for name, label in mod.LABS.items()]
+        mod.validate_namespaces(allowed)
+        for extra in (ns('production'), ns('taskforge-k3s-lab-db'), ns('taskforge-k3s-netcheck-x', 'foreign')):
+            with self.subTest(extra=extra), self.assertRaises(mod.Blocked):
+                mod.validate_namespaces(allowed + [extra])
+
+    def test_kubeconfig_remote_and_different_ca_blocked(self):
+        def config(server, ca):
+            return result(stdout=json.dumps({'clusters': [{'cluster': {'server': server, 'certificate-authority-data': ca}}]}))
+        local = config('https://127.0.0.1:6443', 'aaa')
+        with patch.object(mod, 'run', side_effect=[local, local]):
+            mod.compare_configs('/nonexistent/old', '/nonexistent/new')
+        with patch.object(mod, 'run', side_effect=[config('https://192.0.2.1:6443', 'aaa'), local]):
+            with self.assertRaisesRegex(mod.Blocked, 'not the local API'):
+                mod.compare_configs('/nonexistent/old', '/nonexistent/new')
+        with patch.object(mod, 'run', side_effect=[local, config('https://127.0.0.1:6443', 'bbb')]):
+            with self.assertRaisesRegex(mod.Blocked, 'different cluster'):
+                mod.compare_configs('/nonexistent/old', '/nonexistent/new')
+
+
+class NetworkTests(unittest.TestCase):
+    def execute_probe(self, fail=False):
+        created, calls = [], []
+        def kube(*args, **kwargs):
+            calls.append(args)
+            if args[:2] == ('create', '-f'):
+                created.append(json.loads(kwargs['data']))
+                return result()
+            if 'wget' in args:
+                if fail:
+                    return result(1, stderr='No route to host')
+                return result(stdout='taskforge-netcheck')
+            if 'get' in args and 'pod' in args:
+                return result(stdout=json.dumps({'status': {'podIP': '10.42.0.5' if 'probe-a' in args else '10.42.0.6'}}))
+            if 'get' in args and 'svc' in args:
+                return result(stdout=json.dumps({'spec': {'clusterIP': '10.43.0.50'}}))
+            if 'nslookup' in args or 'delete' in args or 'events' in args or 'pods,svc,endpoints' in args:
+                return result()
+            raise AssertionError(args)
+        with patch.object(mod, 'kube', side_effect=kube), patch.object(mod, 'run', return_value=result()), patch('time.sleep'):
+            if fail:
+                with self.assertRaisesRegex(mod.Blocked, 'No route to host'):
+                    mod.network_probe()
+            else:
+                mod.network_probe()
+        return created, calls
+
+    def test_real_probe_commands_and_cleanup(self):
+        created, calls = self.execute_probe()
+        ns = created[0]['metadata']['name']
+        self.assertTrue(ns.startswith(mod.PROBE_PREFIX))
+        self.assertEqual([x['kind'] for x in created], ['Namespace','Pod','Pod','Service'])
+        for pod in created[1:3]:
+            self.assertFalse(pod['spec']['automountServiceAccountToken'])
+            self.assertFalse(pod['spec'].get('hostNetwork', False))
+            self.assertTrue(pod['spec']['securityContext']['runAsNonRoot'])
+        self.assertEqual(created[3]['spec']['type'], 'ClusterIP')
+        urls = [x[-1] for x in calls if 'wget' in x]
+        self.assertEqual(urls, ['http://10.42.0.5:8080/health','http://10.42.0.6:8080/health',
+                                'http://10.43.0.50:8080/health',f'http://probe.{ns}.svc.cluster.local:8080/health'])
+        self.assertIn(('delete','namespace',ns,'--wait=false'), calls)
+
+    def test_failure_also_cleans_up_only_owned_probe_namespace(self):
+        created, calls = self.execute_probe(fail=True)
+        ns = created[0]['metadata']['name']
+        self.assertIn(('delete','namespace',ns,'--wait=false'), calls)
+        self.assertFalse(any('delete' in x and ns not in x for x in calls))
+
+
+class EntrypointTests(unittest.TestCase):
+    def test_help_and_invalid_argument_are_safe(self):
+        p = subprocess.run(['bash', str(LOCAL/'install-fedora.sh'), '--help'], capture_output=True, text=True, timeout=5)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('--prepare-only', p.stdout)
+        p = subprocess.run(['bash', str(LOCAL/'install-fedora.sh'), '--profile', 'prod'], capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('Choose core or all-api', p.stderr)
+
+    def test_scripts_executable_and_syntax(self):
+        for path in (LOCAL/'install-fedora.sh', LOCAL/'build-images.sh', LOCAL/'run-local.sh'):
+            self.assertTrue(path.stat().st_mode & 0o111, str(path))
+            subprocess.run(['bash','-n',str(path)],check=True,timeout=5)
+
+
+class CredentialTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / 'credentials.env'
+        self.local = {field: 'test-' + field for field in creds.FIELDS}
+        self.secret = {'data': {key: base64.b64encode(self.local[field].encode()).decode()
+                                 for field, key in creds.FIELDS.items()}}
+
+    def write(self):
+        self.path.write_text(''.join(f'{k}={v}\n' for k,v in self.local.items()))
+        self.path.chmod(0o600)
+
+    def test_clean_install_and_matching_credentials(self):
+        creds.check(self.path, False, None, False)
+        self.write()
+        creds.check(self.path, True, self.secret, True)
+
+    def test_existing_storage_or_secret_never_rotated(self):
+        for secret,pvcs in ((self.secret,False),(None,True)):
+            with self.subTest(secret=bool(secret),pvcs=pvcs), self.assertRaisesRegex(ValueError,'original credentials'):
+                creds.check(self.path, True, secret, pvcs)
+        self.assertFalse(self.path.exists())
+
+    def test_mismatch_and_insecure_file_fail_closed(self):
+        self.write()
+        self.secret['data']['REDIS_PASSWORD'] = base64.b64encode(b'wrong').decode()
+        with self.assertRaisesRegex(ValueError,'do not match'):
+            creds.check(self.path, True, self.secret, True)
+        self.path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError,'private regular file'):
+            creds.check(self.path, False, None, False)
+
+
+    def test_s3_credentials_are_independent_and_not_rotated(self):
+        s3 = self.path.with_name('s3-credentials.env')
+        self.write()
+        original = self.path.read_bytes()
+        creds.check(s3, True, None, False, creds.S3_FIELDS)
+        with self.assertRaisesRegex(ValueError, 'original credentials'):
+            creds.check(s3, True, None, True, creds.S3_FIELDS)
+        keys = {key: 'separate-' + key for key in creds.S3_FIELDS}
+        s3.write_text(''.join(f'{key}={value}\n' for key, value in keys.items()))
+        s3.chmod(0o600)
+        storage_secret = {'data': {key: base64.b64encode(value.encode()).decode() for key,value in keys.items()}}
+        creds.check(s3, True, storage_secret, True, creds.S3_FIELDS)
+        storage_secret['data']['S3_SECRET_KEY'] = base64.b64encode(b'wrong').decode()
+        with self.assertRaisesRegex(ValueError, 'do not match'):
+            creds.check(s3, True, storage_secret, True, creds.S3_FIELDS)
+        self.assertEqual(self.path.read_bytes(), original)
+
+
+class DeploymentTests(unittest.TestCase):
+    def test_every_rendered_deployment_is_checked_and_optional_failure_is_fatal(self):
+        # Exercise the actual run-local entrypoint and real manifest generator.
+        # Only the external cluster/DB operations are substituted.
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            scripts = d/'local'; scripts.mkdir()
+            shutil.copy2(LOCAL/'run-local.sh', scripts/'run-local.sh')
+            for name in ('guard-local-context','install-db','create-databases','smoke-write','init-secrets','verify-storage'):
+                f=scripts/(name+'.sh'); f.write_text('#!/bin/sh\nexit 0\n'); f.chmod(0o755)
+            calls=d/'calls.jsonl'
+            mock=d/'kubectl'
+            mock.write_text(r"""#!/usr/bin/env bash
+printf '%s\t' "$@" >> "$MOCK_CALLS"
+printf '\n' >> "$MOCK_CALLS"
+case " $* " in
+  *' get job '*) exit 1 ;;
+  *' rollout status deployment/support-api '*) [[ "$MOCK_FAIL" != 1 ]] || exit 7 ;;
+esac
+if [[ "${@: -1}" == '-' ]]; then cat >/dev/null; fi
+exit 0
+""")
+            mock.chmod(0o755)
+            helm=d/'helm'; helm.write_text('#!/bin/sh\nexit 0\n'); helm.chmod(0o755)
+            env=dict(os.environ,PATH=str(d)+os.pathsep+os.environ['PATH'],TASKFORGE_LOCAL_K3S_ACK='local-development-only',MOCK_CALLS=str(calls))
+            for failure in (False,True):
+                calls.unlink(missing_ok=True)
+                p=subprocess.run(['bash',str(scripts/'run-local.sh'),str(ROOT),'all-api'],env=dict(env,MOCK_FAIL='1' if failure else '0'),text=True,capture_output=True,timeout=60)
+                self.assertEqual(p.returncode==0,not failure,p.stdout+p.stderr)
+                commands=[line.rstrip('\t').split('\t') for line in calls.read_text().splitlines()]
+                restarted={x[-1] for x in commands if 'rollout' in x and 'restart' in x}
+                self.assertEqual(len(restarted),15)
+                for name in ('ai-api','support-api','minecraft-api','files-api','notifications-api','observability-api'):
+                    self.assertIn('deployment/'+name,restarted)
+                if not failure:
+                    checked={next(y for y in x if y.startswith('deployment/')) for x in commands if 'rollout' in x and 'status' in x}
+                    self.assertTrue(restarted.issubset(checked))
+                else:
+                    self.assertNotIn('K3s starter deployed',p.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

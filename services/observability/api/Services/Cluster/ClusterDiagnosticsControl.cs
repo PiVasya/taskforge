@@ -202,7 +202,7 @@ public sealed partial class ClusterTelemetryService
         }
         catch (Exception ex)
         {
-            ClusterLogger.LogWarning(ex, "Unable to list stored cluster diagnostics archives from MinIO.");
+            ClusterLogger.LogWarning(ex, "Unable to list stored cluster diagnostics archives from S3.");
             throw new ClusterDiagnosticsException(StatusCodes.Status503ServiceUnavailable, "DIAGNOSTICS_ARCHIVE_STORAGE_UNAVAILABLE", "Хранилище сохранённых архивов диагностики временно недоступно.");
         }
     }
@@ -223,7 +223,7 @@ public sealed partial class ClusterTelemetryService
         }
         catch (Exception ex)
         {
-            ClusterLogger.LogWarning(ex, "Unable to stream stored cluster diagnostics archive from MinIO.");
+            ClusterLogger.LogWarning(ex, "Unable to stream stored cluster diagnostics archive from S3.");
             throw new ClusterDiagnosticsException(StatusCodes.Status503ServiceUnavailable, "DIAGNOSTICS_ARCHIVE_STORAGE_UNAVAILABLE", "Сохранённый архив диагностики временно недоступен.");
         }
     }
@@ -249,7 +249,7 @@ public sealed partial class ClusterTelemetryService
                 if (now - _lastDiagnosticsArchiveCleanupUtc >= TimeSpan.FromHours(1))
                 {
                     // Throttle cleanup attempts as well as successful cleanups. A temporary
-                    // MinIO outage must not turn the five-second persistence loop into log spam.
+                    // S3 outage must not turn the five-second persistence loop into log spam.
                     _lastDiagnosticsArchiveCleanupUtc = now;
                     await DiagnosticsArchiveStore.CleanupExpiredAsync(stoppingToken);
                 }
@@ -260,7 +260,7 @@ public sealed partial class ClusterTelemetryService
             }
             catch (Exception ex)
             {
-                // Diagnostics persistence is deliberately best-effort: MinIO or a
+                // Diagnostics persistence is deliberately best-effort: S3 or a
                 // remote agent outage must never affect cluster telemetry/readiness.
                 ClusterLogger.LogWarning(ex, "Cluster diagnostics archive persistence iteration failed.");
             }
@@ -337,7 +337,7 @@ public sealed partial class ClusterTelemetryService
         await using var stream = await response.Content.ReadAsStreamAsync(ct);
         var stored = await DiagnosticsArchiveStore.SaveAsync(
             nodeId, jobId, safe, stream, response.Content.Headers.ContentType?.ToString(), response.Content.Headers.ContentLength, ct);
-        Console.WriteLine($"[TFDIAG MINIO STORED] node={nodeId} job={jobId} archiveId={stored.Id} file={stored.FileName} bytes={stored.SizeBytes} expires={stored.ExpiresAt:O} utc={DateTimeOffset.UtcNow:O}");
+        Console.WriteLine($"[TFDIAG S3 STORED] node={nodeId} job={jobId} archiveId={stored.Id} file={stored.FileName} bytes={stored.SizeBytes} expires={stored.ExpiresAt:O} utc={DateTimeOffset.UtcNow:O}");
     }
 
     private DiagnosticsTarget ResolveDiagnosticsTarget(string nodeId, string jobId)

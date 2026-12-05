@@ -3,6 +3,7 @@
 		respond "ok" 200
 	}
 
+	header X-Robots-Tag "noindex, nofollow"
 	root * /usr/share/caddy
 	encode zstd gzip
 

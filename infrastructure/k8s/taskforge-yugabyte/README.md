@@ -13,13 +13,15 @@ This directory provides:
 - `tools/k3s/generate.mjs` at the repository root: 12 API deployments/services, rating worker and independent Telegram bot deployments, plus 13 one-shot EF migration jobs, using existing K8s Secrets.
 - Program.cs changes in 12 API projects: opt-in Yugabyte engine guard and `Database:MigrationJobOnly` mode. The rating worker and Telegram quiz bot also reject a wrong SQL engine in K3s. Legacy Compose is untouched unless these flags are set.
 
-**Not included:** cluster networking, Cross-Cluster Kubernetes DNS, K3s install, YugabyteDB Anywhere/Operator installation, external HTTPS gateway, Redis/RabbitMQ/MinIO, execution worker/runner deployment, production credentials or TLS provisioning. Without those, a complete public TaskForge production rollout is not ready.
+**Not included:** cluster networking, Cross-Cluster Kubernetes DNS, K3s install, YugabyteDB Anywhere/Operator installation, external HTTPS gateway, Redis/RabbitMQ/S3, execution worker/runner deployment, production credentials or TLS provisioning. Without those, a complete public TaskForge production rollout is not ready.
 
 ## Lab on 3 independent physical K3s nodes
 
 Kubernetes node labels are intentional so RF=3 is not mistaken for 3 pods on one server. Three k3s virtual nodes on one physical host are not a fault-tolerant physical deployment.
 
 ```bash
+# Explicit kubeconfig for the isolated RF3 lab, never the default/old production cluster.
+export KUBECONFIG=/path/to/new-rf3-lab.yaml
 kubectl label node NODE_A taskforge.io/db-node=true
 kubectl label node NODE_B taskforge.io/db-node=true
 kubectl label node NODE_C taskforge.io/db-node=true
@@ -27,7 +29,7 @@ TASKFORGE_YUGABYTE_LAB_ACK=yes-lab-only bash infrastructure/k8s/taskforge-yugaby
 TASKFORGE_YUGABYTE_LAB_ACK=yes-lab-only bash infrastructure/k8s/taskforge-yugabyte/db/create-lab-databases.sh
 ```
 
-The scripts fail closed unless there are three ready, labeled schedulable Kubernetes nodes. The post-install checks require master and tserver pods on three distinct hosts, a YugabyteDB universe RF3 configuration and `SELECT COUNT(*) FROM yb_servers()` = 3. Chart version is pinned to **2026.1.3**; evaluate its exact compatibility and security posture before production. Kubernetes `local-path` disks and default unencrypted lab YSQL are **not** production-ready.
+The scripts fail closed unless there are three ready, labeled schedulable Kubernetes nodes. The post-install checks require master and tserver pods on three distinct hosts, a YugabyteDB universe RF3 configuration and `SELECT COUNT(*) FROM yb_servers()` = 3. The RF3 namespace is `taskforge-v2-db` and is ownership-labelled. Chart version is pinned to **2026.1.3**; evaluate its exact compatibility and security posture before production. Kubernetes `local-path` disks and default unencrypted lab YSQL are **not** production-ready.
 
 ## Real topology: separate K3s clusters per country
 
@@ -50,10 +52,10 @@ From the complete patched repository:
 
 ```bash
 node tools/k3s/generate.mjs \
-  --image-prefix ghcr.io/pivasya/taskforge-multinode \
+  --image-prefix ghcr.io/pivasya/taskforge-k3s-lab \
   --image-tag sha-REPLACE_WITH_PUBLISHED_IMMUTABLE_BUILD_TAG \
   --release stage5a \
-  --namespace taskforge \
+  --namespace taskforge-v2 \
   --replicas 2 \
   --out-dir /tmp/taskforge-k3s-generated
 ```
@@ -64,7 +66,7 @@ Generated:
 - `02-api-deployments.yaml`: two-replica Deployments and ClusterIP Services for 12 APIs, plus single-replica Deployments for `rating-worker` and the independent Telegram quiz bot. The workers do not get HTTP Services. All core APIs set `Database__RequireYugabyte=true`, `Database__MigrateOnStartup=false`, `Database__MigrationJobOnly=false`, and `Cluster__MultiNode=true`.
 - `database-ownership.json`: the exact current DB-to-service mapping. Historical `taskforge_telegram_quiz` is preserved. `content-api` correctly uses `ConnectionStrings__LearningConnection`.
 
-Expected existing objects in namespace `taskforge`:
+Expected existing objects in namespace `taskforge-v2` (label `taskforge.io/use=k3s-v2`):
 
 - Secret **taskforge-db-connections** with 14 keys named exactly after each API or worker image/service name. Each value is a complete Npgsql connection string for its **respective logical YugabyteDB database**, with host, YSQL port 5433, dedicated role/password, `SSL Mode=VerifyFull` and valid CA path for production.
 - ConfigMap **taskforge-app-config** with the non-secret settings and other service URLs.
@@ -73,33 +75,33 @@ Expected existing objects in namespace `taskforge`:
 
 `ConnectionStrings__LearningConnection` is used only for `content-api`. All other APIs and the rating worker use `ConnectionStrings__DefaultConnection`. Telegram quiz bot uses `ConnectionStrings__TelegramQuizDb` and disables its automatic startup migrations. This prevents an accidental write to an unconfigured implicit local PostgreSQL.
 
-Before applying workloads, bring up Redis, RabbitMQ, MinIO, gateways, dependency APIs, execution workers/runners, ingress and Secrets. Prevent duplicated external Telegram polling and stop the old bot before enabling the new replica. These generated Deployments are a baseline, **not** a complete application rollout. Some image-specific runtime settings/resources still need tuning. The TCP probe is only startup readiness, not an application-specific health gate.
+Before applying workloads, bring up Redis, RabbitMQ, S3, gateways, dependency APIs, execution workers/runners, ingress and Secrets. External integrations are opt-in and must use fresh credentials and explicit new endpoints. Do not stop or reuse a bot from another installation. These generated Deployments are a baseline, **not** a complete application rollout. Some image-specific runtime settings/resources still need tuning. The TCP probe is only startup readiness, not an application-specific health gate.
 
 Then, deliberately, in an isolated K3s environment with correct config:
 
 ```bash
-kubectl -n taskforge apply -f /tmp/taskforge-k3s-generated/01-db-migrations.yaml
-kubectl -n taskforge get jobs
+kubectl -n taskforge-v2 apply -f /tmp/taskforge-k3s-generated/01-db-migrations.yaml
+kubectl -n taskforge-v2 get jobs
 # Verify every migration Job succeeded; inspect logs if any failed.
-kubectl -n taskforge apply -f /tmp/taskforge-k3s-generated/02-api-deployments.yaml
+kubectl -n taskforge-v2 apply -f /tmp/taskforge-k3s-generated/02-api-deployments.yaml
 ```
 
-**Do not run this against a live destination containing a Voyager-imported schema without reconciling `__EFMigrationsHistory`.** Decide one owner of schema creation: either pre-approved EF migrations for a fresh K3s DB, OR Voyager's import + a carefully reviewed migration baseline. Running both will create conflicts. `Database__RequireYugabyte=true` rejects the *legacy PostgreSQL* connection, but does not by itself guarantee the YSQL schema is correct.
+**Do not run these Jobs against any previously imported schema without separately reviewing `__EFMigrationsHistory`.** Decide one owner of schema creation: either pre-approved EF migrations for a fresh K3s DB, OR Voyager's import + a carefully reviewed migration baseline. Running both will create conflicts. `Database__RequireYugabyte=true` rejects the *legacy PostgreSQL* connection, but does not by itself guarantee the YSQL schema is correct.
 
-## Source PostgreSQL to YSQL (small DB, intentional maintenance window)
+## Independence from other deployments
 
-Because data is modest, use an **offline** migration with a write freeze, not mandatory CDC/dual-writes. The existing production PostgreSQL is not changed by Stage 5. The safe sequence is:
+This tree is a fresh independent project. Neither the local installer nor the
+RF3 lab reads, imports, upgrades or removes any previous deployment. A future
+offline database transfer is a separate, explicitly authorized operation, not
+an installation step. Its source-to-target ownership mapping must be reviewed.
+S3 object bytes are not in YSQL; a later SQL-only transfer cannot recreate them.
+No automatic copy, replication, dual writes, shared credentials or old endpoint
+fallback is implemented.
 
-1. Back up **each** logical PostgreSQL database, verify recovery, save matching MinIO object backups and migration history.
-2. Block writes at DB/application boundary, including API, background workers, bots, queues, and any old container that can still write. Snapshot or settle in-flight execution work.
-3. For each database run YugabyteDB Voyager assessment, `export schema`, `analyze-schema`, **manually review** incompatibilities. Change source-to-target owner mappings where the new K3s architecture differs.
-4. Import compatible schema once, import data, then run versioned TaskForge-specific data transformations as needed. Do not regenerate IDs, lose completed math/test attempts, merge historical user tables, or silently drop JSONB.
-5. Validate row counts, user/assignment relationships, solution IDs, grades, imports, leaderboard, permissions, and checksum of MinIO object content. Verify database quorum and final app smoke tests before accepting writes.
-6. Redirect traffic and release the write fence. Retain immutable old PostgreSQL backup for recovery. After the new system accepts writes, simply pointing DNS back to PostgreSQL is **not** a safe rollback.
-
-Voyager can migrate data between PostgreSQL and YSQL, but cannot automatically rewrite arbitrary TaskForge business ownership models. For a 5–10 minute copy target, perform a timed full rehearsal before promising the maintenance duration.
-
-See https://docs.yugabyte.com/stable/yugabyte-voyager/migrate/ and https://docs.yugabyte.com/stable/yugabyte-voyager/migrate/offline-migrate/ .
+For Fedora the supported local path is SeaweedFS mini (`chrislusf/seaweedfs:4.56`),
+with its own `seaweedfs-data` PVC and signed S3 smoke tests. Distributed
+SeaweedFS, TLS, roles, metadata HA and production backup/restore are still to
+be designed and verified for the new multi-country cluster.
 
 ## Existing code and unresolved work
 

@@ -185,7 +185,7 @@ export default function ClusterDiagnosticsDialog({ open, nodes, initialNodeId, o
         setArchivesError(null);
       } catch (error) {
         if (disposed || controller.signal.aborted) return;
-        setArchivesError(handleApiError(error, false, 'Не удалось получить сохранённые архивы')?.primaryMessage || 'MinIO временно недоступен');
+        setArchivesError(handleApiError(error, false, 'Не удалось получить сохранённые архивы')?.primaryMessage || 'S3 временно недоступен');
       } finally {
         if (!disposed) setArchivesLoading(false);
       }
@@ -384,7 +384,7 @@ export default function ClusterDiagnosticsDialog({ open, nodes, initialNodeId, o
 
         <section className="tf-cluster-diagnostics-section tf-cluster-diagnostics-archives">
           <div className="tf-cluster-diagnostics-section-head">
-            <div><strong>Сохранённые архивы</strong><small>После завершения сборки архив автоматически сохраняется в MinIO на {archiveRetentionDays} дн. Просроченные файлы удаляются автоматически.</small></div>
+            <div><strong>Сохранённые архивы</strong><small>После завершения сборки архив автоматически сохраняется в S3 на {archiveRetentionDays} дн. Просроченные файлы удаляются автоматически.</small></div>
             {archivesLoading && <span className="tf-cluster-diagnostics-freshness"><Loader2 size={12} className="tf-cluster-spin" /> обновляем</span>}
           </div>
           {archivesError && <div className="tf-cluster-diagnostics-hint is-error">{archivesError}</div>}

@@ -64,15 +64,15 @@ internal static class FilesApiImageService
                 ContentType = validation.ContentType ?? "application/octet-stream",
                 AutoCloseStream = false
             }, ct);
-            log.LogInformation("Uploaded {Key} to MinIO bucket {Bucket}: {Size} bytes", key, bucket, file.Length);
+            log.LogInformation("Uploaded {Key} to S3 bucket {Bucket}: {Size} bytes", key, bucket, file.Length);
         }
         catch (AmazonS3Exception ex)
         {
-            return Problem(503, "MINIO_PUT_OBJECT_FAILED", "storage.put_object", "MinIO принял подключение, но не смог сохранить объект. Проверьте права bucket/access key и состояние MinIO.", ex.Message);
+            return Problem(503, "S3_PUT_OBJECT_FAILED", "storage.put_object", "S3 принял подключение, но не смог сохранить объект. Проверьте права bucket/access key и состояние S3.", ex.Message);
         }
         catch (Exception ex)
         {
-            return Problem(503, "FILE_UPLOAD_FAILED", "storage.put_object", "Не удалось загрузить файл в MinIO.", ex.Message);
+            return Problem(503, "FILE_UPLOAD_FAILED", "storage.put_object", "Не удалось загрузить файл в S3.", ex.Message);
         }
 
         var item = new StoredFile
@@ -90,7 +90,7 @@ internal static class FilesApiImageService
         }
         catch (Exception ex)
         {
-            return Problem(503, "FILE_METADATA_SAVE_FAILED", "database.metadata_save", "Файл загружен в MinIO, но не удалось сохранить метаданные в БД. Повторите действие или проверьте files-api/PostgreSQL.", ex.Message);
+            return Problem(503, "FILE_METADATA_SAVE_FAILED", "database.metadata_save", "Файл загружен в S3, но не удалось сохранить метаданные в БД. Повторите действие или проверьте files-api/PostgreSQL.", ex.Message);
         }
 
         return Microsoft.AspNetCore.Http.Results.Ok(new
@@ -102,7 +102,7 @@ internal static class FilesApiImageService
             key,
             url = IsPublicFileKey(key) ? $"/api/files/{Uri.EscapeDataString(key)}" : null,
             privateUrl = $"/api/private-files/{Uri.EscapeDataString(key)}",
-            storage = "minio"
+            storage = "s3"
         });
     }
 
@@ -158,11 +158,11 @@ internal static class FilesApiImageService
         }
         catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
         {
-            return Problem(404, "FILE_NOT_FOUND", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Файл не найден в MinIO. Возможно, объект был удалён или ссылка устарела.", decoded);
+            return Problem(404, "FILE_NOT_FOUND", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Файл не найден в S3. Возможно, объект был удалён или ссылка устарела.", decoded);
         }
         catch (AmazonS3Exception ex)
         {
-            return Problem(503, "MINIO_GET_OBJECT_FAILED", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Не удалось получить файл из MinIO. Проверьте bucket, права доступа и состояние MinIO.", ex.Message);
+            return Problem(503, "S3_GET_OBJECT_FAILED", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Не удалось получить файл из S3. Проверьте bucket, права доступа и состояние S3.", ex.Message);
         }
         catch (Exception ex)
         {

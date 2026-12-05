@@ -29,8 +29,36 @@ kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -
 kubectl label namespace "$NAMESPACE" 'taskforge.io/use=k3s-isolated-db' --overwrite >/dev/null
 helm repo add yugabytedb https://charts.yugabyte.com --force-update
 helm repo update yugabytedb
-helm upgrade --install tf-k3s-lab-yb yugabytedb/yugabyte \
+# Read-only diagnostics from the already guarded local namespace. Preserve the
+# original failure status even if a diagnostic command is unavailable.
+diagnose_db() {
+  echo '=== Local YugabyteDB startup diagnostics ===' >&2
+  kubectl -n "$NAMESPACE" --request-timeout=15s get pods,sts,pvc -o wide >&2 || true
+  kubectl -n "$NAMESPACE" --request-timeout=15s get events --sort-by=.lastTimestamp >&2 || true
+  local role pod
+  for role in yb-master yb-tserver; do
+    pod="taskforge-k3s-lab-yb-$role-0"
+    echo "=== $pod / $role ===" >&2
+    kubectl -n "$NAMESPACE" --request-timeout=15s logs "$pod" -c "$role" --tail=100 >&2 || true
+    kubectl -n "$NAMESPACE" --request-timeout=15s logs "$pod" -c "$role" --previous --tail=100 >&2 || true
+  done
+}
+# Native readiness probes (enabled in the values file) make --wait honor
+# actual YSQL readiness. The explicit verifier is still required afterwards.
+if helm upgrade --install tf-k3s-lab-yb yugabytedb/yugabyte \
   --version "${YB_CHART_VERSION:-2026.1.2}" --namespace "$NAMESPACE" --create-namespace \
-  --values "$THIS/helm-values-single.yaml" --wait --timeout 20m
-"$THIS/verify-db.sh"
+  --values "$THIS/helm-values-single.yaml" --wait --timeout 20m; then
+  :
+else
+  rc=$?
+  diagnose_db
+  exit "$rc"
+fi
+if "$THIS/verify-db.sh"; then
+  :
+else
+  rc=$?
+  diagnose_db
+  exit "$rc"
+fi
 echo 'YugabyteDB RF1 running inside the actual local K3s cluster.'

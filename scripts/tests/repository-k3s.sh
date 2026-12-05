@@ -30,16 +30,24 @@ done
 printf '\n========== K3S LAB: OWNERSHIP TRANSFER AND YSQL CI ==========\n'
 python3 scripts/ci/check-attempt-ownership-source.py
 python3 scripts/ci/test-yugabyte-smoke.py
+python3 scripts/ci/test-k3s-yugabyte-replication.py
+python3 scripts/ci/test-fedora-installer.py
+python3 scripts/ci/test-s3-storage.py
 
 printf '\n========== K3S LAB: KUBERNETES GENERATOR ==========\n'
 node --test tools/k3s/local/local.test.mjs tools/k3s/local/sandbox.test.mjs
+if command -v nginx >/dev/null; then
+  python3 scripts/ci/test-local-gateway.py
+else
+  echo 'NOTE: install Nginx to run the real local gateway integration test (mandatory in CI).'
+fi
 
 printf '\n========== K3S LAB: COMMON PORTABLE TESTS ==========\n'
 python3 scripts/ci/test-ci-error-summary.py
 python3 scripts/diagnostics/test-analyze-code-queue.py
 bash scripts/ci/test-onec-bootstrap.sh
 bash scripts/tests/sql-engine-gate-readiness.sh
-for f in infrastructure/k8s/taskforge-yugabyte/local/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do
+for f in infrastructure/k8s/taskforge-yugabyte/{local,db}/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do
   bash -n "$f"
 done
 

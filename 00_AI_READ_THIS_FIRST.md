@@ -6,6 +6,22 @@ Do not reintroduce retired production/dev Compose deployment scripts or depend o
 old `develop` workflows. Keep runtime source, docs and security controls for the
 local K3s lab. No automatic remote deployment.
 
+## Independent installation boundary
+
+Treat this as a new project, not an upgrade of a running TaskForge. Install
+only the new isolated namespaces and newly generated credentials. Never read
+legacy configuration/secrets, contact the old application, use old DB/queue/
+S3 endpoints, stop old containers, copy old volumes, or perform automatic
+imports or cutover. The only possible future connection is an explicitly
+requested, separately reviewed offline data transfer. The installed system
+must be usable without that transfer. Binary objects are stored outside SQL;
+any future import of their metadata must also have a deliberate object policy.
+
+The Fedora lab uses SeaweedFS 4.56 (mini, a single local PVC, authenticated S3),
+with independent `s3-credentials.env`, S3-only service and data-plane checks.
+The legacy storage service is not a dependency, and no existing host resources
+are cleaned up. RF3/multi-region remains a separate future deployment design.
+
 ## Data ownership
 
 - **Education** owns course maps, groups, access and education structure.
@@ -75,6 +91,11 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
   sandbox security must be verified separately before enabling them.
 - Do not add release notes, historical stage summaries or extra installation
   wrappers to this root. User-authored `Планы.txt` is not a generated artifact.
+
+For Fedora Workstation, use `infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh`
+as the local host/bootstrap entrypoint. It retains existing Docker and K3s state,
+checks live Pod/Service/DNS traffic before YugabyteDB, and only reconciles the
+validated cni0 binding. Do not remove unrelated host firewall or VPN rules.
 
 See `docs/README.md`, `docs/architecture/TASK_DATA_OWNERSHIP.md`,
 `docs/operations/README_K3S_BRANCH.md` and `docs/testing/README.md`.

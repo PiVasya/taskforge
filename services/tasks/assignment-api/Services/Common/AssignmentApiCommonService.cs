@@ -140,7 +140,7 @@ internal static class AssignmentApiCommonService
         var key = NodeString(root, "imageTestReferenceKey") ?? NodeString(root, "expectedImageKey") ?? NodeString(root, "referenceKey") ?? NodeString(root, "imageKey");
         if (!string.IsNullOrWhiteSpace(key)) return PrivateFileUrl(key);
 
-        // Legacy fallback only. New image-test v2 stores expected images in MinIO and keeps only keys in TestsJson.
+        // Legacy fallback only. New image-test v2 stores expected images in S3 and keeps only keys in TestsJson.
         var base64 = NodeString(root, "referenceBase64") ?? NodeString(root, "expectedImageBase64") ?? NodeString(root, "imageBase64");
         if (!string.IsNullOrWhiteSpace(base64))
         {

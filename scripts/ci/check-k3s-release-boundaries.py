@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LAB_NAMESPACE = 'taskforge-k3s-lab'
 DB_NAMESPACE = 'taskforge-k3s-lab-db'
 LAB_REGISTRY = 'ghcr.io/pivasya/taskforge-k3s-lab/'
+GATEWAY_IMAGE = 'docker.io/library/nginx:1.30.8-alpine'
 
 
 def require(ok: bool, issue: str) -> None:
@@ -58,6 +59,9 @@ def inspect_profile(profile: str) -> None:
                             f'{profile}: privileged container {name}')
                     require(not c['image'].endswith(':develop') and
                             not c['image'].endswith(':latest'), f'{profile}: shared image tag {name}')
+                    if name == 'local-gateway':
+                        require(c['image'] == GATEWAY_IMAGE,
+                                f'{profile}: unreviewed gateway version {c["image"]}')
                     if name.endswith('-api') or name.startswith('migrate-') or name in ('front', 'rating-worker'):
                         require(c['image'].startswith(LAB_REGISTRY),
                                 f'{profile}: production image in {name}')
@@ -97,8 +101,9 @@ def inspect_profile(profile: str) -> None:
         gateway = next((r['data']['site.conf'] for r in resources
                         if r['kind'] == 'ConfigMap' and
                         r['metadata']['name'] == 'local-gateway-config'), None)
-        require(gateway is not None and
-                'location /api/ { return 404; }' in gateway and
+        require(gateway is not None and 'http2 on;' in gateway,
+                f'{profile}: HTTP/2 not enabled on reviewed gateway')
+        require('location /api/ { return 404; }' in gateway and
                 '/api/internal/' not in gateway,
                 f'{profile}: gateway may expose internal owner endpoints')
         print(f'PASS: {profile} isolated K3s release boundaries ({len(resources)} resources)')
@@ -111,8 +116,10 @@ def check() -> None:
             f'Root documentation violates project contract: {root_markdown}')
     require((ROOT / 'docs/operations/README_K3S_BRANCH.md').is_file(),
             'Missing isolated branch installation guide')
-    require('http2 on;' not in (ROOT / 'apps/gateway/templates/https.conf').read_text(),
-            'Gateway TLS template re-enables HTTP/2 against current mitigation')
+    require((ROOT / 'apps/gateway/Dockerfile').read_text().splitlines()[0] == 'FROM ' + GATEWAY_IMAGE,
+            'Gateway Dockerfile must pin the reviewed security-fixed Nginx image')
+    require('http2 on;' in (ROOT / 'apps/gateway/templates/https.conf').read_text(),
+            'Gateway TLS template must enable HTTP/2 on the reviewed fixed version')
     for profile in ('core', 'all-api'):
         inspect_profile(profile)
 

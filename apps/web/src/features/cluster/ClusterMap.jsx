@@ -30,7 +30,7 @@ const EdgeCard = memo(({ data }) => {
 EdgeCard.displayName = 'ClusterEdgeCard';
 const localStore = () => { try { return window.localStorage; } catch { return null; } };
 const nodeTypes = { server: ServerCard, edge: EdgeCard };
-const layers = [['ha', 'Обзор'], ['postgres', 'PostgreSQL'], ['minio', 'MinIO'], ['network', 'WireGuard']];
+const layers = [['ha', 'Обзор'], ['postgres', 'PostgreSQL'], ['storage', 'S3'], ['network', 'WireGuard']];
 
 export default function ClusterMap({ nodes: items, activeId, selectedId, onSelect, storageKey }) {
   const [layer, setLayer] = useState('ha');
@@ -130,10 +130,10 @@ export default function ClusterMap({ nodes: items, activeId, selectedId, onSelec
       const direction = vertical ? dy >= 0 ? ['b', 't'] : ['t', 'b'] : dx >= 0 ? ['r', 'l'] : ['l', 'r'];
       result.push({ id: `${layer}-${source}-${target}`, source, target, sourceHandle: `source-${direction[0]}`, targetHandle: `target-${direction[1]}`, type: 'smoothstep', label, animated, markerEnd: { type: MarkerType.ArrowClosed, color: `var(--cl-${tone})`, width: 16, height: 16 }, style: { stroke: `var(--cl-${tone})`, strokeWidth: 1.6, strokeDasharray: tone === 'muted' ? '5 5' : undefined }, labelStyle: { fill: 'var(--cl-text)', fontSize: 11, fontWeight: 600 }, labelBgStyle: { fill: 'var(--cl-surface)' }, labelBgPadding: [7, 4], labelBgBorderRadius: 5 });
     };
-    if (layer === 'network' || layer === 'minio') {
+    if (layer === 'network' || layer === 'storage') {
       items.forEach((node, i) => items.slice(i + 1).forEach(peer => {
         const observed = layer === 'network' && array(node.wireguard?.peers).some(p => String(p.allowed_ips || '').split(',').some(ip => ip.trim().split('/')[0] === peer.network?.wireguardIp));
-        add(node.id, peer.id, layer === 'network' ? observed ? 'WG · пир' : 'Топология WG' : 'MinIO · топология', 'muted');
+        add(node.id, peer.id, layer === 'network' ? observed ? 'WG · пир' : 'Топология WG' : 'S3 · топология', 'muted');
       }));
     } else {
       if (hasEdge && activeId) {
@@ -154,6 +154,6 @@ export default function ClusterMap({ nodes: items, activeId, selectedId, onSelec
       </ReactFlow>
       <div className="tf-cluster-map-controls"><button type="button" aria-label="Приблизить" onClick={() => instance.current?.zoomIn()}><Plus size={18} /></button><button type="button" aria-label="Отдалить" onClick={() => instance.current?.zoomOut()}><Minus size={18} /></button><button type="button" aria-label="Вписать карту" title="Вписать карту" onClick={fit}><Focus size={18} /></button><button type="button" aria-label={locked ? 'Разблокировать узлы' : 'Закрепить узлы'} title={locked ? 'Разблокировать узлы' : 'Закрепить узлы'} onClick={() => setLocked(v => !v)}>{locked ? <LockKeyhole size={17} /> : <UnlockKeyhole size={17} />}</button></div>
     </div>
-    <div className="tf-cluster-map-caption"><span>{layer === 'network' ? 'Связи показывают настроенных пиров, а не измерение доступности канала.' : layer === 'minio' ? 'Схема топологии. Состояние репликации объектов не измеряется этой картой.' : 'Выбери сервер для подробностей. Расстановка сохраняется в этом браузере.'}</span><span>{fullscreenError || (storageWarning ? 'Браузер запретил сохранение расстановки' : active?.edge?.state?.verified_at && layer === 'ha' ? `Маршрут проверен ${dateTime(active.edge.state.verified_at)}` : '')}</span></div>
+    <div className="tf-cluster-map-caption"><span>{layer === 'network' ? 'Связи показывают настроенных пиров, а не измерение доступности канала.' : layer === 'storage' ? 'Схема топологии. Состояние репликации объектов не измеряется этой картой.' : 'Выбери сервер для подробностей. Расстановка сохраняется в этом браузере.'}</span><span>{fullscreenError || (storageWarning ? 'Браузер запретил сохранение расстановки' : active?.edge?.state?.verified_at && layer === 'ha' ? `Маршрут проверен ${dateTime(active.edge.state.verified_at)}` : '')}</span></div>
   </section>;
 }

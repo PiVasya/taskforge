@@ -24,7 +24,7 @@ JsonObject Fixture(string id, string role, bool certificate = true)
         {"id":"C","public_host":"198.51.100.30","dcs_voter":true,"app":{"profile":"lite","can_be_primary":true},"wireguard":{"ip":"10.80.0.3","public_key":"DO_NOT_EXPORT"},"health_port":9187}
       ],
       "host":{"status":"ok","uptime_seconds":250000,"disk_root_total_bytes":1000,"disk_root_free_bytes":300},
-      "firewall":{"status":"active"},"minio":{"ready":true},"postgres":{"healthy":true},
+      "firewall":{"status":"active"},"storage":{"ready":true},"postgres":{"healthy":true},
       "wireguard":{"interface":"wg-taskforge","peers":[{"public_key":"DO_NOT_EXPORT","endpoint":"198.51.100.20:51820","allowed_ips":"10.80.0.2/32","latest_handshake_epoch":1234}]},
       "docker":{"services":["gateway","identity-api"],"containers":[{"service":"gateway","status":"running","health":"healthy","restart":2,"oom":false},{"service":"identity-api","status":"running","health":"healthy","restart":0,"oom":false}],"assigned_app_count":2,"prepared_app_count":2,"images_ready":2,"images_missing":0},
       "update":{"mode":"watchtower","watchtower_running":true,"status":"running","error":"","watchtower_error":"","poll_interval_seconds":300},

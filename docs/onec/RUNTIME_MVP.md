@@ -9,12 +9,12 @@ contain the proprietary 1C distribution or licenses.
 
 `onec-runner` itself still receives the platform through persistent volumes. In
 the matching server bundle v41.4.0+, however, the official installer is no longer configured separately on every node. The current Patroni Primary seeds it once
-into its private MinIO as a SHA-256-verified chunk manifest.
+into its private S3 as a SHA-256-verified chunk manifest.
 
 Every node then discovers the cluster desired version during normal `migrate`,
-selects up to four already-complete peer MinIO seeds over WireGuard, downloads
+selects up to four already-complete peer S3 seeds over WireGuard, downloads
 different chunks in parallel, verifies each chunk and the full reconstructed
-installer, mirrors that cache into its own MinIO, and only then invokes
+installer, mirrors that cache into its own S3, and only then invokes
 `/opt/taskforge/onec/bootstrap` from this image.
 
 The bootstrap still owns the platform-specific work:

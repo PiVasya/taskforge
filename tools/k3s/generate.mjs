@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {render,toYaml,DATABASE_SERVICES,BACKGROUND_DB_CONSUMERS,EXTRA_DATABASES} from './manifest.mjs';
 
 function parse(argv){
- const opts={namespace:'taskforge',replicas:2,release:'',imageTag:'',imagePrefix:'',imagePullSecret:'ghcr-pull',outDir:''};
+ const opts={namespace:'taskforge-v2',replicas:2,release:'',imageTag:'',imagePrefix:'',imagePullSecret:'ghcr-pull',outDir:''};
  const fields={'--namespace':'namespace','--replicas':'replicas','--release':'release','--image-tag':'imageTag','--image-prefix':'imagePrefix','--image-pull-secret':'imagePullSecret','--out-dir':'outDir'};
  for(let i=0;i<argv.length;i+=2){
    if(!(argv[i] in fields)||!argv[i+1])throw new Error(`Invalid argument: ${argv[i]||'(none)'}`);
@@ -14,6 +14,8 @@ function parse(argv){
    opts[key]=argv[i+1];
  }
  opts.replicas=Number(opts.replicas);
+ if(!/^taskforge-v2(?:-[a-z0-9]+)*$/.test(opts.namespace))throw new Error('Use an independent taskforge-v2 namespace');
+ if(!/^ghcr\.io\/[a-z0-9._-]+\/taskforge-(?:k3s-lab|v2(?:-[a-z0-9-]+)?)$/.test(opts.imagePrefix))throw new Error('Use an independent TaskForge v2 image registry prefix');
  if(!opts.outDir)throw new Error('Require --out-dir');
  return opts;
 }

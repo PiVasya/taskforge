@@ -60,7 +60,7 @@ def pin(image, pull):
 
 
 def host_needs_cpuv1(cpuinfo_path=Path('/proc/cpuinfo')):
-    """Match the same conservative x86-64-v2 capability gate used by MinIO."""
+    """Use the conservative x86-64-v2 capability gate for SQL runtime images."""
     if os.uname().machine != 'x86_64':
         return False
     try:
@@ -76,8 +76,10 @@ def host_needs_cpuv1(cpuinfo_path=Path('/proc/cpuinfo')):
     return any(f' {flag} ' not in flags for flag in _X86_64_V2_FLAGS)
 
 
-def observed_x86_v2_failure(project='taskforge-prod'):
+def observed_x86_v2_failure(project='taskforge-v2'):
     """A previous fatal glibc message overrides optimistic CPU feature detection."""
+    if not re.fullmatch(r'taskforge-v2(?:-[a-z0-9-]+)?', project):
+        raise ValueError('SQL runtime must use an independent taskforge-v2 project')
     container=f'{project}-sql-mysql-1'
     try:
         result=subprocess.run(['docker','logs','--tail','80',container],text=True,
@@ -96,7 +98,9 @@ def select_mysql_image(base, values):
     explicit=base.get('SQL_MYSQL_IMAGE')
     if explicit:
         return explicit,'operator-override'
-    project=base.get('COMPOSE_PROJECT_NAME') or 'taskforge-prod'
+    project=base.get('COMPOSE_PROJECT_NAME') or 'taskforge-v2'
+    if not re.fullmatch(r'taskforge-v2(?:-[a-z0-9-]+)?', project):
+        raise ValueError('SQL runtime must use an independent taskforge-v2 project')
     if observed_x86_v2_failure(project):
         return MYSQL_CPUV1_IMAGE,'observed-x86-64-v2-failure'
 

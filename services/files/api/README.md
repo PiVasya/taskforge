@@ -1,6 +1,6 @@
 # files-api
 
-MinIO/S3-backed file service.
+S3-backed file service.
 
 ## Security model
 

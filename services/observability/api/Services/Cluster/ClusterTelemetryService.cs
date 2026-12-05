@@ -795,7 +795,7 @@ public sealed partial class ClusterTelemetryService(
         var appProfile = p["node"]?["app_profile"]?.GetValue<string>() ?? "unknown";
         var isActive = string.Equals(id, activeNode, StringComparison.OrdinalIgnoreCase);
         var firewallActive = string.Equals(p["firewall"]?["status"]?.GetValue<string>(), "active", StringComparison.OrdinalIgnoreCase);
-        var minioReady = p["minio"]?["ready"]?.GetValue<bool>() == true;
+        var storageReady = p["storage"]?["ready"]?.GetValue<bool>() == true;
         var postgresHealthy = p["postgres"]?["healthy"]?.GetValue<bool>() == true;
         var roleReachable = !string.Equals(role, "unreachable", StringComparison.OrdinalIgnoreCase);
         var watchtowerRunning = p["update"]?["watchtower_running"]?.GetValue<bool>() == true;
@@ -809,13 +809,13 @@ public sealed partial class ClusterTelemetryService(
         var noAppProfile = string.Equals(appProfile, "none", StringComparison.OrdinalIgnoreCase);
         var applicationReady = isActive ? trafficReady : noAppProfile || hotStartReady;
         var updaterReady = noAppProfile || updaterRunning && !updaterHasError;
-        var nodeHealthy = online && telemetryFresh && firewallActive && minioReady && postgresHealthy && roleReachable && applicationReady && updaterReady && (noAppProfile || !isActive || tlsReady);
+        var nodeHealthy = online && telemetryFresh && firewallActive && storageReady && postgresHealthy && roleReachable && applicationReady && updaterReady && (noAppProfile || !isActive || tlsReady);
 
         var reasons = new List<string>();
         if (!online) reasons.Add("agent-unavailable");
         if (!telemetryFresh) reasons.Add("telemetry-stale");
         if (!firewallActive) reasons.Add("firewall-unconfirmed");
-        if (!minioReady) reasons.Add("minio-not-ready");
+        if (!storageReady) reasons.Add("storage-not-ready");
         if (!postgresHealthy) reasons.Add("postgres-not-ready");
         if (!roleReachable) reasons.Add("role-unconfirmed");
         if (!applicationReady) reasons.Add(isActive ? "traffic-not-ready" : "hot-start-not-ready");
@@ -866,7 +866,7 @@ public sealed partial class ClusterTelemetryService(
             ["firewall"] = SanitizeNode(p["firewall"]),
             ["wireguard"] = SanitizeNode(p["wireguard"]),
             ["postgres"] = SanitizeNode(p["postgres"]),
-            ["minio"] = SanitizeNode(p["minio"]),
+            ["storage"] = SanitizeNode(p["storage"]),
             ["update"] = BuildPublicUpdate(p["update"] as JsonObject),
             ["docker"] = new
             {

@@ -10,7 +10,7 @@ public sealed class TelegramQuizDbContextFactory : IDesignTimeDbContextFactory<T
         var connectionString =
             Environment.GetEnvironmentVariable("ConnectionStrings__TelegramQuizDb") ??
             Environment.GetEnvironmentVariable("TELEGRAM_QUIZ_MIGRATION_CONNECTION") ??
-            "Host=localhost;Port=5432;Database=taskforge_telegram_quiz;Username=taskforge_telegram_quiz;Password=taskforge_telegram_quiz";
+            "Host=127.0.0.1;Port=1;Database=taskforge_telegram_quiz_design;Username=design;Password=unused;Timeout=1";
 
         var options = new DbContextOptionsBuilder<TelegramQuizDbContext>()
             .UseNpgsql(connectionString)

@@ -18,7 +18,7 @@
 | `ai-api` | `taskforge_ai` | анализатор аккаунтов; LLM-агент удалён |
 | `support-api` | `taskforge_support` | tickets/messages |
 | `minecraft-api` | `taskforge_minecraft` | link codes, economy, chat bridge |
-| `files-api` | `taskforge_files` | file metadata; bytes in MinIO/S3 |
+| `files-api` | `taskforge_files` | file metadata; bytes in S3 |
 | `notifications-api` | `taskforge_notifications` | notification outbox/subscriptions |
 | `observability-api` | `taskforge_observability` | request logs, user action logs, system status |
 | `browser-api` | none | real Chromium inspection/render/session API for configured TaskForge origins; Redis quotas/cache |

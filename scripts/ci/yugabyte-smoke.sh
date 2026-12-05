@@ -147,7 +147,17 @@ migrate() {
 }
 
 verify() {
-  local db name count tables value
+  local db name count tables value replica_counts
+  # Exercise the exact tablet-placement query used by the local K3s verifier
+  # against the pinned real YSQL version before permitting a release.
+  ysql yugabyte --quiet --command 'CREATE TABLE IF NOT EXISTS public.taskforge_k3s_lab_write_probe (id INT PRIMARY KEY, checked_at TIMESTAMPTZ NOT NULL);'
+  ysql yugabyte --quiet --command 'INSERT INTO public.taskforge_k3s_lab_write_probe (id, checked_at) VALUES (1, clock_timestamp()) ON CONFLICT (id) DO UPDATE SET checked_at=excluded.checked_at;'
+  replica_counts="$(ysql yugabyte --no-align --tuples-only --quiet --command "$(cat infrastructure/k8s/taskforge-yugabyte/local/verify-probe-replicas.sql)")" \
+    || fail 'RF=1 probe tablet metadata query failed'
+  if [[ ! "$replica_counts" =~ ^([1-9][0-9]*)\|([0-9]+)$ || "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ]]; then
+    fail "RF=1 probe tablet placement invalid: total|healthy=$replica_counts"
+  fi
+  summary '- **Replication:** RF=1 tablet placement query passed against real YSQL.'
   for db in identity education content tasks solutions execution ai support minecraft files notifications observability telegram_quiz; do
     name="taskforge_k3s_${db}"
     count="$(ysql "$name" --no-align --tuples-only --quiet --command 'SELECT count(*) FROM "__EFMigrationsHistory";')" \

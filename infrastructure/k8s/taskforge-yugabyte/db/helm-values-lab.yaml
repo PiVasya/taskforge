@@ -3,9 +3,11 @@
 # For multi-country K3s, deploy ONE YB universe using YBA provider/operator and private multi-cluster networking.
 # Chart version pinned by install-lab.sh: yugabytedb/yugabyte 2026.1.3.
 # Stable, explicit naming under the current Helm chart naming model.
-fullnameOverride: taskforge-yb
+fullnameOverride: taskforge-v2-yb
 oldNamingStyle: false
 enableLoadBalancer: false
+# In single-AZ mode the Yugabyte chart derives replication_factor from replicas.master.
+# The verifier checks the effective RF of the running universe, not this YAML.
 replicas:
   master: 3
   tserver: 3

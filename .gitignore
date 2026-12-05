@@ -655,6 +655,7 @@ Thumbs.db
 # The isolated K3s test cluster needs these TWO source-controlled YSQL bootstrap scripts.
 !infrastructure/k8s/taskforge-yugabyte/db/create-databases.sql
 !infrastructure/k8s/taskforge-yugabyte/db/create-k3s-lab-databases.sql
+!infrastructure/k8s/taskforge-yugabyte/local/verify-probe-replicas.sql
 *.sql.gz
 *.sqlite
 *.sqlite3
@@ -683,3 +684,9 @@ taskforge-cluster-secrets*.enc
 deploy/cluster/inventory.json
 taskforge-cluster-topology.json
 taskforge-node-*.json
+
+# Independent object storage and local credentials
+seaweedfs-data/
+seaweedfs_data/
+s3-credentials.env
+credentials.env

@@ -105,7 +105,7 @@ export default function ClusterLogCleanupDialog({ open, nodes, onClose, notify, 
 
         <div className="tf-cluster-log-cleanup-preserved">
           <ShieldCheck size={17} />
-          <div><strong>Что останется нетронутым</strong><span>Базы данных, Docker volumes, Docker images, MinIO и сохранённые диагностические архивы не удаляются.</span></div>
+          <div><strong>Что останется нетронутым</strong><span>Базы данных, Docker volumes, Docker images, S3 и сохранённые диагностические архивы не удаляются.</span></div>
         </div>
 
         <section className="tf-cluster-diagnostics-section">

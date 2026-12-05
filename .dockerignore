@@ -147,3 +147,8 @@ temp
 !**/gradlew.bat
 !**/gradle/wrapper/gradle-wrapper.jar
 !**/gradle/wrapper/gradle-wrapper.properties
+
+**/seaweedfs-data
+**/seaweedfs_data
+**/s3-credentials.env
+**/credentials.env

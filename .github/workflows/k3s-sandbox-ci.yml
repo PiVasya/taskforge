@@ -159,13 +159,28 @@ jobs:
         run: bash scripts/security/check-browser-api-security.sh
       - name: Test Kubernetes manifest generation
         run: node --test tools/k3s/local/local.test.mjs tools/k3s/local/sandbox.test.mjs
+      - name: Test live Nginx gateway origin, routing and streaming contract
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Exercise exactly the reviewed deployment image, not Ubuntu's
+          # potentially older system Nginx (which may lack `http2 on`).
+          TF_GATEWAY_TEST_DOCKER=1 python3 scripts/ci/test-local-gateway.py
       - name: Regression-test CI database readiness and failure reporting
         run: python3 scripts/ci/test-yugabyte-smoke.py
+      - name: Regression-test K3s RF and actual probe verification
+        run: python3 scripts/ci/test-k3s-yugabyte-replication.py
+      - name: Regression-test Fedora lab installer and network preflight
+        run: python3 scripts/ci/test-fedora-installer.py
+      - name: Regression-test S3 protocol, authorization and cleanup
+        run: python3 scripts/ci/test-s3-storage.py
+      - name: Real isolated SeaweedFS S3 integration test
+        run: bash scripts/ci/seaweedfs-smoke.sh
       - name: Validate shell scripts
         shell: bash
         run: |
           set -Eeuo pipefail
-          for f in infrastructure/k8s/taskforge-yugabyte/local/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do bash -n "$f"; done
+          for f in infrastructure/k8s/taskforge-yugabyte/{local,db}/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do bash -n "$f"; done
       - name: Generate Kubernetes manifests
         run: node tools/k3s/local/generate.mjs core "$RUNNER_TEMP/tf-k3s"
       - name: Validate Kubernetes resource isolation

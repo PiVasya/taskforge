@@ -12,7 +12,18 @@ if [[ -z "$ROOT" || ! -f "$ROOT/00_AI_READ_THIS_FIRST.md" ]]; then
 fi
 [[ "$PROFILE" == core || "$PROFILE" == all-api ]] || { echo 'Invalid profile' >&2; exit 2; }
 for cmd in docker k3s; do command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 2; }; done
-docker info >/dev/null || { echo 'Docker daemon unavailable' >&2; exit 2; }
+# The Fedora installer explicitly selects the local Docker socket and can use
+# sudo for builds without adding the developer to the root-equivalent docker group.
+DOCKER=(docker)
+if [[ -n "${TASKFORGE_LOCAL_DOCKER_HOST:-}" ]]; then
+  [[ "$TASKFORGE_LOCAL_DOCKER_HOST" == unix:///var/run/docker.sock ]] || { echo 'Only the local Docker socket is supported' >&2; exit 2; }
+  DOCKER+=(--host "$TASKFORGE_LOCAL_DOCKER_HOST")
+fi
+if [[ "${TASKFORGE_LOCAL_DOCKER_SUDO:-0}" == 1 ]]; then
+  [[ "${TASKFORGE_LOCAL_DOCKER_HOST:-}" == unix:///var/run/docker.sock ]] || { echo 'Explicit local Docker socket required with sudo' >&2; exit 2; }
+  DOCKER=(sudo "$(command -v docker)" --host "$TASKFORGE_LOCAL_DOCKER_HOST")
+fi
+"${DOCKER[@]}" info >/dev/null || { echo 'Docker daemon unavailable' >&2; exit 2; }
 ROOT="$(cd "$ROOT" && pwd)"
 # Refuse images built from source whose EF migrations still describe the old owners.
 command -v python3 >/dev/null || { echo "Missing python3" >&2; exit 2; }
@@ -50,9 +61,11 @@ build(){
   esac
   image="$PREFIX/$name:$TAG"
   echo "== BUILD $image =="
-  (cd "$ROOT" && docker build -f "$dockerfile" -t "$image" "$context")
-  docker save -o "$TMP/$name.tar" "$image"
-  sudo k3s ctr -n k8s.io images import "$TMP/$name.tar"
+  (cd "$ROOT" && "${DOCKER[@]}" build -f "$dockerfile" -t "$image" "$context")
+  # Stream the archive through the caller's shell so sudo Docker cannot leave
+  # root-owned build artifacts in the user's temporary directory.
+  "${DOCKER[@]}" save "$image" > "$TMP/$name.tar"
+  sudo "$(command -v k3s)" ctr -n k8s.io images import "$TMP/$name.tar"
   rm -f "$TMP/$name.tar"
 }
 for name in "${images[@]}"; do build "$name"; done

@@ -1,4 +1,4 @@
-FROM nginx:alpine
+FROM docker.io/library/nginx:1.30.8-alpine
 RUN apk add --no-cache gettext inotify-tools
 COPY templates/bootstrap.conf /etc/nginx/templates/bootstrap.conf
 COPY templates/https.conf     /etc/nginx/templates/https.conf

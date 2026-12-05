@@ -35,15 +35,15 @@ internal static class FilesApiCommonService
         }
         catch (AmazonS3Exception ex)
         {
-            return (false, "MINIO_BUCKET_CHECK_FAILED", "storage.bucket", "Не удалось проверить bucket MinIO. Проверьте S3__Endpoint, S3__Bucket, логин/пароль и доступность MinIO.", ex.Message);
+            return (false, "S3_BUCKET_CHECK_FAILED", "storage.bucket", "Не удалось проверить bucket S3. Проверьте S3__Endpoint, S3__Bucket, логин/пароль и доступность S3.", ex.Message);
         }
         catch (Exception ex)
         {
-            return (false, "MINIO_CONNECTION_FAILED", "storage.connection", "Файловый сервис не смог подключиться к MinIO.", ex.Message);
+            return (false, "S3_CONNECTION_FAILED", "storage.connection", "Файловый сервис не смог подключиться к S3.", ex.Message);
         }
     }
 
-    internal static string Bucket(IConfiguration cfg) => cfg["S3:Bucket"] ?? cfg["S3__Bucket"] ?? "taskforge-files";
+    internal static string Bucket(IConfiguration cfg) => cfg["S3:Bucket"] ?? cfg["S3__Bucket"] ?? string.Empty;
 
     internal static string Required(IConfiguration cfg, string key1, string key2) => cfg[key1] ?? cfg[key2] ?? throw new InvalidOperationException($"Missing configuration value: {key1}/{key2}");
 

@@ -36,4 +36,4 @@ TASKFORGE_YUGABYTE_LAB_ACK=yes-lab-only bash infrastructure/k8s/taskforge-yugaby
 
 ## Что остаётся недоделанным
 
-Реальный multi-country YugabyteDB universe, K3s gateway/frontend, раннеры и SQL-изоляция, Redis, RabbitMQ, MinIO, согласованный перенос существующих данных с PostgreSQL, production TLS, бэкапы, chaos/integration tests. Это **не production-ready релиз**. Старый production PostgreSQL не удаляем и не переписываем.
+Реальный multi-country YugabyteDB universe, K3s gateway/frontend, раннеры и SQL-изоляция, Redis, RabbitMQ, SeaweedFS, production TLS, бэкапы, chaos/integration tests. Это **не production-ready релиз**. Новый проект независим от любых существующих установок. Перенос данных — отдельная будущая операция, не часть установки.

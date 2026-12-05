@@ -68,7 +68,7 @@ test('sandbox network policy allows only same namespace, lab YSQL and kube-syste
 });
 
 test('every mutating script uses fail-closed local KUBECONFIG guard',()=>{
- for(const name of ['run-local.sh','install-db.sh','create-databases.sh','smoke-write.sh','init-secrets.sh','verify-db.sh','port-forward.sh','build-images.sh']){
+ for(const name of ['run-local.sh','install-db.sh','create-databases.sh','smoke-write.sh','init-secrets.sh','verify-db.sh','port-forward.sh','build-images.sh','update-gateway.sh','verify-gateway-http.sh']){
   assert.match(read(name),/guard-local-context\.sh/,name);
  }
  const guard=read('guard-local-context.sh');

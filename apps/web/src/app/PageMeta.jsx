@@ -2,7 +2,6 @@ import { useLayoutEffect, useMemo } from 'react';
 import { matchPath, useLocation } from 'react-router-dom';
 
 const SITE_NAME = 'TaskForge.by';
-const CANONICAL_ORIGIN = 'https://taskforge.by';
 const INDEXABLE_ROUTES = ['/', '/privacy', '/news', '/news/:postId'];
 const DEFAULT_DESCRIPTION =
   'TaskForge — учебная платформа для задач по программированию: курсы, задания, автопроверка решений, рейтинг и прогресс студентов.';
@@ -270,8 +269,8 @@ export default function PageMeta() {
 
   useLayoutEffect(() => {
     const pathname = location.pathname || '/';
-    const canonicalUrl = `${CANONICAL_ORIGIN}${pathname}`;
-    const indexable = isIndexablePath(pathname);
+    const canonicalUrl = `${window.location.origin}${pathname}`;
+    const indexable = process.env.REACT_APP_ALLOW_INDEXING === 'true' && isIndexablePath(pathname);
     const html = document.documentElement;
 
     html.lang = 'ru';

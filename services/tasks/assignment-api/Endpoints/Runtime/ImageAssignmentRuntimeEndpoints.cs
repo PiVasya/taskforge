@@ -83,7 +83,7 @@ internal static partial class AssignmentApiEndpoints
             RemoveInlineImageFields(payload);
             await AssignmentTypeSpecService.SaveImageTestsJsonAsync(db, assignment, payload.ToJsonString(JsonOptions()), ct);
             await db.SaveChangesAsync(ct);
-            return Results.Ok(new { assignmentId, key = uploaded.Key, url = uploaded.PrivateUrl, privateUrl = uploaded.PrivateUrl, threshold, storage = "minio" });
+            return Results.Ok(new { assignmentId, key = uploaded.Key, url = uploaded.PrivateUrl, privateUrl = uploaded.PrivateUrl, threshold, storage = "s3" });
         }).DisableAntiforgery();
 
         app.MapPost("/api/image-assignments/{assignmentId:guid}/compare", async (

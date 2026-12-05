@@ -3,7 +3,9 @@ set -Eeuo pipefail
 # READ-ONLY Kubernetes preflight; prints NO database credentials.
 command -v kubectl >/dev/null || { echo 'kubectl is required' >&2; exit 2; }
 command -v python3 >/dev/null || { echo 'python3 is required' >&2; exit 2; }
-NAMESPACE="${TF_K3S_NAMESPACE:-taskforge}"
+NAMESPACE="${TF_K3S_NAMESPACE:-taskforge-v2}"
+[[ "$NAMESPACE" =~ ^taskforge-v2(-[a-z0-9]+)*$ ]] || { echo 'Independent taskforge-v2 namespace required' >&2; exit 2; }
+[[ "$(kubectl get namespace "$NAMESPACE" -o jsonpath='{.metadata.labels.taskforge\.io/use}')" == 'k3s-v2' ]] || { echo 'Refusing unowned namespace' >&2; exit 2; }
 kubectl -n "$NAMESPACE" get configmap taskforge-app-config >/dev/null
 kubectl -n "$NAMESPACE" get secret taskforge-app-secrets >/dev/null
 if [[ "${TF_K3S_SKIP_PULL_SECRET:-}" != 'yes' ]]; then

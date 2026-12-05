@@ -64,6 +64,7 @@ case "$1" in
             else
               echo 'public.mock_owned_table'
             fi ;;
+          *'pg_catalog.yb_tablet_metadata'*) echo "${MOCK_REPLICA_COUNTS:-1|1}" ;;
           *'SELECT version()'*) echo 'PostgreSQL 15.2-YB-2026.1.2' ;;
           *'pg_catalog.pg_tables'*) echo 42 ;;
           *'__EFMigrationsHistory'*) echo 9 ;;
@@ -150,6 +151,12 @@ echo mock dotnet build
             self.assertIn('taskforge_k3s_'+db, summary)
             self.assertIn('EF Core ('+db+')', summary)
         self.assertFalse((self.path/'running').exists())
+
+    def test_wrong_replica_placement_blocks_release(self):
+        self.run_phase('start')
+        self.env['MOCK_REPLICA_COUNTS'] = '2|1'
+        r = self.run_phase('verify', success=False)
+        self.assertIn('RF=1 probe tablet placement invalid', r.stderr)
 
     def test_missing_new_owner_tables_blocks_release(self):
         self.run_phase('start')

@@ -1,19 +1,16 @@
-# Kubernetes layout
+# Independent TaskForge Kubernetes deployment
 
-Не растягивать один Kubernetes cluster на РБ/Израиль/Польшу.
+This branch is not an upgrade of any existing deployment. No old credentials,
+volumes, databases, endpoints, cluster agents or registry tags are needed.
 
-Использовать отдельные overlays:
+- Fedora local lab: `taskforge-k3s-lab`, separate `taskforge-k3s-lab-db`,
+  new YSQL logical databases, Redis, RabbitMQ and SeaweedFS mini. Use the single
+  `taskforge-yugabyte/local/install-fedora.sh` entrypoint.
+- RF3 testing: isolated `taskforge-v2-db` namespace and explicitly supplied
+  independent kubeconfig. Not a complete public production rollout.
+- Future multi-country topology: separate Kubernetes clusters and private
+  networking, one distributed YugabyteDB universe, independently provisioned
+  SeaweedFS with redundant metadata and storage, and unique secrets/endpoints.
+  The overlays under `overlays/` are planning documents, not deployable HA.
 
-```text
-infrastructure/k8s/overlays/rb
-infrastructure/k8s/overlays/israel
-infrastructure/k8s/overlays/poland
-```
-
-Primary data-plane на первом этапе лучше держать в одном регионе:
-
-```text
-Poland: PostgreSQL primary, RabbitMQ primary, MinIO primary
-Israel: API/worker/runner replicas + standby DB
-RB: API/worker/runner replicas + optional standby DB
-```
+A future offline data import is not part of infrastructure installation.

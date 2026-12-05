@@ -88,7 +88,7 @@ public sealed partial class TeacherBotHostedService
             photoDraft.ImageKey = await imageStorage.SaveImageAsync(stream, "image/jpeg", ".jpg", ct);
             TelegramDebugTrace.Write("teacher.draft", "image:saved", ("teacherId", teacherId), ("imageKey", photoDraft.ImageKey));
             photoDraft.Step = "question";
-            await bot.SendTextMessageAsync(message.Chat.Id, "✅ Изображение сохранено в MinIO. Теперь введите текст вопроса:", cancellationToken: ct);
+            await bot.SendTextMessageAsync(message.Chat.Id, "✅ Изображение сохранено в S3. Теперь введите текст вопроса:", cancellationToken: ct);
             return;
         }
 

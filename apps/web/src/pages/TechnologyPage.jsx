@@ -93,7 +93,7 @@ const imageSteps = [
   {
     icon: HardDrive,
     title: '6. Сохранение результата',
-    text: 'Эталонные изображения и сохранённые результаты отправок хранятся через Files API в MinIO/S3, а метаданные файлов — в собственной базе файлового сервиса.',
+    text: 'Эталонные изображения и сохранённые результаты отправок хранятся через Files API в S3, а метаданные файлов — в собственной базе файлового сервиса.',
   },
 ];
 
@@ -178,7 +178,7 @@ export default function TechnologyPage() {
           Курсы здесь собираются в граф, код выполняется в отдельных runner-сервисах, а графические задания получают настоящий кадр из виртуального X-сервера и сравнивают его с эталоном нейронной моделью. Ниже — основные механизмы платформы без привязки к конкретному релизу.
         </p>
         <div className="mt-6 flex flex-wrap gap-2" aria-label="Ключевые технологии">
-          {['React 18', 'ASP.NET Core', 'PostgreSQL', 'MinIO / S3', 'Xvfb', 'OpenCLIP', 'Playwright', 'Docker'].map((item) => (
+          {['React 18', 'ASP.NET Core', 'YugabyteDB', 'SeaweedFS / S3', 'Xvfb', 'OpenCLIP', 'Playwright', 'Docker'].map((item) => (
             <span key={item} className="rounded-full border border-[rgb(var(--border))] bg-[rgb(var(--muted))] px-3 py-1.5 text-xs font-semibold">
               {item}
             </span>
@@ -309,7 +309,7 @@ export default function TechnologyPage() {
           <HardDrive size={22} className="text-[rgb(var(--accent))]" aria-hidden="true" />
           <h2 className="mt-4 text-lg font-semibold">Файлы отдельно от БД</h2>
           <p className="mt-2 text-sm leading-7 text-[rgb(var(--text-muted))]">
-            Бинарные объекты хранятся в S3-совместимом MinIO. Files API отвечает за загрузку и выдачу объектов, а PostgreSQL хранит их метаданные и связь с платформой.
+            Бинарные объекты хранятся в S3-совместимом SeaweedFS. Files API отвечает за загрузку и выдачу объектов, а YugabyteDB хранит их метаданные и связь с платформой.
           </p>
         </article>
         <article className="card p-5 sm:p-6">

@@ -100,11 +100,16 @@ try:
     assert 'operator-override' in out
 finally: tmp.cleanup()
 
-for rel in ('deploy/prod/compose/35-sql.yaml','deploy/dev/compose/35-sql.yaml'):
-    text=(ROOT/rel).read_text()
-    assert PREFERRED in text,rel
-    mysql=text.split('  sql-mysql:',1)[1].split('\n  sql-worker:',1)[0]
-    assert 'restart: "on-failure:5"' in mysql,rel
+# This independent K3s branch deliberately has no old Compose deployment.
+assert not (ROOT/'deploy/prod').exists()
+assert not (ROOT/'deploy/dev').exists()
+with patch.object(prepare.subprocess,'run') as command:
+    try:
+        prepare.observed_x86_v2_failure('taskforge-prod')
+        raise AssertionError('old project unexpectedly accepted')
+    except ValueError:
+        pass
+    command.assert_not_called()
 
 assert PREFERRED in (ROOT/'scripts/sql/test-engines.sh').read_text()
 

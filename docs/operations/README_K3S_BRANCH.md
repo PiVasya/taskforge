@@ -6,7 +6,7 @@
 
 - Полные исходники TaskForge, фронтенд и серверные проекты, для отдельной ветки K3s.
 - K3s на одном Linux ПК / VM, один YugabyteDB YSQL universe (один master, один tserver, RF=1, постоянные PVC). **RF=1 не обеспечивает отказоустойчивость** и не создаёт три копии данных.
-- Локальный профиль `core`: фронтенд, gateway, 6 API (`identity`, `education`, `content`, `tasks`, `solutions`, `execution`), `rating-worker`, Redis, RabbitMQ и MinIO.
+- Локальный профиль `core`: фронтенд, gateway, 6 API (`identity`, `education`, `content`, `tasks`, `solutions`, `execution`), `rating-worker`, Redis, RabbitMQ и SeaweedFS 4.56 (S3).
 - Отдельные пространства имён `taskforge-k3s-lab` и `taskforge-k3s-lab-db`; базы `taskforge_k3s_*`; секреты создаются локально; доступ к сайту через `127.0.0.1:18080`.
 - Новый CI `.github/workflows/k3s-sandbox-ci.yml`: проверка Kubernetes и Docker-контекстов, .NET 10 build и тесты, все фронтенд-тесты, сборка всех 7 Docker-образов без публикации, EF-миграции на временной YugabyteDB и отдельные GHCR-образы `taskforge-k3s-lab` с SHA-тегами. **Никакого автоматического деплоя на VPS или в production.**
 - В исходниках сохранён необязательный функционал других микросервисов, но в режиме `core` он **не развёрнут**. Компиляторные runner'ы и SQL-песочницы тоже не поднимаются.
@@ -46,6 +46,28 @@ CI не использует работающий PostgreSQL, старые GHCR-
 
 ## 3. Подготовить Linux ПК
 
+### Fedora Workstation: установка одной командой
+
+На обычной Fedora x86_64 с DNF/systemd запусти из checkout **от своего пользователя**:
+
+```bash
+bash infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh
+```
+
+Это новый единственный entrypoint полного локального развёртывания. По умолчанию
+`all-api`, реальные образы из текущих исходников, отдельные БД/PVC и проверка HTTP
+сайта; после успеха терминал держит `port-forward` на `127.0.0.1:18080`.
+Пароль sudo может понадобиться для системных операций. `Ctrl+C` прекращает
+port-forward, не удаляет стенд. `--prepare-only` готовит хост и проверяет сеть,
+не развёртывая TaskForge; `--no-serve` завершает команду после HTTP smoke check;
+`--profile core` выбирает сокращённый профиль. Детали и ограничения:
+[`START_LOCAL_RU.md`](../../infrastructure/k8s/taskforge-yugabyte/local/START_LOCAL_RU.md).
+
+**Не используй этот установщик для production.** Другие Docker Compose, K3s, БД, S3, ключи и домены не используются и не изменяются.
+Автоматический перенос данных отсутствует.
+
+### Ручное развёртывание (другие Linux и диагностика)
+
 Нужен Linux x86_64 с systemd или отдельная Linux VM, ориентировочно от 12 ГБ RAM и 40 ГБ свободного SSD, Docker Engine, K3s, Helm, Node.js 22+, `kubectl`, `python3`, `openssl`. Для Windows используй отдельную Linux VM: сам K3s работает в Linux.
 
 ```bash
@@ -82,7 +104,7 @@ bash infrastructure/k8s/taskforge-yugabyte/local/port-forward.sh
 
 Открой **http://127.0.0.1:18080**. В режиме `core` часть разделов сайта может показывать ошибки из-за неразвёрнутых optional-сервисов и runner'ов — это пока не весь функциональный production.
 
-Все новые пароли генерируются локально в `~/.config/taskforge-k3s-lab/credentials.env` с правами `600`; файлы с секретами **не** включены в архив. Состояние YugabyteDB/MinIO/Redis/RabbitMQ хранится на отдельных PVC. Не удаляй их при повторном запуске, если нужны данные.
+Все новые пароли генерируются локально в `~/.config/taskforge-k3s-lab/{credentials,s3-credentials}.env` с правами `600`; файлы с секретами **не** включены в архив. Состояние YugabyteDB/SeaweedFS/Redis/RabbitMQ хранится на отдельных PVC. Не удаляй их при повторном запуске, если нужны данные.
 
 ## 5. Диагностика
 

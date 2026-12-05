@@ -5,12 +5,10 @@ public sealed class BrowserOptions
     public string DefaultSite { get; set; } = "main";
     public Dictionary<string, string> Sites { get; set; } = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["main"] = "https://taskforge.by",
-
     };
 
-    public string AllowedExternalOrigins { get; set; } = "https://s3.taskforge.by";
-    public string UserAgent { get; set; } = "TaskForgeBrowserApi/1.3 (+https://taskforge.by/llms.txt)";
+    public string AllowedExternalOrigins { get; set; } = string.Empty;
+    public string UserAgent { get; set; } = "TaskForgeBrowserApi/1.3";
     public bool DisableSandbox { get; set; } = true;
     public bool IgnoreHttpsErrors { get; set; }
     public int NavigationTimeoutSeconds { get; set; } = 20;

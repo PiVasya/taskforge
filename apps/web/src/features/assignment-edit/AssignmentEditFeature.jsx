@@ -1145,7 +1145,7 @@ export default function AssignmentEditPage() {
                                 changeTest(idx, "expectedImageContentType", r.contentType || file.type || "image/png");
                                 changeTest(idx, "expectedImageFileName", r.fileName || file.name || "expected.png");
                                 changeTest(idx, "expectedImageBase64", "");
-                                notify.success("Expected image загружена в MinIO");
+                                notify.success("Expected image загружена в S3");
                               } catch (e) {
                                 handleApiError(e, notify, "Не удалось прочитать картинку");
                               }
