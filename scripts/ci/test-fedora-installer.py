@@ -331,14 +331,21 @@ class CredentialTests(unittest.TestCase):
 
 class DeploymentTests(unittest.TestCase):
     def test_every_rendered_deployment_is_checked_and_optional_failure_is_fatal(self):
-        # Exercise the actual run-local entrypoint and real manifest generator.
-        # Only the external cluster/DB operations are substituted.
+        # Exercise the actual entrypoint, manifest generator and retirement
+        # helper. Only external cluster/DB/S3 operations are substituted.
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             scripts = d/'local'; scripts.mkdir()
-            shutil.copy2(LOCAL/'run-local.sh', scripts/'run-local.sh')
-            for name in ('guard-local-context','install-db','create-databases','smoke-write','init-secrets','verify-storage'):
+            for name in ('run-local.sh', 'retire-language-workloads.sh', 'retire-language-workloads.py'):
+                shutil.copy2(LOCAL/name, scripts/name)
+            for name in ('guard-local-context','install-db','create-databases','smoke-write','init-secrets'):
                 f=scripts/(name+'.sh'); f.write_text('#!/bin/sh\nexit 0\n'); f.chmod(0o755)
+            verify=scripts/'verify-storage.sh'
+            verify.write_text(r"""#!/usr/bin/env bash
+printf 'verify-storage\t%s\t\n' "$1" >> "$MOCK_CALLS"
+[[ "$1" != gateway || "$MOCK_FAIL" != storage ]]
+""")
+            verify.chmod(0o755)
             calls=d/'calls.jsonl'
             mock=d/'kubectl'
             mock.write_text(r"""#!/usr/bin/env bash
@@ -346,7 +353,12 @@ printf '%s\t' "$@" >> "$MOCK_CALLS"
 printf '\n' >> "$MOCK_CALLS"
 case " $* " in
   *' get job '*) exit 1 ;;
-  *' rollout status deployment/support-api '*) [[ "$MOCK_FAIL" != 1 ]] || exit 7 ;;
+  *' rollout status deployment/support-api '*) [[ "$MOCK_FAIL" != rollout ]] || exit 7 ;;
+  *' get namespace/taskforge-k3s-lab '*)
+    [[ "$MOCK_FAIL" != retirement ]] || exit 8
+    printf '%s\n' '{"metadata":{"labels":{"taskforge.io/use":"k3s-isolated-lab"}}}' ;;
+  *' get configmap/taskforge-app-config '*|*' get secret/taskforge-db-connections '*)
+    printf '%s\n' "$4" ;;
 esac
 if [[ "${@: -1}" == '-' ]]; then cat >/dev/null; fi
 exit 0
@@ -354,20 +366,59 @@ exit 0
             mock.chmod(0o755)
             helm=d/'helm'; helm.write_text('#!/bin/sh\nexit 0\n'); helm.chmod(0o755)
             env=dict(os.environ,PATH=str(d)+os.pathsep+os.environ['PATH'],TASKFORGE_LOCAL_K3S_ACK='local-development-only',MOCK_CALLS=str(calls))
-            for failure in (False,True):
-                calls.unlink(missing_ok=True)
-                p=subprocess.run(['bash',str(scripts/'run-local.sh'),str(ROOT),'all-api'],env=dict(env,MOCK_FAIL='1' if failure else '0'),text=True,capture_output=True,timeout=60)
-                self.assertEqual(p.returncode==0,not failure,p.stdout+p.stderr)
-                commands=[line.rstrip('\t').split('\t') for line in calls.read_text().splitlines()]
-                restarted={x[-1] for x in commands if 'rollout' in x and 'restart' in x}
-                self.assertEqual(len(restarted),15)
-                for name in ('ai-api','support-api','minecraft-api','files-api','notifications-api','observability-api'):
-                    self.assertIn('deployment/'+name,restarted)
-                if not failure:
-                    checked={next(y for y in x if y.startswith('deployment/')) for x in commands if 'rollout' in x and 'status' in x}
-                    self.assertTrue(restarted.issubset(checked))
-                else:
-                    self.assertNotIn('K3s starter deployed',p.stdout)
+            for profile in ('core','all-api'):
+                # Compare against the actual selected manifest inventory rather
+                # than a stale count when services are added or retired.
+                rendered=d/profile
+                rendered.mkdir()
+                subprocess.run(['node',str(ROOT/'tools/k3s/local/generate.mjs'),profile,str(rendered)],
+                               check=True,capture_output=True,text=True,timeout=15)
+                expected=[]
+                for name in ('03-apis.json.yaml','04-web.json.yaml'):
+                    for segment in (rendered/name).read_text().strip().split('\n---\n'):
+                        item=json.loads(segment)
+                        if item['kind']=='Deployment':
+                            expected.append('deployment/'+item['metadata']['name'])
+                self.assertTrue(expected)
+                self.assertEqual(len(expected),len(set(expected)))
+                self.assertTrue({'deployment/identity-api','deployment/front','deployment/local-gateway'} <= set(expected))
+                self.assertFalse({'deployment/content-api','deployment/telegram-quiz-bot'} & set(expected))
+                if profile=='all-api':
+                    for name in ('ai-api','support-api','minecraft-api','files-api','notifications-api','observability-api'):
+                        self.assertIn('deployment/'+name,expected)
+                failures=('', 'rollout', 'storage', 'retirement') if profile=='all-api' else ('',)
+                for failure in failures:
+                    with self.subTest(profile=profile,failure=failure or 'none'):
+                        calls.unlink(missing_ok=True)
+                        p=subprocess.run(['bash',str(scripts/'run-local.sh'),str(ROOT),profile],env=dict(env,MOCK_FAIL=failure),text=True,capture_output=True,timeout=60)
+                        self.assertEqual(p.returncode==0,not failure,p.stdout+p.stderr)
+                        commands=[line.rstrip('\t').split('\t') for line in calls.read_text().splitlines()]
+                        restarted=[x[-1] for x in commands if 'rollout' in x and 'restart' in x]
+                        self.assertCountEqual(restarted,expected)
+                        statuses=[(i,next(y for y in x if y.startswith('deployment/'))) for i,x in enumerate(commands) if 'rollout' in x and 'status' in x]
+                        checked=[name for _,name in statuses if name in expected]
+                        gateway=[i for i,x in enumerate(commands) if x==['verify-storage','gateway']]
+                        retirement=[i for i,x in enumerate(commands) if 'get' in x and 'namespace/taskforge-k3s-lab' in x]
+                        if failure=='rollout':
+                            self.assertIn('deployment/support-api',checked)
+                            self.assertFalse(gateway or retirement)
+                        else:
+                            self.assertCountEqual(checked,expected)
+                            self.assertEqual(len(gateway),1)
+                            self.assertGreater(gateway[0],max(i for i,_ in statuses))
+                            if failure=='storage':
+                                self.assertFalse(retirement)
+                            else:
+                                self.assertEqual(len(retirement),1)
+                                self.assertGreater(retirement[0],gateway[0])
+                        patches=[x for x in commands if 'patch' in x]
+                        if failure:
+                            self.assertFalse(patches)
+                            self.assertNotIn('K3s starter deployed',p.stdout)
+                        else:
+                            self.assertEqual(len(patches),2)
+                            self.assertIn('PASS: retired language workloads',p.stdout)
+                            self.assertIn('K3s starter deployed',p.stdout)
 
 
 if __name__ == '__main__':
