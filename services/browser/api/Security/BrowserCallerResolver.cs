@@ -3,6 +3,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
+using StackExchange.Redis;
 using Microsoft.IdentityModel.Tokens;
 using TaskForge.Browser.Api.Contracts;
 
@@ -34,8 +35,7 @@ public sealed class BrowserCallerResolver(IConfiguration configuration, ILogger<
             }
 
             var tokenType = principal.FindFirstValue("token_type");
-            if (!string.IsNullOrWhiteSpace(tokenType)
-                && !string.Equals(tokenType, "access", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(tokenType, "access", StringComparison.Ordinal))
             {
                 throw new SecurityTokenValidationException("Only access tokens are accepted.");
             }
@@ -48,10 +48,15 @@ public sealed class BrowserCallerResolver(IConfiguration configuration, ILogger<
                 throw new SecurityTokenValidationException("The access token does not contain a valid user id.");
             }
 
+            if (!Guid.TryParse(principal.FindFirstValue("tf_sid"), out var sessionId))
+                throw new SecurityTokenValidationException("Missing server session identifier.");
+            var redis = http.RequestServices.GetService<IConnectionMultiplexer>();
+            if (redis is null || !redis.GetDatabase().KeyExists($"tf:auth:session:v1:{userId:N}:{sessionId:N}"))
+                throw new SecurityTokenValidationException("Access session unavailable or revoked.");
             var accountType = NormalizeAccountType(principal.FindFirstValue("account_type"));
             return new BrowserCaller(true, userId, accountType, token, $"user:{userId:N}", networkKey, true);
         }
-        catch (Exception ex) when (ex is SecurityTokenException or ArgumentException)
+        catch (Exception ex) when (ex is SecurityTokenException or ArgumentException or RedisException)
         {
             _logger.LogInformation("Browser API rejected an invalid caller credential: {ErrorType}", ex.GetType().Name);
             return new BrowserCaller(false, null, "anonymous", null, $"anonymous:{networkKey}", networkKey, true);

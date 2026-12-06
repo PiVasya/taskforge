@@ -24,7 +24,7 @@ public sealed class DebugResponseSafetyTests
     }
 
     [Fact]
-    public async Task NormalJsonResponse_UsesBoundedDebugCaptureWithoutRecursiveWrites()
+    public async Task NormalJsonResponse_IsDeliveredWithoutDiagnosticBodyCapture()
     {
         await RunPipelineAsync("/api/diagnostic-probe", async response =>
         {

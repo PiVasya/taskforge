@@ -17,7 +17,7 @@ ARG PABCNETC_URL=https://pascalabc.net/downloads/PABCNETC.zip
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
     ca-certificates curl wget unzip p7zip-full \
-    fpc util-linux \
+    fpc binutils util-linux \
     mono-complete libgdiplus \
     xvfb xauth xdotool x11-utils openbox imagemagick \
     fonts-dejavu-core libgtk2.0-0 \
@@ -56,6 +56,11 @@ COPY --from=build /out/libtaskforge_sandbox.so /app/libtaskforge_sandbox.so
 COPY security/TaskForgeSandboxGuard.pas /tmp/TaskForgeSandboxGuard.pas
 RUN mkdir -p /opt/taskforge/pascal-guard /tmp/mono-registry/LocalMachine \
   && fpc -O2 -Fu/opt/taskforge/pascal-guard -FU/opt/taskforge/pascal-guard /tmp/TaskForgeSandboxGuard.pas \
+  && mkdir -p /tmp/tf-fpc-probe \
+  && printf '%s\n' 'program Probe; uses TaskForgeSandboxGuard; begin writeln(42); end.' >/tmp/tf-fpc-probe/probe.pas \
+  && fpc -O2 -Xs- -Fu/opt/taskforge/pascal-guard -FE/tmp/tf-fpc-probe /tmp/tf-fpc-probe/probe.pas \
+  && readelf -Ws /tmp/tf-fpc-probe/probe | grep -E '[[:space:]]taskforge_pascal_sandbox_init$' \
+  && rm -rf /tmp/tf-fpc-probe \
   && chmod -R a-w /opt/taskforge/pascal-guard \
   && chmod 0444 /app/taskforge_pascal_sandbox_guard.o /app/libtaskforge_sandbox.so \
   && rm -f /tmp/TaskForgeSandboxGuard.pas \

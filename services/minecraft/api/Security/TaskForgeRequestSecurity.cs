@@ -35,6 +35,25 @@ public static class TaskForgeRequestSecurity
             var requirement = GetRequirement(service, context.Request.Method, Normalize(context.Request.Path));
             if (requirement == Requirement.Public)
             {
+                // Public auth endpoints manage their own credentials. Other public API
+                // endpoints may use an optional authenticated user, never a raw JWT.
+                if (context.Request.Path.StartsWithSegments("/api") && !context.Request.Path.StartsWithSegments("/api/auth"))
+                {
+                    var optional = ValidateAccessCredential(context, context.RequestServices.GetRequiredService<IConfiguration>());
+                    if (optional is not null)
+                    {
+                        try
+                        {
+                            if (await HasActiveSessionAsync(context, optional) && UserIdFromPrincipal(optional) is Guid uid
+                                && !await IsAccountBlockedAsync(context, uid))
+                                SetVerifiedUser(context, optional);
+                        }
+                        catch (Exception ex) when (ex is StackExchange.Redis.RedisException or InvalidOperationException)
+                        {
+                            // Remain anonymous; never trust a token while state is unavailable.
+                        }
+                    }
+                }
                 await next();
                 return;
             }
@@ -61,12 +80,26 @@ public static class TaskForgeRequestSecurity
                 return;
             }
 
-            var principal = ValidateUser(context, config);
+            var principal = ValidateAccessCredential(context, config);
             if (principal is null)
             {
                 await WriteProblem(context, StatusCodes.Status401Unauthorized,
                     "Сессия истекла или вы не вошли в систему.",
                     "AUTH_REQUIRED");
+                return;
+            }
+
+            try
+            {
+                if (!await HasActiveSessionAsync(context, principal))
+                {
+                    await WriteProblem(context, StatusCodes.Status401Unauthorized, "Сессия отозвана или истекла. Войдите заново.", "AUTH_REQUIRED");
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is StackExchange.Redis.RedisException or InvalidOperationException)
+            {
+                await WriteProblem(context, StatusCodes.Status503ServiceUnavailable, "Проверка сессии временно недоступна.", "AUTH_SESSION_UNAVAILABLE");
                 return;
             }
 
@@ -103,7 +136,7 @@ public static class TaskForgeRequestSecurity
                 return;
             }
 
-            context.User = principal;
+            SetVerifiedUser(context, principal);
             await next();
         });
     }
@@ -211,7 +244,36 @@ public static class TaskForgeRequestSecurity
         return Requirement.Authenticated;
     }
 
+    private static readonly object VerifiedUserKey = new();
+
+    private static void SetVerifiedUser(HttpContext context, ClaimsPrincipal principal)
+    {
+        context.Items[VerifiedUserKey] = principal;
+        context.User = principal;
+    }
+
     public static ClaimsPrincipal? ValidateUser(HttpContext context, IConfiguration config)
+    {
+        return context.Items.TryGetValue(VerifiedUserKey, out var verified) ? verified as ClaimsPrincipal : null;
+    }
+
+    public static string? SessionKey(ClaimsPrincipal principal)
+    {
+        var uid = UserIdFromPrincipal(principal);
+        return uid.HasValue && Guid.TryParse(principal.FindFirstValue("tf_sid"), out var sid)
+            ? $"tf:auth:session:v1:{uid.Value:N}:{sid:N}" : null;
+    }
+
+    private static async Task<bool> HasActiveSessionAsync(HttpContext context, ClaimsPrincipal principal)
+    {
+        var key = SessionKey(principal);
+        if (key is null) return false; // Old stateless JWTs must be replaced by login.
+        var redis = context.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>()
+            ?? throw new InvalidOperationException("Auth sessions require Redis.");
+        return await redis.GetDatabase().KeyExistsAsync(key);
+    }
+
+    internal static ClaimsPrincipal? ValidateAccessCredential(HttpContext context, IConfiguration config)
     {
         var token = ReadCookie(context, "tf_at") ?? ReadBearer(context);
         if (string.IsNullOrWhiteSpace(token)) return null;

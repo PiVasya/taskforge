@@ -46,7 +46,10 @@ test('each workload has no cluster-public Service or remote address in its confi
   for(const workload of [...m.jobs,...m.apps].filter(x=>x.kind==='Job'||x.kind==='Deployment')){
    const container=workload.spec.template.spec.containers[0];
    const entries=container.env.filter(v=>v.name==='Cluster__Namespace');
-   assert.deepEqual(entries,[{name:'Cluster__Namespace',value:LOCAL_NAMESPACE}],workload.metadata.name);
+   if(workload.spec.template.metadata.labels['taskforge.io/execution-isolated']){
+    assert.deepEqual(entries,[]);
+    assert.equal(container.envFrom,undefined,'Untrusted runtime must not receive application secrets');
+   }else assert.deepEqual(entries,[{name:'Cluster__Namespace',value:LOCAL_NAMESPACE}],workload.metadata.name);
   }
   assert.equal(config.S3__Bucket,'taskforge-k3s-lab-files');
   assert.equal(config.Bootstrap__FirstUserIsAdmin,'false');
@@ -85,4 +88,44 @@ test('YSQL lab database list has no production schema names, RF1 is explicit',()
  assert.doesNotMatch(s,/taskforge_k3s_(?:content|telegram_quiz)/);
  assert.doesNotMatch(s,/\('taskforge_identity'\)/);
  assert.match(read('helm-values-single.yaml'),/replicas:\s*\n\s*master: 1\s*\n\s*tserver: 1/);
+});
+
+test('all-api runtime has signed execution, scoped secrets and separate additive network policies',()=>{
+ const m=buildLocalManifests('all-api');
+ const core=buildLocalManifests('core');
+ const key='taskforge.io/execution-isolated';
+ const get=(name,kind='Deployment')=>m.apps.find(x=>x.kind===kind&&x.metadata.name===name);
+ const pol=name=>m.infra.find(x=>x.kind==='NetworkPolicy'&&x.metadata.name===name).spec;
+ const conf=x=>x.infra.find(r=>r.kind==='ConfigMap'&&r.metadata.name==='taskforge-app-config').data;
+ assert.equal(conf(m).CodeAnalyzer__Enabled,'true');
+ assert.equal(conf(m).CodeAnalyzer__FailClosed,'true');
+ assert.equal(conf(core).CodeAnalyzer__Enabled,'false');
+ const policy=pol('execution-runtime-isolation');
+ assert.deepEqual(policy.egress,[]);
+ assert.deepEqual(policy.podSelector,{matchLabels:{[key]:'true'}});
+ for(const name of ['sandbox-no-external-egress','lab-same-namespace-ingress'])
+  assert.ok(pol(name).podSelector.matchExpressions.some(x=>x.key===key&&x.operator==='DoesNotExist'));
+ assert.deepEqual([...policy.ingress[0].from[0].podSelector.matchExpressions[0].values].sort(),['execution-api','execution-worker','tasks-api']);
+ for(const name of ['cpp','csharp','java','python','pascal','javascript'].map(x=>x+'-runner').concat(['code-analyzer','image-analyzer'])){
+  const d=get(name),pod=d.spec.template.spec,c=pod.containers[0];
+  assert.equal(d.spec.template.metadata.labels[key],'true');
+  assert.equal(d.metadata.labels['taskforge.io/local-runtime'],'true');
+  assert.equal(pod.automountServiceAccountToken,false);
+  assert.equal(c.envFrom,undefined);
+  assert.equal(c.securityContext.readOnlyRootFilesystem,true);
+  assert.equal(c.securityContext.runAsNonRoot,true);
+  assert.equal(c.securityContext.allowPrivilegeEscalation,false);
+  assert.deepEqual(c.securityContext.capabilities.drop,['ALL']);
+  assert.equal(c.securityContext.seccompProfile.type,'RuntimeDefault');
+  const names=pod.volumes.filter(x=>x.secret).map(x=>x.secret.secretName);
+  assert.deepEqual(names,name==='code-analyzer'?['taskforge-code-analyzer-private']:name.endsWith('-runner')?['taskforge-code-analyzer-public']:[]);
+  assert.equal(get(name,'Service').spec.ports.some(x=>x.port===9090),name.endsWith('-runner')&&name!=='javascript-runner');
+  assert.ok(!core.apps.some(x=>x.metadata.name===name));
+ }
+ const sql=get('sql-worker').spec.template.spec.containers[0];
+ assert.equal(sql.envFrom,undefined);
+ assert.ok(!sql.env.some(x=>/^SQL_(POSTGRES|MYSQL)_/.test(x.name)));
+ assert.deepEqual(pol('sqlite-worker-isolation').egress.flatMap(x=>x.ports.map(y=>y.port)),[8080,5672,53,53]);
+ assert.ok(get('execution-worker'));
+ assert.ok(!core.apps.some(x=>x.metadata.name==='execution-worker'));
 });

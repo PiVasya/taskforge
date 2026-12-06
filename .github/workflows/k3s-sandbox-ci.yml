@@ -171,6 +171,8 @@ jobs:
         run: python3 scripts/ci/test-k3s-yugabyte-replication.py
       - name: Regression-test Fedora lab installer and network preflight
         run: python3 scripts/ci/test-fedora-installer.py
+      - name: Regression-test local signing keys and runtime gate
+        run: python3 scripts/ci/test-local-runtime.py
       - name: Verify retired service inventories and guarded local cleanup
         run: |
           python3 scripts/ci/test-k3s-retired-language-contract.py
@@ -224,6 +226,16 @@ jobs:
     if: needs.changes.outputs.dotnet_count != '0' && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    services:
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.changes.outputs.dotnet_matrix) }}
@@ -235,6 +247,8 @@ jobs:
       - name: Compile and publish .NET 10 application
         run: dotnet publish "${{ matrix.project }}" -c Release -o "${{ runner.temp }}/${{ matrix.service }}" /p:UseAppHost=false
       - name: Execute API test suite
+        env:
+          TASKFORGE_TEST_REDIS: 127.0.0.1:${{ job.services.redis.ports[6379] }},abortConnect=false
         shell: bash
         run: |
           set -Eeuo pipefail

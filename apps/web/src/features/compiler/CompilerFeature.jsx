@@ -121,6 +121,8 @@ function statusText(status, exitInfo) {
     if (!exitInfo) return 'Сессия закрыта';
     if (exitInfo.reason === 'time_limit') return 'Лимит времени';
     if (exitInfo.reason === 'output_limit') return 'Лимит вывода';
+    if (exitInfo.reason === 'input_limit') return 'Лимит ввода';
+    if (exitInfo.reason === 'stopped') return 'Остановлено пользователем';
     return exitInfo.exitCode === 0 ? 'Завершено' : `Код выхода ${exitInfo.exitCode}`;
   }
   return 'Готово к запуску';
@@ -303,7 +305,7 @@ function CompilerFeature() {
           setStatus('finished');
           const duration = nextExitInfo.durationMs > 0 ? ` · ${nextExitInfo.durationMs} мс` : '';
           terminalRef.current?.writeSystem(
-            `[TaskForge] Процесс завершён: код ${nextExitInfo.exitCode}${duration}.`,
+            `[TaskForge] ${statusText('finished', nextExitInfo)} (код ${nextExitInfo.exitCode}${duration}).`,
           );
           return;
         }
@@ -432,7 +434,8 @@ function CompilerFeature() {
   const statusLabel = useMemo(() => statusText(status, exitInfo), [exitInfo, status]);
   const statusTone = useMemo(() => {
     if (status !== 'finished' || !exitInfo) return status;
-    if (exitInfo.reason === 'time_limit' || exitInfo.reason === 'output_limit') return 'limited';
+    if (['time_limit', 'output_limit', 'input_limit'].includes(exitInfo.reason)) return 'limited';
+    if (exitInfo.reason === 'stopped') return 'finished';
     return exitInfo.exitCode === 0 ? 'finished' : 'failed';
   }, [exitInfo, status]);
 

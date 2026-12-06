@@ -33,6 +33,7 @@ python3 scripts/ci/check-attempt-ownership-source.py
 python3 scripts/ci/test-yugabyte-smoke.py
 python3 scripts/ci/test-k3s-yugabyte-replication.py
 python3 scripts/ci/test-fedora-installer.py
+python3 scripts/ci/test-local-runtime.py
 python3 scripts/ci/test-k3s-retired-language-contract.py
 python3 scripts/ci/test-retire-language-workloads.py
 python3 scripts/ci/test-s3-storage.py

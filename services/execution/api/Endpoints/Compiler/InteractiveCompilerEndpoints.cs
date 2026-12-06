@@ -137,7 +137,8 @@ internal static partial class ExecutionApiEndpoints
             // Compatibility with frontend/backend instances during a rolling deploy.
             ticket = context.Request.Query["ticket"].ToString();
         }
-        if (!registry.TryActivate(sessionId, ticket, out var session))
+        var callerId = context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? context.User.FindFirstValue("sub");
+        if (!Guid.TryParse(callerId, out var caller) || !registry.TryActivate(sessionId, ticket, out var session, caller))
         {
             context.Response.StatusCode = StatusCodes.Status404NotFound;
             return;

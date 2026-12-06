@@ -239,3 +239,22 @@ func TestPythonValidationSeparatesSyntaxAndPolicyFailures(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the real compiled preload, not a mock allocator or pod-wide limit.
+func TestPythonManagedMemoryLimit(t *testing.T) {
+	preload := buildSandboxPreload(t)
+	for _, tc := range []struct{ name, source, limit, want string }{
+		{"under", "a = bytearray(16 * 1024 * 1024); print('OK')", "64", "OK"},
+		{"over", "a = bytearray(300 * 1024 * 1024); print('UNEXPECTED')", "256", "MemoryError"},
+		{"lower", "a = bytearray(80 * 1024 * 1024); print('UNEXPECTED')", "64", "MemoryError"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("python3", "-I", "-B", "-c", tc.source)
+			cmd.Env = append(sandboxTestEnvironment(preload, "managed"), "TASKFORGE_LIMIT_AS_MB="+tc.limit)
+			output, err := cmd.CombinedOutput()
+			if (tc.name == "under") != (err == nil) || !strings.Contains(string(output), tc.want) {
+				t.Fatalf("unexpected result: %v %q", err, output)
+			}
+		})
+	}
+}

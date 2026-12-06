@@ -271,6 +271,72 @@ class EntrypointTests(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('Choose core or all-api', p.stderr)
 
+    def test_install_lock_is_held_without_leaking_to_child_processes(self):
+        # Execute the real installer lock scope and EXIT trap, replacing only
+        # host/deployment operations. Linux /proc and real flock, no sudo.
+        source = (LOCAL/'install-fedora.sh').read_text()
+        lock_start = source.index('exec 9>"$STATE/install.lock"')
+        host_start = source.index("step 'Host audit and packages'", lock_start)
+        last_command = 'kubectl -n taskforge-k3s-lab port-forward --address 127.0.0.1 svc/local-gateway 18080:8080\n'
+        tail_start = source.rindex(last_command) + len(last_command)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock = base/'install.lock'
+            checks = base/'checks'
+            work = base/'tmp'; work.mkdir()
+            probe = base/'probe.py'
+            probe.write_text("""import fcntl, os, sys
+lock, checks, label = sys.argv[1:]
+for fd in os.listdir('/proc/self/fd'):
+    try:
+        target = os.readlink('/proc/self/fd/' + fd)
+    except FileNotFoundError:
+        continue
+    if target == lock:
+        raise SystemExit('inherited installer lock descriptor: ' + fd)
+with open(lock, 'r') as f:
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise SystemExit('installer lock was released too early')
+with open(checks, 'a') as f:
+    f.write(label + '\\n')
+""")
+            rm = base/'rm'
+            rm.write_text(r"""#!/usr/bin/env bash
+set -e
+python3 -S "$PROBE" "$STATE/install.lock" "$CHECKS" cleanup
+exec "$REAL_RM" "$@"
+""")
+            rm.chmod(0o755)
+            prefix = 'set -Eeuo pipefail\numask 077\nSTAGE=lock-test\nfail(){ echo "$*" >&2; exit 2; }\n'
+            body = r"""
+python3 -S "$PROBE" "$STATE/install.lock" "$CHECKS" direct
+bash -c 'python3 -S "$PROBE" "$STATE/install.lock" "$CHECKS" nested'
+value=$(python3 -S "$PROBE" "$STATE/install.lock" "$CHECKS" substitution)
+python3 -S "$PROBE" "$STATE/install.lock" "$CHECKS" pipeline | cat
+flock -n -E 75 "$STATE/install.lock" true && exit 99
+[[ "$?" == 75 ]]
+if [[ "$MOCK_FAIL" == 1 ]]; then false; fi
+"""
+            script = prefix + source[lock_start:host_start] + body + source[tail_start:]
+            env = dict(os.environ, STATE=tmp, ROOT=tmp, TMPDIR=str(work),
+                       PROBE=str(probe), CHECKS=str(checks), REAL_RM=shutil.which('rm'),
+                       PATH=tmp+os.pathsep+os.environ['PATH'])
+            for failure in ('0', '1'):
+                with self.subTest(failure=failure):
+                    checks.unlink(missing_ok=True)
+                    p = subprocess.run(['bash', '-c', script], env=dict(env, MOCK_FAIL=failure),
+                                       capture_output=True, text=True, timeout=15)
+                    self.assertEqual(p.returncode, int(failure), p.stdout+p.stderr)
+                    self.assertTrue(checks.exists(), p.stdout+p.stderr)
+                    self.assertEqual(checks.read_text().splitlines(),
+                                     ['direct', 'nested', 'substitution', 'pipeline', 'cleanup'])
+                    self.assertEqual(list(work.iterdir()), [])
+                    subprocess.run(['flock', '-n', str(lock), 'true'], check=True, timeout=5)
+
     def test_scripts_executable_and_syntax(self):
         for path in (LOCAL/'install-fedora.sh', LOCAL/'build-images.sh', LOCAL/'run-local.sh'):
             self.assertTrue(path.stat().st_mode & 0o111, str(path))
@@ -340,6 +406,9 @@ class DeploymentTests(unittest.TestCase):
                 shutil.copy2(LOCAL/name, scripts/name)
             for name in ('guard-local-context','install-db','create-databases','smoke-write','init-secrets'):
                 f=scripts/(name+'.sh'); f.write_text('#!/bin/sh\nexit 0\n'); f.chmod(0o755)
+            # Key provisioning and the live runtime smoke test have dedicated tests.
+            (scripts/'init-execution-keys.py').write_text('pass\n')
+            (scripts/'verify-code-runtime.py').write_text("import os, sys\nwith open(os.environ['MOCK_CALLS'], 'a') as f: f.write('verify-code-runtime\\n')\nsys.exit(os.environ['MOCK_FAIL'] == 'runtime')\n")
             verify=scripts/'verify-storage.sh'
             verify.write_text(r"""#!/usr/bin/env bash
 printf 'verify-storage\t%s\t\n' "$1" >> "$MOCK_CALLS"
@@ -386,7 +455,7 @@ exit 0
                 if profile=='all-api':
                     for name in ('ai-api','support-api','minecraft-api','files-api','notifications-api','observability-api'):
                         self.assertIn('deployment/'+name,expected)
-                failures=('', 'rollout', 'storage', 'retirement') if profile=='all-api' else ('',)
+                failures=('', 'rollout', 'storage', 'runtime', 'retirement') if profile=='all-api' else ('',)
                 for failure in failures:
                     with self.subTest(profile=profile,failure=failure or 'none'):
                         calls.unlink(missing_ok=True)
@@ -406,11 +475,18 @@ exit 0
                             self.assertCountEqual(checked,expected)
                             self.assertEqual(len(gateway),1)
                             self.assertGreater(gateway[0],max(i for i,_ in statuses))
-                            if failure=='storage':
+                            if failure in ('storage','runtime'):
                                 self.assertFalse(retirement)
                             else:
                                 self.assertEqual(len(retirement),1)
                                 self.assertGreater(retirement[0],gateway[0])
+                        runtime=[x for x in commands if x==['verify-code-runtime']]
+                        self.assertEqual(bool(runtime),profile=='all-api' and failure not in ('rollout','storage'))
+                        scales=[x for x in commands if 'scale' in x]
+                        self.assertEqual(bool(scales),profile=='all-api' and failure in ('rollout','storage','runtime'))
+                        if scales:
+                            self.assertIn('taskforge.io/local-runtime=true',scales[0])
+                            self.assertIn('--replicas=0',scales[0])
                         patches=[x for x in commands if 'patch' in x]
                         if failure:
                             self.assertFalse(patches)

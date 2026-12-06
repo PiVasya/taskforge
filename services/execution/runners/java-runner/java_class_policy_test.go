@@ -17,7 +17,7 @@ func compileJavaForPolicyTest(t *testing.T, source string) string {
 	if err := os.WriteFile(filepath.Join(dir, "Main.java"), []byte(source), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(javac, "-encoding", "UTF-8", "-g:none", "-proc:none", "Main.java")
+	cmd := exec.Command(javac, javaCompilerArgs()...)
 	cmd.Dir = dir
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("javac failed: %v\n%s", err, output)
@@ -60,5 +60,16 @@ public class Main {
 }`)
 	if err := verifyJavaClassFiles(dir); err == nil {
 		t.Fatal("Class.forName method reference was not rejected")
+	}
+}
+
+func TestJavaClassPolicyAllowsOrdinaryStringConcatenation(t *testing.T) {
+	dir := compileJavaForPolicyTest(t, `public class Main { public static void main(String[] args) { String name = "Test"; System.out.println("Hello " + name); } }`)
+	if err := verifyJavaClassFiles(dir); err != nil {
+		t.Fatalf("string concat rejected: %v", err)
+	}
+	cmd := exec.Command("java", "-cp", dir, "Main")
+	if output, err := cmd.CombinedOutput(); err != nil || string(output) != "Hello Test\n" {
+		t.Fatalf("output %q: %v", output, err)
 	}
 }

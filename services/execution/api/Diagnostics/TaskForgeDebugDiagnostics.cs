@@ -53,13 +53,12 @@ internal static class TaskForgeDebugDiagnostics
                 ?? "external/browser";
 
             logger.LogInformation(
-                "TFDBG IN START trace={TraceId} service={Service} caller={Caller} method={Method} path={Path} query={Query} endpoint={Endpoint} remote={Remote} user={UserId} role={Role} contentType={ContentType} contentLength={ContentLength}",
+                "TFDBG IN START trace={TraceId} service={Service} caller={Caller} method={Method} path={Path} endpoint={Endpoint} remote={Remote} user={UserId} role={Role} contentType={ContentType} contentLength={ContentLength}",
                 traceId,
                 serviceName,
                 caller,
                 context.Request.Method,
                 context.Request.Path.Value,
-                context.Request.QueryString.Value,
                 context.GetEndpoint()?.DisplayName ?? "<unmatched>",
                 context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                 Short(userId),
@@ -67,25 +66,7 @@ internal static class TaskForgeDebugDiagnostics
                 context.Request.ContentType ?? "none",
                 context.Request.ContentLength);
 
-            var requestBody = await TryReadRequestBodyAsync(context.Request, context.RequestAborted);
-            if (!string.IsNullOrWhiteSpace(requestBody))
-            {
-                logger.LogInformation("TFDBG IN BODY trace={TraceId} service={Service} path={Path} body={Body}", traceId, serviceName, context.Request.Path.Value, requestBody);
-                var summary = TaskForgeDebugPayloadSummary.FromJsonLike(requestBody);
-                if (summary.HasAnything)
-                {
-                    logger.LogInformation("TFDBG IN DATA trace={TraceId} service={Service} path={Path} ids={Ids} names={Names} emails={Emails} titles={Titles} placeholders={Placeholders}", traceId, serviceName, context.Request.Path.Value, summary.IdsForLog, summary.NamesForLog, summary.EmailsForLog, summary.TitlesForLog, summary.PlaceholdersForLog);
-                }
-            }
-
-            var captureResponse = ShouldCaptureResponse(context.Request.Path.Value, context.Request.ContentType);
-            var originalBody = context.Response.Body;
-            var responseBuffer = captureResponse ? new BoundedDebugResponseStream(originalBody, MaxCapturedBodyBytes) : null;
-            if (captureResponse && responseBuffer is not null)
-            {
-                context.Response.Body = responseBuffer;
-            }
-
+            // Never read or buffer request/response bodies for diagnostics.
             try
             {
                 await next();
@@ -93,29 +74,12 @@ internal static class TaskForgeDebugDiagnostics
             catch (Exception ex)
             {
                 var elapsedOnError = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-                logger.LogError(ex, "TFDBG IN EXCEPTION trace={TraceId} service={Service} method={Method} path={Path} durationMs={DurationMs:F2}", traceId, serviceName, context.Request.Method, context.Request.Path.Value, elapsedOnError);
+                logger.LogError("TFDBG IN EXCEPTION trace={TraceId} service={Service} method={Method} path={Path} durationMs={DurationMs:F2} exceptionType={ExceptionType}", traceId, serviceName, context.Request.Method, context.Request.Path.Value, elapsedOnError, ex.GetType().Name);
                 throw;
             }
             finally
             {
                 var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-                string? responseText = null;
-                TaskForgeDebugPayloadSummary? responseSummary = null;
-
-                if (captureResponse && responseBuffer is not null)
-                {
-                    responseBuffer.Position = 0;
-                    responseText = await TryReadResponseBodyAsync(responseBuffer, context.Response.ContentType, context.RequestAborted);
-                    await responseBuffer.CompleteAsync(context.RequestAborted);
-                    context.Response.Body = originalBody;
-                    logger.LogInformation("TFDBG IN RESPONSE-SIZE trace={TraceId} service={Service} path={Path} bytes={TotalBytes} previewTruncated={PreviewTruncated}",
-                        traceId, serviceName, context.Request.Path.Value, responseBuffer.TotalBytes, responseBuffer.PreviewTruncated);
-                    if (!string.IsNullOrWhiteSpace(responseText))
-                    {
-                        responseSummary = TaskForgeDebugPayloadSummary.FromJsonLike(responseText);
-                    }
-                }
-
                 var userAfter = context.User.FindFirstValue(ClaimTypes.NameIdentifier) ?? context.User.FindFirstValue("sub") ?? context.User.FindFirstValue("userId") ?? userId;
                 var roleAfter = context.User.FindFirstValue(ClaimTypes.Role) ?? context.User.FindFirstValue("role") ?? role;
                 logger.LogInformation(
@@ -132,20 +96,6 @@ internal static class TaskForgeDebugDiagnostics
                     context.Response.ContentType ?? "none",
                     context.Response.ContentLength);
 
-                if (!string.IsNullOrWhiteSpace(responseText))
-                {
-                    logger.LogInformation("TFDBG IN RESPONSE trace={TraceId} service={Service} path={Path} body={Body}", traceId, serviceName, context.Request.Path.Value, responseText);
-                }
-
-                if (responseSummary?.HasAnything == true)
-                {
-                    logger.LogInformation("TFDBG IN RESPONSE-DATA trace={TraceId} service={Service} path={Path} ids={Ids} names={Names} emails={Emails} titles={Titles} placeholders={Placeholders}", traceId, serviceName, context.Request.Path.Value, responseSummary.IdsForLog, responseSummary.NamesForLog, responseSummary.EmailsForLog, responseSummary.TitlesForLog, responseSummary.PlaceholdersForLog);
-                }
-
-                if (responseBuffer is not null)
-                {
-                    await responseBuffer.DisposeAsync();
-                }
             }
         });
     }
@@ -185,188 +135,6 @@ internal static class TaskForgeDebugDiagnostics
             ?? headers["X-TaskForge-Front-Trace-Id"].FirstOrDefault()
             ?? headers["X-Request-ID"].FirstOrDefault()
             ?? headers["X-TaskForge-Gateway-Request-Id"].FirstOrDefault();
-    }
-
-    private static bool ShouldCaptureResponse(string? path, string? contentType)
-    {
-        var p = (path ?? string.Empty).ToLowerInvariant();
-        if (p == "/health" || p.StartsWith("/health/", StringComparison.Ordinal)) return false;
-        if (p.Contains("/hubs") || p.Contains("/hub")) return false;
-        if (p.Contains("/api/files") || p.Contains("/files/")) return false;
-        var ct = (contentType ?? string.Empty).ToLowerInvariant();
-        if (ct.Contains("multipart") || ct.Contains("octet-stream")) return false;
-        return true;
-    }
-
-    private static async Task<string?> TryReadRequestBodyAsync(HttpRequest request, CancellationToken ct)
-    {
-        if (request.ContentLength is null or <= 0 || request.Body is null) return null;
-        if (request.ContentLength > MaxCapturedBodyBytes) return $"<request body length={request.ContentLength} preview=omitted>";
-        if (request.ContentType?.Contains("multipart", StringComparison.OrdinalIgnoreCase) == true) return $"<multipart contentLength={request.ContentLength}>";
-        if (request.ContentType?.Contains("octet-stream", StringComparison.OrdinalIgnoreCase) == true) return $"<binary contentLength={request.ContentLength}>";
-        try
-        {
-            request.EnableBuffering(bufferThreshold: 64 * 1024, bufferLimit: MaxCapturedBodyBytes);
-            using var reader = new StreamReader(request.Body, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
-            var text = await reader.ReadToEndAsync(ct);
-            request.Body.Position = 0;
-            return Redact(text);
-        }
-        catch (Exception ex)
-        {
-            return $"<body-read-failed {ex.GetType().Name}: {ex.Message}>";
-        }
-    }
-
-    private static async Task<string?> TryReadResponseBodyAsync(Stream stream, string? contentType, CancellationToken ct)
-    {
-        if (stream.Length <= 0) return null;
-        var ctLower = (contentType ?? string.Empty).ToLowerInvariant();
-        if (ctLower.Contains("octet-stream") || ctLower.Contains("image/") || ctLower.Contains("zip") || ctLower.Contains("pdf")) return $"<binary response length={stream.Length}>";
-        try
-        {
-            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
-            var text = await reader.ReadToEndAsync(ct);
-            return Redact(text);
-        }
-        catch (Exception ex)
-        {
-            return $"<response-read-failed {ex.GetType().Name}: {ex.Message}>";
-        }
-    }
-    // A debug preview must never retain an unbounded API response on the managed heap.
-    // Small JSON responses preserve the old capture-then-forward behavior; large
-    // responses switch to direct delivery as soon as the bounded preview fills.
-    private sealed class BoundedDebugResponseStream : Stream
-    {
-        private readonly Stream _destination;
-        private readonly MemoryStream _preview = new();
-        private readonly int _maxBytes;
-        private bool _forwarding;
-
-        internal BoundedDebugResponseStream(Stream destination, int maxBytes)
-        {
-            _destination = destination;
-            _maxBytes = maxBytes;
-        }
-
-        internal long TotalBytes { get; private set; }
-        internal bool PreviewTruncated => TotalBytes > _preview.Length;
-
-        public override bool CanRead => _preview.CanRead;
-        public override bool CanSeek => _preview.CanSeek;
-        public override bool CanWrite => _preview.CanWrite;
-        public override long Length => _preview.Length;
-        public override long Position
-        {
-            get => _preview.Position;
-            set => _preview.Position = value;
-        }
-
-        public override int Read(byte[] buffer, int offset, int count) => _preview.Read(buffer, offset, count);
-        public override int Read(Span<byte> buffer) => _preview.Read(buffer);
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => _preview.ReadAsync(buffer, offset, count, cancellationToken);
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-            => _preview.ReadAsync(buffer, cancellationToken);
-        public override long Seek(long offset, SeekOrigin origin) => _preview.Seek(offset, origin);
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count)
-            => Write(buffer.AsSpan(offset, count));
-
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            TotalBytes += buffer.Length;
-            if (_forwarding)
-            {
-                _destination.Write(buffer);
-                return;
-            }
-
-            var available = _maxBytes - (int)_preview.Length;
-            if (buffer.Length <= available)
-            {
-                _preview.Write(buffer);
-                return;
-            }
-
-            if (available > 0) _preview.Write(buffer[..available]);
-            _forwarding = true;
-            _preview.Position = 0;
-            _preview.CopyTo(_destination);
-            _destination.Write(buffer[available..]);
-        }
-
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-
-        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            TotalBytes += buffer.Length;
-            if (_forwarding)
-            {
-                await _destination.WriteAsync(buffer, cancellationToken);
-                return;
-            }
-
-            var available = _maxBytes - (int)_preview.Length;
-            if (buffer.Length <= available)
-            {
-                _preview.Write(buffer.Span);
-                return;
-            }
-
-            if (available > 0) _preview.Write(buffer.Span[..available]);
-            _forwarding = true;
-            _preview.Position = 0;
-            await _preview.CopyToAsync(_destination, cancellationToken);
-            await _destination.WriteAsync(buffer[available..], cancellationToken);
-        }
-
-        public override void WriteByte(byte value)
-        {
-            Span<byte> buffer = stackalloc byte[1];
-            buffer[0] = value;
-            Write(buffer);
-        }
-
-        public override void Flush()
-        {
-            if (!_forwarding)
-            {
-                _forwarding = true;
-                _preview.Position = 0;
-                _preview.CopyTo(_destination);
-            }
-            _destination.Flush();
-        }
-
-        public override async Task FlushAsync(CancellationToken cancellationToken)
-        {
-            if (!_forwarding)
-            {
-                _forwarding = true;
-                _preview.Position = 0;
-                await _preview.CopyToAsync(_destination, cancellationToken);
-            }
-            await _destination.FlushAsync(cancellationToken);
-        }
-
-        internal async Task CompleteAsync(CancellationToken cancellationToken)
-        {
-            if (_forwarding) return;
-            _forwarding = true;
-            _preview.Position = 0;
-            await _preview.CopyToAsync(_destination, cancellationToken);
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) _preview.Dispose();
-            base.Dispose(disposing);
-        }
     }
 
 }
@@ -412,180 +180,26 @@ internal sealed class TaskForgeDebugHttpHandler : DelegatingHandler
         request.Headers.TryAddWithoutValidation("X-TaskForge-Trace-Id", traceId);
         request.Headers.TryAddWithoutValidation("X-TaskForge-Caller-Service", _serviceName.Value);
 
-        var body = await TryReadHttpContentAsync(request.Content, cancellationToken);
-        var requestSummary = TaskForgeDebugPayloadSummary.FromJsonLike(body);
-        _logger.LogInformation(
-            "TFDBG OUT START trace={TraceId} caller={Caller} target={Target} method={Method} url={Url} body={Body}",
-            traceId,
-            _serviceName.Value,
-            request.RequestUri?.Host ?? "unknown",
-            request.Method.Method,
-            request.RequestUri?.ToString(),
-            body);
-        if (requestSummary.HasAnything)
-        {
-            _logger.LogInformation("TFDBG OUT DATA trace={TraceId} caller={Caller} target={Target} ids={Ids} names={Names} emails={Emails} titles={Titles}", traceId, _serviceName.Value, request.RequestUri?.Host ?? "unknown", requestSummary.IdsForLog, requestSummary.NamesForLog, requestSummary.EmailsForLog, requestSummary.TitlesForLog);
-        }
-
+        var uri = request.RequestUri;
+        var target = uri?.IsAbsoluteUri == true ? uri.Host : "unknown";
+        var path = uri?.IsAbsoluteUri == true ? uri.AbsolutePath : "relative";
+        _logger.LogInformation("TFDBG OUT START trace={TraceId} caller={Caller} target={Target} method={Method} path={Path} contentLength={ContentLength}",
+            traceId, _serviceName.Value, target, request.Method.Method, path, request.Content?.Headers.ContentLength);
         var started = Stopwatch.GetTimestamp();
         try
         {
             var response = await base.SendAsync(request, cancellationToken);
-            var responseBody = await TryReadHttpContentAsync(response.Content, cancellationToken);
-            var responseSummary = TaskForgeDebugPayloadSummary.FromJsonLike(responseBody);
-            var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            _logger.LogInformation(
-                "TFDBG OUT END trace={TraceId} caller={Caller} target={Target} method={Method} url={Url} status={Status} durationMs={DurationMs:F2} body={Body}",
-                traceId,
-                _serviceName.Value,
-                request.RequestUri?.Host ?? "unknown",
-                request.Method.Method,
-                request.RequestUri?.ToString(),
-                (int)response.StatusCode,
-                elapsed,
-                responseBody);
-            if (responseSummary.HasAnything)
-            {
-                _logger.LogInformation("TFDBG OUT RESPONSE-DATA trace={TraceId} caller={Caller} target={Target} ids={Ids} names={Names} emails={Emails} titles={Titles} placeholders={Placeholders}", traceId, _serviceName.Value, request.RequestUri?.Host ?? "unknown", responseSummary.IdsForLog, responseSummary.NamesForLog, responseSummary.EmailsForLog, responseSummary.TitlesForLog, responseSummary.PlaceholdersForLog);
-            }
-            if (IsUserSummaryCall(request) && requestSummary.GuidCount > 0)
-            {
-                var missing = System.Math.Max(0, requestSummary.GuidCount - responseSummary.GuidCount);
-                if (responseSummary.NamesCount == 0 || missing > 0 || responseSummary.PlaceholderCount > 0)
-                {
-                    _logger.LogWarning(
-                        "TFDBG OUT SEMANTIC-MISMATCH trace={TraceId} caller={Caller} expected=user summaries requestedIds={RequestedIds} returnedIds={ReturnedIds} returnedNames={ReturnedNames} placeholders={Placeholders} message={Message}",
-                        traceId,
-                        _serviceName.Value,
-                        requestSummary.GuidCount,
-                        responseSummary.GuidCount,
-                        responseSummary.NamesCount,
-                        responseSummary.PlaceholderCount,
-                        "Сервис попросил identity-api раскрыть пользователей, но в ответе нет полного набора нормальных имён/email. Вот здесь ловим 'попросил Торопа Валерия, получил НЕ Торопа Валерия'.");
-                }
-            }
+            _logger.LogInformation("TFDBG OUT END trace={TraceId} caller={Caller} target={Target} method={Method} path={Path} status={Status} durationMs={DurationMs:F2} responseLength={ResponseLength}",
+                traceId, _serviceName.Value, target, request.Method.Method, path, (int)response.StatusCode,
+                Stopwatch.GetElapsedTime(started).TotalMilliseconds, response.Content.Headers.ContentLength);
             return response;
         }
         catch (Exception ex)
         {
-            var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            _logger.LogError(ex, "TFDBG OUT EXCEPTION trace={TraceId} caller={Caller} method={Method} url={Url} durationMs={DurationMs:F2}", traceId, _serviceName.Value, request.Method.Method, request.RequestUri?.ToString(), elapsed);
+            _logger.LogError("TFDBG OUT EXCEPTION trace={TraceId} caller={Caller} method={Method} path={Path} durationMs={DurationMs:F2} exceptionType={ExceptionType}",
+                traceId, _serviceName.Value, request.Method.Method, path, Stopwatch.GetElapsedTime(started).TotalMilliseconds, ex.GetType().Name);
             throw;
         }
-    }
-
-    private static bool IsUserSummaryCall(HttpRequestMessage request)
-        => request.RequestUri?.AbsolutePath.Contains("/api/internal/users/summaries", StringComparison.OrdinalIgnoreCase) == true;
-
-    private static async Task<string?> TryReadHttpContentAsync(HttpContent? content, CancellationToken ct)
-    {
-        if (content is null) return null;
-        var media = content.Headers.ContentType?.MediaType ?? string.Empty;
-        if (media.Contains("octet-stream", StringComparison.OrdinalIgnoreCase)
-            || media.Contains("multipart", StringComparison.OrdinalIgnoreCase)
-            || media.Contains("gzip", StringComparison.OrdinalIgnoreCase)
-            || media.Contains("zip", StringComparison.OrdinalIgnoreCase)
-            || media.Contains("pdf", StringComparison.OrdinalIgnoreCase)
-            || media.StartsWith("image/", StringComparison.OrdinalIgnoreCase)
-            || media.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
-            || media.StartsWith("video/", StringComparison.OrdinalIgnoreCase))
-        {
-            return $"<{media} length={content.Headers.ContentLength?.ToString() ?? "unknown"}>";
-        }
-        // A streaming/unknown-length HttpContent must never be probed by the
-        // diagnostic middleware: probing can consume a non-replayable payload.
-        if (content.Headers.ContentLength is not long contentLength
-            || contentLength > TaskForgeDebugDiagnostics.MaxCapturedBodyBytes)
-            return $"<content length={content.Headers.ContentLength?.ToString() ?? "unknown"} preview=omitted>";
-        // HttpClient response streams and JsonContent requests may be non-replayable.
-        // Diagnostics may only inspect an already materialized, bounded byte array;
-        // probing a live HTTP stream can consume it before the actual caller does.
-        if (content is not ByteArrayContent)
-            return $"<content length={content.Headers.ContentLength?.ToString() ?? "unknown"} preview=omitted-unbuffered>";
-        try
-        {
-            var text = await content.ReadAsStringAsync(ct);
-            return TaskForgeDebugDiagnostics.Redact(text);
-        }
-        catch (Exception ex)
-        {
-            return $"<content-read-failed {ex.GetType().Name}: {ex.Message}>";
-        }
-    }
-}
-
-internal sealed class TaskForgeDebugPayloadSummary
-{
-    private readonly HashSet<string> _ids = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _emails = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _titles = new(StringComparer.OrdinalIgnoreCase);
-    private readonly HashSet<string> _placeholders = new(StringComparer.OrdinalIgnoreCase);
-
-    public int GuidCount => _ids.Count;
-    public int NamesCount => _names.Count;
-    public int PlaceholderCount => _placeholders.Count;
-    public bool HasAnything => _ids.Count + _names.Count + _emails.Count + _titles.Count + _placeholders.Count > 0;
-    public string IdsForLog => Join(_ids, 24);
-    public string NamesForLog => Join(_names, 16);
-    public string EmailsForLog => Join(_emails, 12);
-    public string TitlesForLog => Join(_titles, 12);
-    public string PlaceholdersForLog => Join(_placeholders, 12);
-
-    public static TaskForgeDebugPayloadSummary FromJsonLike(string? text)
-    {
-        var summary = new TaskForgeDebugPayloadSummary();
-        if (string.IsNullOrWhiteSpace(text)) return summary;
-
-        foreach (Match m in Regex.Matches(text, "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"))
-        {
-            summary._ids.Add(TaskForgeDebugDiagnostics.Short(m.Value));
-        }
-
-        try
-        {
-            using var doc = JsonDocument.Parse(text);
-            summary.Visit(doc.RootElement, null);
-        }
-        catch
-        {
-            if (text.Contains("Пользователь", StringComparison.OrdinalIgnoreCase)) summary._placeholders.Add("Пользователь");
-        }
-        return summary;
-    }
-
-    private void Visit(JsonElement element, string? property)
-    {
-        switch (element.ValueKind)
-        {
-            case JsonValueKind.Object:
-                foreach (var p in element.EnumerateObject()) Visit(p.Value, p.Name);
-                break;
-            case JsonValueKind.Array:
-                foreach (var item in element.EnumerateArray()) Visit(item, property);
-                break;
-            case JsonValueKind.String:
-                var value = element.GetString()?.Trim();
-                if (string.IsNullOrWhiteSpace(value)) return;
-                var prop = (property ?? string.Empty).ToLowerInvariant();
-                if (Guid.TryParse(value, out _)) _ids.Add(TaskForgeDebugDiagnostics.Short(value));
-                if (prop.Contains("email")) _emails.Add(value);
-                if (prop.Contains("title") || prop.Contains("subject")) _titles.Add(value);
-                if (prop.Contains("name") || prop.Contains("display") || prop.Contains("full") || prop.Contains("first") || prop.Contains("last"))
-                {
-                    if (string.Equals(value, "Пользователь", StringComparison.OrdinalIgnoreCase) || value.StartsWith("Пользователь #", StringComparison.OrdinalIgnoreCase)) _placeholders.Add(value);
-                    else _names.Add(value);
-                }
-                if (value.Contains("Пользователь #", StringComparison.OrdinalIgnoreCase)) _placeholders.Add(value);
-                break;
-        }
-    }
-
-    private static string Join(HashSet<string> values, int take)
-    {
-        if (values.Count == 0) return "-";
-        var arr = values.Take(take).ToArray();
-        return string.Join(" | ", arr) + (values.Count > arr.Length ? $" | +{values.Count - arr.Length}" : string.Empty);
     }
 }
 

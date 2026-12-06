@@ -219,12 +219,6 @@ public sealed class RunnerFailureClassificationTests
         Assert.False(Worker.IsCompileErrorRoot(test.RootElement));
     }
 
-    [Fact]
-    public async Task InternalFailureResponsePreviewIsBounded()
-    {
-        using var content = new StreamContent(new MemoryStream(new byte[Worker.MaxInternalErrorResponseBytes + 1024]));
-        var preview = await Worker.ReadInternalErrorPreviewAsync(content, CancellationToken.None);
-        Assert.Equal(Worker.MaxInternalErrorResponseBytes, System.Text.Encoding.UTF8.GetByteCount(preview));
-    }
+
 
 }

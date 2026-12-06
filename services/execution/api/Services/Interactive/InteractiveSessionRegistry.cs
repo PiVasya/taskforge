@@ -133,7 +133,7 @@ internal sealed class InteractiveSessionRegistry
         }
     }
 
-    internal bool TryActivate(Guid sessionId, string? ticket, out InteractiveSessionPayload payload)
+    internal bool TryActivate(Guid sessionId, string? ticket, out InteractiveSessionPayload payload, Guid? expectedUserId = null)
     {
         payload = default!;
         if (string.IsNullOrWhiteSpace(ticket) || ticket.Length > 256) return false;
@@ -144,7 +144,7 @@ internal sealed class InteractiveSessionRegistry
             var serialized = _redis.StringGet(SessionKey(sessionId));
             if (serialized.IsNullOrEmpty) return false;
             var pending = JsonSerializer.Deserialize<Entry>(serialized.ToString());
-            if (pending is null || pending.Payload.Id != sessionId || !TicketEquals(pending.TicketHash, hashedTicket))
+            if (pending is null || pending.Payload.Id != sessionId || (expectedUserId.HasValue && pending.Payload.UserId != expectedUserId.Value) || !TicketEquals(pending.TicketHash, hashedTicket))
                 return false;
 
             var userId = pending.Payload.UserId;
@@ -168,7 +168,7 @@ internal sealed class InteractiveSessionRegistry
         lock (_gate)
         {
             CleanupExpired();
-            if (!_sessions.TryGetValue(sessionId, out var entry) || entry.Active) return false;
+            if (!_sessions.TryGetValue(sessionId, out var entry) || entry.Active || (expectedUserId.HasValue && entry.Payload.UserId != expectedUserId.Value)) return false;
             if (!TicketEquals(entry.TicketHash, hashedTicket)) return false;
             var activePayload = entry.Payload with { ExpiresAt = DateTimeOffset.UtcNow.AddSeconds(ActiveSeconds) };
             _sessions[sessionId] = entry with { Payload = activePayload, Active = true };

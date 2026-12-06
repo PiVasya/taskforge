@@ -44,7 +44,9 @@ public sealed class IdentityAccessTests
         var user = new IdentityUser { Id = Guid.NewGuid(), Login = "test", Role = "User", AccountType = "human" };
         var context = new DefaultHttpContext();
         context.Request.Scheme = "https";
-        var access = IdentityApiCommonService.IssueLoginSession(context, user, BuildConfig(), ["User"], rememberMe);
+        var credentials = IdentityApiCommonService.CreateLoginCredentials(user, BuildConfig(), ["User"], rememberMe);
+        IdentityApiCommonService.SetAuthCookies(context, credentials.Access, credentials.Refresh, credentials.AccessLifetime, credentials.RefreshLifetime);
+        var access = credentials.Access;
         var cookies = context.Response.Headers["Set-Cookie"].Select(value => value ?? string.Empty).ToArray();
         var accessCookie = Assert.Single(cookies, value => value.StartsWith("tf_at=", StringComparison.Ordinal));
         Assert.Contains(access, accessCookie);

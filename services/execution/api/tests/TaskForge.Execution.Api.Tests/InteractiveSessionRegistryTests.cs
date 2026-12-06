@@ -27,7 +27,8 @@ public sealed class InteractiveSessionRegistryTests
         Assert.NotNull(first);
         Assert.Null(Create(registry, user));
         Assert.False(registry.TryActivate(first.Value.Payload.Id, "wrong", out _));
-        Assert.True(registry.TryActivate(first.Value.Payload.Id, first.Value.Ticket, out var activated));
+        Assert.False(registry.TryActivate(first.Value.Payload.Id, first.Value.Ticket, out _, Guid.NewGuid()));
+        Assert.True(registry.TryActivate(first.Value.Payload.Id, first.Value.Ticket, out var activated, user));
         Assert.Equal(user, activated.UserId);
         Assert.False(registry.TryActivate(first.Value.Payload.Id, first.Value.Ticket, out _));
         registry.Release(first.Value.Payload.Id);
@@ -95,7 +96,8 @@ public sealed class InteractiveSessionRedisIntegrationTests
         {
             Assert.Null(api2.TryCreate(user, false, "csharp", "csharp-runner", "Console.WriteLine(0);",
                 80, 24, 120_000, 256, doc.RootElement));
-            Assert.True(api2.TryActivate(original.Value.Payload.Id, original.Value.Ticket, out var session));
+            Assert.False(api2.TryActivate(original.Value.Payload.Id, original.Value.Ticket, out _, Guid.NewGuid()));
+            Assert.True(api2.TryActivate(original.Value.Payload.Id, original.Value.Ticket, out var session, user));
             Assert.Equal("Console.WriteLine(42);", session.Code);
             Assert.False(api1.TryActivate(original.Value.Payload.Id, original.Value.Ticket, out _));
         }

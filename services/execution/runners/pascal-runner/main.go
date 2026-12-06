@@ -892,7 +892,7 @@ func compileProgramContext(parent context.Context, kind, code, cwd string, timeM
 		if err := os.WriteFile(src, []byte(preparedSource), 0o600); err != nil {
 			return nil, &processResult{ExitCode: 1, Stderr: sanitizeRunnerText(err.Error()), CompileStderr: nil}
 		}
-		res := runCommandContext(parent, "fpc", []string{"main.pas", "-O2", "-vw", "-Fu/opt/taskforge/pascal-guard", "-omain"}, cwd, "", timeoutDuration(timeMs))
+		res := runCommandContext(parent, "fpc", []string{"main.pas", "-O2", "-vw", "-Xs-", "-Fu/opt/taskforge/pascal-guard", "-omain"}, cwd, "", timeoutDuration(timeMs))
 		if timedOut := compileTimedOutResult(res); timedOut != nil {
 			return nil, timedOut
 		}

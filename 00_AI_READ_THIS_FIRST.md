@@ -93,7 +93,12 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
   does **not** prove real YSQL or K3s end-to-end behavior.
 - Keep source security checks and real integration tests where applicable.
   The `core` K3s profile does not deploy language runner containers; their
-  sandbox security must be verified separately before enabling them.
+  sandbox security must be verified separately before enabling them. The `all-api`
+  local profile deploys the analyzer, six language runners, execution worker,
+  image analyzer and SQLite worker with split RSA secrets and scoped network
+  policies. It runs live signed/unsigned execution and selected network
+  isolation checks; it is not evidence of full sandbox safety or production
+  readiness. PostgreSQL/MySQL student SQL and 1C remain separate work.
 - Do not add release notes, historical stage summaries or extra installation
   wrappers to this root. User-authored `Планы.txt` is not a generated artifact.
 

@@ -119,6 +119,13 @@ static void tf_apply_limits(void)
     tf_set_limit(RLIMIT_CPU, (rlim_t)cpu_seconds);
     tf_set_limit(RLIMIT_FSIZE, (rlim_t)file_mb * 1024U * 1024U);
     tf_set_limit(RLIMIT_NOFILE, (rlim_t)nofile);
+    /* Set the hard address-space ceiling before Python can execute source.
+       Image/X server workloads have a different resource contract. */
+    const char *profile = getenv("TASKFORGE_SANDBOX_PROFILE");
+    if (profile != NULL && strcmp(profile, "managed") == 0) {
+        const long memory_mb = tf_parse_positive("TASKFORGE_LIMIT_AS_MB", 256, 512);
+        tf_set_limit(RLIMIT_AS, (rlim_t)memory_mb * 1024U * 1024U);
+    }
 }
 
 static int tf_is_image_profile(void)

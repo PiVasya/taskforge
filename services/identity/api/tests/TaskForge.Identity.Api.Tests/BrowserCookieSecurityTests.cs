@@ -129,7 +129,9 @@ public sealed class BrowserCookieSecurityTests
     {
         var context = Request();
         var user = new IdentityUser { Id = Guid.NewGuid(), Login = "cookie-user", Role = "User" };
-        var access = IdentityApiCommonService.IssueLoginSession(context, user, Config(), ["User"], remember);
+        var credentials = IdentityApiCommonService.CreateLoginCredentials(user, Config(), ["User"], remember);
+        IdentityApiCommonService.SetAuthCookies(context, credentials.Access, credentials.Refresh, credentials.AccessLifetime, credentials.RefreshLifetime);
+        var access = credentials.Access;
         var data = IdentityApiCommonService.BrowserSessionInfo(access, new { id = user.Id, roles = new[] { "User" } }, remember);
         var json = JsonSerializer.Serialize(data);
         using var document = JsonDocument.Parse(json);
@@ -150,18 +152,18 @@ public sealed class BrowserCookieSecurityTests
         var refresh = IdentityApiAccessService.CreateJwt(user, config, TimeSpan.FromDays(7), "refresh");
         var context = Request(cookie: false);
         context.Request.Headers.Cookie = $"tf_at={access}";
-        Assert.NotNull(TaskForgeRequestSecurity.ValidateUser(context, config));
+        Assert.NotNull(TaskForgeRequestSecurity.ValidateAccessCredential(context, config));
         context.Request.Headers.Cookie = $"tf_at={refresh}";
-        Assert.Null(TaskForgeRequestSecurity.ValidateUser(context, config));
+        Assert.Null(TaskForgeRequestSecurity.ValidateAccessCredential(context, config));
         context.Request.Headers.Remove("Cookie");
         context.Request.Headers.Authorization = $"Bearer {refresh}";
-        Assert.Null(TaskForgeRequestSecurity.ValidateUser(context, config));
+        Assert.Null(TaskForgeRequestSecurity.ValidateAccessCredential(context, config));
         context.Request.Headers.Authorization = $"Bearer {access}";
-        Assert.NotNull(TaskForgeRequestSecurity.ValidateUser(context, config));
+        Assert.NotNull(TaskForgeRequestSecurity.ValidateAccessCredential(context, config));
         context.Request.Headers.Remove("Authorization");
         context.Request.Path = "/hubs/support";
         context.Request.QueryString = new QueryString($"?access_token={access}");
-        Assert.Null(TaskForgeRequestSecurity.ValidateUser(context, config));
+        Assert.Null(TaskForgeRequestSecurity.ValidateAccessCredential(context, config));
     }
 
     [Fact]

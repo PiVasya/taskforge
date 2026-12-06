@@ -94,10 +94,23 @@ internal static class ExecutionApiResultsService
                 && okProperty.GetBoolean();
             if (!ok)
             {
-                return new CodeAnalysisResult(null, Microsoft.AspNetCore.Http.Results.Content(
-                    analyzerText,
-                    "application/json",
-                    statusCode: StatusCodes.Status422UnprocessableEntity));
+                // A policy rejection is not a form validation error. Do not expose
+                // raw analyzer payloads (source snippets, internal rules or tokens).
+                if (root.ValueKind != JsonValueKind.Object
+                    || !root.TryGetProperty("ok", out var decision)
+                    || decision.ValueKind != JsonValueKind.False)
+                {
+                    return new CodeAnalysisResult(null, Microsoft.AspNetCore.Http.Results.Json(
+                        new { status = "judge_unavailable", message = "Анализатор вернул некорректный результат." },
+                        statusCode: StatusCodes.Status503ServiceUnavailable));
+                }
+                return new CodeAnalysisResult(null, Microsoft.AspNetCore.Http.Results.Json(new
+                {
+                    status = "policy_error",
+                    code = "CODE_POLICY_REJECTED",
+                    message = "Код отклонён обязательной проверкой безопасности.",
+                    howToFix = new[] { "Проверьте используемые библиотеки и операции: в учебной песочнице доступ к системным ресурсам ограничен." }
+                }, statusCode: StatusCodes.Status422UnprocessableEntity));
             }
             if (!root.TryGetProperty("attestation", out var attestationProperty)
                 || attestationProperty.ValueKind != JsonValueKind.Object)

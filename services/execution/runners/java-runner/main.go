@@ -517,6 +517,13 @@ func compileProgram(kind, code, cwd string, timeMs, memMb int) (*preparedProgram
 	return compileProgramContext(context.Background(), kind, code, cwd, timeMs, memMb)
 }
 
+// Keep the restrictive compiled-class policy. javac 21 normally emits a
+// StringConcatFactory bootstrap referencing MethodHandles$Lookup even for
+// ordinary string '+'. Emit explicit StringBuilder bytecode instead.
+func javaCompilerArgs() []string {
+	return []string{"-encoding", "UTF-8", "-g:none", "-proc:none", "-XDstringConcat=inline", "Main.java"}
+}
+
 func compileProgramContext(parent context.Context, kind, code, cwd string, timeMs, memMb int) (*preparedProgram, *processResult) {
 	switch kind {
 	case "cpp":
@@ -547,7 +554,7 @@ func compileProgramContext(parent context.Context, kind, code, cwd string, timeM
 		if err := os.WriteFile(src, []byte(code), 0o600); err != nil {
 			return nil, &processResult{ExitCode: 1, Stderr: sanitizeRunnerText(err.Error()), CompileStderr: nil}
 		}
-		res := runCommandContext(parent, "javac", []string{"-encoding", "UTF-8", "-g:none", "-proc:none", "Main.java"}, cwd, "", timeoutDuration(timeMs))
+		res := runCommandContext(parent, "javac", javaCompilerArgs(), cwd, "", timeoutDuration(timeMs))
 		if timedOut := compileTimedOutResult(res); timedOut != nil {
 			return nil, timedOut
 		}

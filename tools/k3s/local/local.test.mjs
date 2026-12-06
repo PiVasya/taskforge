@@ -37,7 +37,7 @@ test('Core deploys five DB-owning APIs plus rating worker, front, gateway and lo
  assert.deepEqual(new Set(m.infra.filter(x=>x.kind==='Deployment').map(x=>x.metadata.name)),new Set(['redis','rabbitmq','seaweedfs']));
  assert.equal(m.infra.filter(x=>x.kind==='PersistentVolumeClaim').length,3);
  assert.equal(m.infra.filter(x=>x.kind==='Namespace').length,1);
- assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,3);
+ assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,7);
  assert.ok(m.infra.some(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config'));
  for(const obj of m.apps.filter(x=>x.kind==='Deployment')){
   assert.equal(obj.spec.replicas,1);
@@ -151,7 +151,7 @@ test('SeaweedFS uses dedicated volume, scoped credentials, private S3 and indepe
   const svc=m.infra.find(x=>x.kind==='Service'&&x.metadata.name==='seaweedfs');
   assert.deepEqual(svc.spec.ports.map(x=>x.port),[8333]);
   const ingress=m.infra.find(x=>x.metadata.name==='seaweedfs-s3-only');
-  assert.deepEqual(ingress.spec.ingress,[{from:[{podSelector:{}}],ports:[{protocol:'TCP',port:8333}]}]);
+  assert.deepEqual(ingress.spec.ingress,[{from:[{podSelector:{matchExpressions:[{key:'taskforge.io/execution-isolated',operator:'DoesNotExist'}]}}],ports:[{protocol:'TCP',port:8333}]}]);
   const config=m.infra.find(x=>x.metadata.name==='taskforge-app-config').data;
   assert.equal(config.S3__Endpoint,'http://seaweedfs:8333');
   assert.equal(config.S3__PublicEndpoint,'http://127.0.0.1:18080');
@@ -167,7 +167,7 @@ test('Retired language project absent from local and distributed service invento
  assert.deepEqual(EXTRA_DATABASES,[]);
  const local=buildLocalManifests('all-api');
  assert.equal(local.jobs.length,11);
- assert.equal(local.apps.filter(x=>x.kind==='Deployment').length,12);
+ assert.equal(local.apps.filter(x=>x.kind==='Deployment').length,22);
  const remote=render({namespace:'taskforge-v2',release:'test1',imagePrefix:'ghcr.io/pivasya/taskforge-k3s-lab',imageTag:'sha-abc123',replicas:2});
  assert.equal(remote.jobs.length,11);
  assert.equal(remote.apps.filter(x=>x.kind==='Deployment').length,12);

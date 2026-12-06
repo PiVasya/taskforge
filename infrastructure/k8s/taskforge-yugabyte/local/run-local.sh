@@ -25,6 +25,9 @@ node "$SOURCE/tools/k3s/local/generate.mjs" "$PROFILE" "$RENDER"
 "$THIS/create-databases.sh"
 "$THIS/smoke-write.sh"
 "$THIS/init-secrets.sh"
+if [[ "$PROFILE" == all-api ]]; then
+  python3 "$THIS/init-execution-keys.py"
+fi
 kubectl apply -f "$RENDER/01-infra.json.yaml"
 echo 'Waiting for Redis, RabbitMQ and SeaweedFS...'
 for dep in redis rabbitmq seaweedfs; do
@@ -90,11 +93,30 @@ mapfile -t deployments < "$RENDER/deployments.list"
 for dep in "${deployments[@]}"; do
   kubectl -n taskforge-k3s-lab rollout restart "deployment/$dep"
 done
+stop_local_runtime() {
+  if [[ "$PROFILE" == all-api ]]; then
+    echo 'BLOCKED: stopping ONLY local runtime deployments after unsuccessful verification.' >&2
+    kubectl -n taskforge-k3s-lab scale deployment -l taskforge.io/local-runtime=true --replicas=0 || echo 'WARNING: failed to stop local runtime; inspect the lab immediately.' >&2
+  fi
+}
 for dep in "${deployments[@]}"; do
   echo "Checking deployment/$dep"
-  kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=300s || { kubectl -n taskforge-k3s-lab get pods; exit 1; }
+  if ! kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=600s; then
+    kubectl -n taskforge-k3s-lab get pods || true
+    stop_local_runtime
+    exit 1
+  fi
 done
-"$THIS/verify-storage.sh" gateway
+if ! "$THIS/verify-storage.sh" gateway; then
+  stop_local_runtime
+  exit 1
+fi
+if [[ "$PROFILE" == all-api ]]; then
+  if ! python3 "$THIS/verify-code-runtime.py"; then
+    stop_local_runtime
+    exit 1
+  fi
+fi
 "$THIS/retire-language-workloads.sh"
 echo
 printf '%s\n' 'K3s starter deployed. In a new terminal run:' \

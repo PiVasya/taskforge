@@ -44,11 +44,13 @@ type interactiveMessage struct {
 type interactiveWriter struct {
 	mutex sync.Mutex
 	enc   *json.Encoder
+	conn  net.Conn
 }
 
 func (w *interactiveWriter) send(value any) error {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
+	_ = w.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	return w.enc.Encode(value)
 }
 
@@ -76,7 +78,7 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	reader := bufio.NewReaderSize(conn, 64*1024)
-	firstLine, err := reader.ReadBytes('\n')
+	firstLine, err := readInteractiveLine(reader, interactiveMaxStartMessage)
 	if err != nil || len(firstLine) > interactiveMaxStartMessage {
 		return
 	}
@@ -85,7 +87,7 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
-	writer := &interactiveWriter{enc: json.NewEncoder(conn)}
+	writer := &interactiveWriter{enc: json.NewEncoder(conn), conn: conn}
 
 	if err := validateRunRequest(start.Code, nil); err != nil {
 		_ = writer.send(map[string]any{"type": "error", "message": err.Error()})
@@ -138,112 +140,98 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 		return
 	}
 
-	commandLine, baseEnv, sandboxExports, err := interactiveCommand(kind, program, columns, rows, runtimeMs)
+	childEnv, err := interactiveEnvironment(kind, program, runtimeMs)
 	if err != nil {
 		log.Printf("%s-runner interactive sandbox unavailable: %v", kind, err)
 		_ = writer.send(map[string]any{"type": "error", "message": "Защищённая среда запуска временно недоступна."})
 		return
 	}
 
-	runtimeCtx, cancelRuntime := context.WithTimeout(context.Background(), time.Duration(runtimeMs)*time.Millisecond+3*time.Second)
+	// The submitted program, not a util-linux script wrapper, is the direct
+	// child. The runner always waits for it, including on stop/disconnect.
+	master, slave, err := openInteractivePTY(columns, rows)
+	if err != nil {
+		_ = writer.send(map[string]any{"type": "error", "message": "Не удалось открыть защищённый терминал."})
+		return
+	}
+	defer master.Close()
+	defer slave.Close()
+	runtimeCtx, cancelRuntime := context.WithTimeout(context.Background(), time.Duration(runtimeMs)*time.Millisecond)
 	defer cancelRuntime()
-	cmd := exec.CommandContext(runtimeCtx, "script", "-qefc", commandLine, "/dev/null")
+	cmd := exec.CommandContext(runtimeCtx, program.Cmd, program.Args...)
 	cmd.Dir = program.Cwd
-	cmd.Env = append(baseEnv, sandboxExports...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		_ = writer.send(map[string]any{"type": "error", "message": "Не удалось открыть ввод программы."})
-		return
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = writer.send(map[string]any{"type": "error", "message": "Не удалось открыть вывод программы."})
-		return
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = writer.send(map[string]any{"type": "error", "message": "Не удалось открыть поток ошибок программы."})
-		return
-	}
+	cmd.Env = childEnv
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+	cmd.SysProcAttr = interactiveProcessAttributes()
 
 	startedAt := time.Now()
 	if err := cmd.Start(); err != nil {
 		_ = writer.send(map[string]any{"type": "error", "message": "Не удалось запустить программу."})
 		return
 	}
+	// Close the parent's copy so EOF/EIO arrives when the submitted process exits.
+	_ = slave.Close()
 	_ = writer.send(map[string]any{"type": "status", "phase": "running", "message": "Программа запущена", "pid": cmd.Process.Pid})
 
-	var totalOutput int64
-	var outputMutex sync.Mutex
-	outputLimitHit := false
-	stopOnce := sync.Once{}
-	stopProcess := func() {
+	// Stop is idempotent and uses the os.Process handle (not a potentially
+	// recycled numeric process-group ID). Standard sandboxes prohibit child
+	// processes; threads terminate with the process. Wait below reaps it.
+	var stopOnce sync.Once
+	var reasonMutex sync.Mutex
+	stopReason := ""
+	stopProcess := func(reason string) {
 		stopOnce.Do(func() {
-			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-				_ = cmd.Process.Kill()
-			}
+			reasonMutex.Lock()
+			stopReason = reason
+			reasonMutex.Unlock()
+			_ = cmd.Process.Kill()
 		})
 	}
 
-	outputDone := make(chan struct{}, 2)
-	copyOutput := func(stream string, source io.Reader) {
-		defer func() { outputDone <- struct{}{} }()
+	outputDone := make(chan struct{})
+	go func() {
+		defer close(outputDone)
+		var totalOutput int64
 		buffer := make([]byte, 4096)
 		pendingUTF8 := make([]byte, 0, utf8.UTFMax)
 		for {
-			n, readErr := source.Read(buffer)
+			n, readErr := master.Read(buffer)
 			if n > 0 {
-				outputMutex.Lock()
 				left := interactiveMaxOutputBytes - totalOutput
-				if left > 0 {
-					take := n
-					if int64(take) > left {
-						take = int(left)
-					}
-					totalOutput += int64(take)
-					raw := append(pendingUTF8, buffer[:take]...)
-					complete, pending := splitUTF8Prefix(raw)
-					completeText := string(complete)
-					pendingUTF8 = append(pendingUTF8[:0], pending...)
-					if completeText != "" {
-						_ = writer.send(map[string]any{"type": "output", "stream": stream, "data": completeText})
+				take := n
+				if int64(take) > left {
+					take = int(left)
+				}
+				totalOutput += int64(take)
+				complete, pending := splitUTF8Prefix(append(pendingUTF8, buffer[:take]...))
+				pendingUTF8 = append(pendingUTF8[:0], pending...)
+				if len(complete) > 0 {
+					if err := writer.send(map[string]any{"type": "output", "stream": "stdout", "data": string(complete)}); err != nil {
+						stopProcess("disconnected")
+						return
 					}
 				}
-				if totalOutput >= interactiveMaxOutputBytes && !outputLimitHit {
-					outputLimitHit = true
-					if len(pendingUTF8) > 0 {
-						_ = writer.send(map[string]any{"type": "output", "stream": stream, "data": strings.ToValidUTF8(string(pendingUTF8), "�")})
-						pendingUTF8 = pendingUTF8[:0]
-					}
+				if take < n || totalOutput >= interactiveMaxOutputBytes {
+					stopProcess("output_limit")
 					_ = writer.send(map[string]any{"type": "output", "stream": "system", "data": "\r\n[TaskForge] Вывод остановлен: превышено ограничение 2 МБ.\r\n"})
-					stopProcess()
+					return
 				}
-				outputMutex.Unlock()
 			}
 			if readErr != nil {
 				if len(pendingUTF8) > 0 {
-					outputMutex.Lock()
-					_ = writer.send(map[string]any{"type": "output", "stream": stream, "data": strings.ToValidUTF8(string(pendingUTF8), "�")})
-					outputMutex.Unlock()
+					_ = writer.send(map[string]any{"type": "output", "stream": "stdout", "data": strings.ToValidUTF8(string(pendingUTF8), "�")})
 				}
 				return
 			}
 		}
-	}
-	go copyOutput("stdout", stdout)
-	go copyOutput("stderr", stderr)
+	}()
 
-	clientClosed := make(chan struct{})
 	go func() {
-		defer close(clientClosed)
 		totalInput := 0
 		for {
-			line, readErr := reader.ReadBytes('\n')
-			if readErr != nil || len(line) > interactiveMaxMessage {
-				stopProcess()
+			line, readErr := readInteractiveLine(reader, interactiveMaxMessage)
+			if readErr != nil {
+				stopProcess("disconnected")
 				return
 			}
 			var message interactiveMessage
@@ -254,31 +242,40 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 			case "input":
 				totalInput += len(message.Data)
 				if totalInput > interactiveMaxInputBytes {
-					_ = writer.send(map[string]any{"type": "output", "stream": "system", "data": "\r\n[TaskForge] Ввод остановлен: превышено ограничение 1 МБ.\r\n"})
-					stopProcess()
+					stopProcess("input_limit")
 					return
 				}
-				if _, writeErr := io.WriteString(stdin, message.Data); writeErr != nil {
+				_ = master.SetWriteDeadline(time.Now().Add(time.Second))
+				if _, err := io.WriteString(master, message.Data); err != nil {
+					stopProcess("input_error")
 					return
 				}
 			case "interrupt":
-				_, _ = io.WriteString(stdin, "\x03")
+				_ = master.SetWriteDeadline(time.Now().Add(time.Second))
+				_, _ = io.WriteString(master, "\x03")
 			case "stop":
-				stopProcess()
+				stopProcess("stopped")
 				return
 			case "resize":
-				// xterm.js immediately resizes the browser viewport. The process
-				// keeps the initial PTY geometry because util-linux script does not
-				// expose its master descriptor to this service.
+				_ = resizeInteractivePTY(master, clampInteractive(message.Columns, 40, 240, 110), clampInteractive(message.Rows, 10, 80, 30))
 			}
 		}
 	}()
 
 	waitErr := cmd.Wait()
-	stopProcess()
-	<-outputDone
-	<-outputDone
-	_ = stdin.Close()
+	timedOut := runtimeCtx.Err() == context.DeadlineExceeded
+	cancelRuntime()
+	// Do not signal a numeric PID after Wait. Allow final PTY
+	// output to drain, but do not let a stuck client hold the job slot forever.
+	_ = master.SetReadDeadline(time.Now().Add(2 * time.Second))
+	select {
+	case <-outputDone:
+	case <-time.After(7 * time.Second):
+		_ = master.Close()
+		_ = conn.SetWriteDeadline(time.Now())
+		<-outputDone
+	}
+	_ = master.Close()
 
 	exitCode := 0
 	reason := "completed"
@@ -286,17 +283,22 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 		reason = "runtime_error"
 		if exitError, ok := waitErr.(*exec.ExitError); ok {
 			exitCode = exitError.ExitCode()
+			if state, ok := exitError.Sys().(syscall.WaitStatus); ok && state.Signaled() {
+				exitCode = 128 + int(state.Signal())
+			}
 		} else {
 			exitCode = 1
 		}
 	}
-	if runtimeCtx.Err() == context.DeadlineExceeded {
-		reason = "time_limit"
-		exitCode = 124
-		_ = writer.send(map[string]any{"type": "output", "stream": "system", "data": "\r\n[TaskForge] Процесс завершён по тайм-ауту.\r\n"})
-	} else if outputLimitHit {
-		reason = "output_limit"
-		exitCode = 125
+	reasonMutex.Lock()
+	requestedStop := stopReason
+	reasonMutex.Unlock()
+	if timedOut {
+		reason, exitCode = "time_limit", 124
+	} else if requestedStop == "output_limit" {
+		reason, exitCode = "output_limit", 125
+	} else if requestedStop != "" && waitErr != nil {
+		reason = requestedStop
 	}
 
 	_ = writer.send(map[string]any{
@@ -307,42 +309,35 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 	})
 }
 
-func interactiveCommand(kind string, program *preparedProgram, columns, rows, runtimeMs int) (string, []string, []string, error) {
-	baseEnv := runnerChildEnvironment()
-	baseEnv = append(baseEnv, "TERM=xterm-256color", "COLORTERM=truecolor")
-	sandbox := []string{}
+func interactiveEnvironment(kind string, program *preparedProgram, runtimeMs int) ([]string, error) {
+	baseEnv := append(runnerChildEnvironment(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	var sandbox []string
 	if kind == "cpp" {
 		sandbox = append(sandbox, "TASKFORGE_LIMIT_CPU_SECONDS="+strconv.Itoa((runtimeMs+999)/1000+2))
 	} else {
 		extra, err := sandboxRuntimeEnvironment(kind, runtimeMs)
 		if err != nil {
-			return "", nil, nil, err
+			return nil, err
 		}
 		sandbox = append(sandbox, extra...)
 	}
-	sandbox = append(sandbox, program.Env...)
-
-	exports := make([]string, 0, len(sandbox))
-	for _, item := range sandbox {
-		key, value, ok := strings.Cut(item, "=")
-		if !ok || strings.TrimSpace(key) == "" {
-			continue
-		}
-		exports = append(exports, "export "+key+"="+shellQuote(value))
-	}
-
-	args := []string{shellQuote(program.Cmd)}
-	for _, arg := range program.Args {
-		args = append(args, shellQuote(arg))
-	}
-	parts := []string{fmt.Sprintf("stty cols %d rows %d", columns, rows)}
-	parts = append(parts, exports...)
-	parts = append(parts, "exec "+strings.Join(args, " "))
-	return strings.Join(parts, "; "), baseEnv, nil, nil
+	return append(append(baseEnv, sandbox...), program.Env...), nil
 }
 
-func shellQuote(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+// ReadSlice bounds allocations even if the peer never sends a newline.
+func readInteractiveLine(reader *bufio.Reader, limit int) ([]byte, error) {
+	var line []byte
+	for {
+		part, err := reader.ReadSlice('\n')
+		if len(part) > limit-len(line) {
+			return nil, fmt.Errorf("interactive message exceeds limit")
+		}
+		line = append(line, part...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
 }
 
 func splitUTF8Prefix(data []byte) ([]byte, []byte) {

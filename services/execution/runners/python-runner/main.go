@@ -614,7 +614,7 @@ func compileProgramContext(parent context.Context, kind, code, cwd string, timeM
 		if validationError := validatePythonSourceContext(parent, cwd, "/opt/taskforge/python_policy.py", "standard", timeMs); validationError != nil {
 			return nil, validationError
 		}
-		return &preparedProgram{Cwd: cwd, Cmd: "python3", Args: []string{"-I", "-B", "main.py"}}, nil
+		return &preparedProgram{Cwd: cwd, Cmd: "python3", Args: []string{"-I", "-B", "main.py"}, Env: []string{"TASKFORGE_LIMIT_AS_MB=" + strconv.Itoa(memMb)}}, nil
 
 	case "pascal":
 		src := filepath.Join(cwd, "main.pas")

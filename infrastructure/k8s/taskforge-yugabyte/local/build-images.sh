@@ -25,6 +25,7 @@ if [[ "${TASKFORGE_LOCAL_DOCKER_SUDO:-0}" == 1 ]]; then
 fi
 "${DOCKER[@]}" info >/dev/null || { echo 'Docker daemon unavailable' >&2; exit 2; }
 ROOT="$(cd "$ROOT" && pwd)"
+cd "$ROOT"
 # Refuse images built from source whose EF migrations still describe the old owners.
 command -v python3 >/dev/null || { echo "Missing python3" >&2; exit 2; }
 python3 "$ROOT/scripts/ci/check-database-table-ownership.py" || {
@@ -36,6 +37,10 @@ TAG='lab-local-v1'
 images=(identity-api education-api tasks-api solutions-api execution-api rating-worker)
 if [[ "$PROFILE" == all-api ]]; then
   images+=(ai-api support-api minecraft-api files-api notifications-api observability-api)
+  # Use the same runtime inventory as the generator.
+  mapfile -t runtime_images < <(node --input-type=module -e 'import {EXECUTION_IMAGES} from "./tools/k3s/local/generate.mjs"; console.log(EXECUTION_IMAGES.join("\n"))' )
+  ((${#runtime_images[@]} == 10)) || { echo "Missing runtime inventory" >&2; exit 2; }
+  images+=("${runtime_images[@]}")
 fi
 images+=(front)
 TMP="$(mktemp -d)"
@@ -55,6 +60,10 @@ build(){
     files-api) dockerfile=services/files/api/Dockerfile; context=. ;;
     notifications-api) dockerfile=services/notifications/api/Dockerfile; context=. ;;
     observability-api) dockerfile=services/observability/api/Dockerfile; context=. ;;
+    sql-worker) context=services/execution/sql-worker; dockerfile="$context/Dockerfile" ;;
+    execution-worker) dockerfile=services/execution/worker/Dockerfile; context=. ;;
+    code-analyzer|image-analyzer) context="services/analyzers/$name"; dockerfile="$context/Dockerfile" ;;
+    cpp-runner|csharp-runner|java-runner|python-runner|pascal-runner|javascript-runner) context="services/execution/runners/$name"; dockerfile="$context/Dockerfile" ;;
     front) dockerfile=apps/web/Dockerfile; context=apps/web ;;
     *) echo "Unknown image: $name" >&2; exit 2 ;;
   esac

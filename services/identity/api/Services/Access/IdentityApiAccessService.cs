@@ -201,6 +201,7 @@ internal static class IdentityApiAccessService
                 ValidateAudience = true,
                 ValidateIssuerSigningKey = true,
                 ValidateLifetime = validateLifetime,
+                ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
                 ValidIssuer = cfg["Jwt:Issuer"] ?? "TaskForge",
                 ValidAudience = cfg["Jwt:Audience"] ?? "TaskForge",
                 IssuerSigningKey = new SymmetricSecurityKey(key),
@@ -223,7 +224,7 @@ internal static class IdentityApiAccessService
         return uid == null ? null : await db.Users.FindAsync(uid.Value);
     }
 
-    internal static string CreateJwt(IdentityUser user, IConfiguration cfg, TimeSpan lifetime, string tokenType, IReadOnlyCollection<string>? featureRoles = null)
+    internal static string CreateJwt(IdentityUser user, IConfiguration cfg, TimeSpan lifetime, string tokenType, IReadOnlyCollection<string>? featureRoles = null, Guid? sessionId = null)
     {
         var key = Encoding.UTF8.GetBytes(cfg["Jwt:Key"] ?? cfg["Jwt:SigningKey"] ?? "dev_change_me_please_change_me_please_32_chars");
         var roles = MergeRoles(user.Role, featureRoles);
@@ -240,6 +241,7 @@ internal static class IdentityApiAccessService
             new("token_type", tokenType),
             new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
         };
+        if (sessionId.HasValue) claims.Add(new Claim("tf_sid", sessionId.Value.ToString("D")));
         foreach (var role in roles) claims.Add(new Claim(ClaimTypes.Role, role));
         var creds = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256);
         var token = new JwtSecurityToken(cfg["Jwt:Issuer"] ?? "TaskForge", cfg["Jwt:Audience"] ?? "TaskForge", claims, expires: DateTime.UtcNow.Add(lifetime), signingCredentials: creds);

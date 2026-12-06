@@ -49,11 +49,15 @@ KCFG="$HOME/.kube/taskforge-k3s-lab.yaml"
 mkdir -p "$STATE" "$HOME/.kube"
 exec 9>"$STATE/install.lock"
 flock -n 9 || fail 'Another installer is already running under this user'
+# Bash keeps the lock in its saved close-on-exec descriptor while the group
+# runs with fd 9 closed. Do not pass an open writable home file to Docker,
+# containerd/CNI, iptables-restore or any other external command (SELinux AVC).
+{
 TMP=$(mktemp -d)
 cleanup(){
   local rc=$?
   trap - EXIT
-  rm -rf "$TMP"
+  rm -rf "$TMP" 9>&-
   if ((rc != 0 && rc != 130)); then
     printf 'FAILED at stage: %s (exit %s). No destructive reset was requested. See output above.\n' "$STAGE" "$rc" >&2
   fi
@@ -291,3 +295,5 @@ fi
 echo 'Open http://127.0.0.1:18080 (Ctrl-C stops only this port-forward)'
 # Do not exec; EXIT trap must remove temporary files and release the installer lock.
 kubectl -n taskforge-k3s-lab port-forward --address 127.0.0.1 svc/local-gateway 18080:8080
+exit 0
+} 9>&-

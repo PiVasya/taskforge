@@ -537,28 +537,12 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
     private static Task DelayRunnerRetryAsync(int attempt, CancellationToken ct)
         => Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
 
-    internal const int MaxInternalErrorResponseBytes = 4 * 1024;
-
-    internal static async Task<string> ReadInternalErrorPreviewAsync(HttpContent content, CancellationToken ct)
-    {
-        await using var stream = await content.ReadAsStreamAsync(ct);
-        var preview = new byte[MaxInternalErrorResponseBytes];
-        var count = 0;
-        while (count < preview.Length)
-        {
-            var read = await stream.ReadAsync(preview.AsMemory(count), ct);
-            if (read == 0) break;
-            count += read;
-        }
-        return Encoding.UTF8.GetString(preview, 0, count);
-    }
-
     private async Task CompleteJobAsync(ExecutionJobDto job, CompleteExecutionJobRequest requestBody, CancellationToken ct)
     {
         var jobId = job.Id;
         var attempts = System.Math.Clamp(configuration.GetValue("Judge:CompletionAttempts", 5), 1, 10);
         Exception? lastException = null;
-        string? lastBody = null;
+        int? lastStatus = null;
 
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
@@ -581,11 +565,11 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                         Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds);
                     return;
                 }
-                lastBody = await ReadInternalErrorPreviewAsync(response.Content, ct);
+                lastStatus = (int)response.StatusCode;
 
                 logger.LogWarning(
-                    "Completing execution job {JobId} failed on attempt {Attempt}/{Attempts} with status {StatusCode}: {Body}",
-                    jobId, attempt, attempts, response.StatusCode, Truncate(lastBody, 500));
+                    "Completing execution job {JobId} failed on attempt {Attempt}/{Attempts} with status {StatusCode}",
+                    jobId, attempt, attempts, response.StatusCode);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -597,7 +581,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         }
 
         throw new InvalidOperationException(
-            $"Failed to complete execution job {jobId} after {attempts} attempts. Last body: {Truncate(lastBody, 500)}",
+            $"Failed to complete execution job {jobId} after {attempts} attempts. Last HTTP status: {lastStatus}",
             lastException);
     }
 
@@ -607,7 +591,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         var attempts = System.Math.Clamp(configuration.GetValue("Judge:VerdictPublishAttempts", 5), 1, 10);
         var payload = new SolutionVerdictRequest(result.Verdict, result.Score, result.Message, result.ToSolutionJson());
         Exception? lastException = null;
-        string? lastBody = null;
+        int? lastStatus = null;
 
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
@@ -630,8 +614,8 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                         (int)response.StatusCode, attempt, Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds);
                     return;
                 }
-                lastBody = await ReadInternalErrorPreviewAsync(response.Content, ct);
-                logger.LogWarning("Publishing verdict for submission {SubmissionId} failed on attempt {Attempt}/{Attempts} with status {StatusCode}: {Body}", submissionId, attempt, attempts, response.StatusCode, Truncate(lastBody, 500));
+                lastStatus = (int)response.StatusCode;
+                logger.LogWarning("Publishing verdict for submission {SubmissionId} failed on attempt {Attempt}/{Attempts} with status {StatusCode}", submissionId, attempt, attempts, response.StatusCode);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -642,7 +626,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             if (attempt < attempts) await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
         }
 
-        throw new InvalidOperationException($"Failed to publish verdict for submission {submissionId} after {attempts} attempts. Last body: {Truncate(lastBody, 500)}", lastException);
+        throw new InvalidOperationException($"Failed to publish verdict for submission {submissionId} after {attempts} attempts. Last HTTP status: {lastStatus}", lastException);
     }
 
     private string ServiceUrl(string name, string fallback)

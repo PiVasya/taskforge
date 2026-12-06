@@ -485,14 +485,16 @@ internal static class IdentityApiCommonService
         return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
     }
 
-    internal static string IssueLoginSession(HttpContext http, IdentityUser user, IConfiguration cfg, IReadOnlyCollection<string> roles, bool rememberMe)
+    internal sealed record LoginCredentials(Guid SessionId, string Access, string? Refresh, TimeSpan AccessLifetime, TimeSpan RefreshLifetime);
+
+    internal static LoginCredentials CreateLoginCredentials(IdentityUser user, IConfiguration cfg, IReadOnlyCollection<string> roles, bool rememberMe, Guid? sessionId = null)
     {
+        var sid = sessionId ?? Guid.NewGuid();
         var accessLifetime = TimeSpan.FromMinutes(cfg.GetValue<int?>("Jwt:ExpireMinutes") ?? 120);
-        var access = CreateJwt(user, cfg, accessLifetime, "access", roles);
-        // An ordinary login must not even generate a refresh JWT.
-        var refresh = rememberMe ? CreateJwt(user, cfg, TimeSpan.FromDays(7), "refresh", roles) : null;
-        SetAuthCookies(http, access, refresh, accessLifetime, TimeSpan.FromDays(7));
-        return access;
+        var refreshLifetime = TimeSpan.FromDays(7);
+        var access = CreateJwt(user, cfg, accessLifetime, "access", roles, sid);
+        var refresh = rememberMe ? CreateJwt(user, cfg, refreshLifetime, "refresh", roles, sid) : null;
+        return new LoginCredentials(sid, access, refresh, accessLifetime, refreshLifetime);
     }
 
     // Only non-credential metadata may cross the JSON/browser boundary.

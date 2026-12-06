@@ -1,3 +1,5 @@
+using StackExchange.Redis;
+using TaskForge.Identity.Api.Services.Security;
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Json;
@@ -152,7 +154,16 @@ internal static partial class IdentityApiEndpoints
             await db.SaveChangesAsync();
 
             var roles = await RolesForUser(db, user);
-            var access = IssueLoginSession(http, user, cfg, roles, request.RememberMe);
+            var credentials = CreateLoginCredentials(user, cfg, roles, request.RememberMe);
+            try
+            {
+                if (!await IdentityAuthSessions.CreateAsync(IdentityAuthSessions.Database(http), IdentityAuthSessions.Key(user.Id, credentials.SessionId), credentials.Refresh,
+                    credentials.Refresh is null ? credentials.AccessLifetime : credentials.RefreshLifetime))
+                    return IdentityAuthSessions.Unavailable();
+            }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
+            SetAuthCookies(http, credentials.Access, credentials.Refresh, credentials.AccessLifetime, credentials.RefreshLifetime);
+            var access = credentials.Access;
             if (string.Equals(user.AccountType, "ai", StringComparison.OrdinalIgnoreCase))
             {
                 aiTelemetry.RecordAiAccountEvent(http, user.Id, user.Login, "ai-account-login");
@@ -178,10 +189,18 @@ internal static partial class IdentityApiEndpoints
             if (block != null && (!block.ExpiresAtUtc.HasValue || block.ExpiresAtUtc > DateTimeOffset.UtcNow))
                 return Unauthorized("Сессия истекла. Войдите заново.");
 
-            var refreshPrincipal = ValidateToken(ReadCookie(http, "tf_rt"), cfg, validateLifetime: true);
-            var remembered = refreshPrincipal != null
-                && refreshPrincipal.FindFirstValue("token_type") == "refresh"
-                && TryGetUserId(refreshPrincipal) == user.Id;
+            var refreshToken = ReadCookie(http, "tf_rt");
+            var refreshPrincipal = ValidateToken(refreshToken, cfg, validateLifetime: true);
+            var key = TaskForgeRequestSecurity.SessionKey(principal);
+            if (key is null) return Unauthorized("Сессия истекла. Войдите заново.");
+            bool remembered;
+            try
+            {
+                remembered = refreshPrincipal != null && refreshPrincipal.FindFirstValue("token_type") == "refresh"
+                    && TaskForgeRequestSecurity.SessionKey(refreshPrincipal) == key
+                    && await IdentityAuthSessions.MatchesRefreshAsync(IdentityAuthSessions.Database(http), key, refreshToken!);
+            }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
             return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(access!, ToProfile(user, await RolesForUser(db, user)), remembered));
         });
 
@@ -204,22 +223,29 @@ internal static partial class IdentityApiEndpoints
             if (block != null && (!block.ExpiresAtUtc.HasValue || block.ExpiresAtUtc > DateTimeOffset.UtcNow))
                 return Unauthorized("Сессия истекла. Войдите заново.");
 
-            if (request.RememberMe)
+            var key = TaskForgeRequestSecurity.SessionKey(principal);
+            if (key is null || !Guid.TryParse(principal.FindFirstValue("tf_sid"), out var sessionId))
+                return Unauthorized("Сессия истекла. Войдите заново.");
+            var refreshLifetime = TimeSpan.FromDays(7);
+            var accessLifetime = new JwtSecurityTokenHandler().ReadJwtToken(ReadCookie(http, "tf_at")!).ValidTo - DateTime.UtcNow;
+            var refresh = request.RememberMe ? CreateJwt(user, cfg, refreshLifetime, "refresh", await RolesForUser(db, user), sessionId) : null;
+            try
             {
-                var roles = await RolesForUser(db, user);
-                SetRefreshCookie(http, CreateJwt(user, cfg, TimeSpan.FromDays(7), "refresh", roles), TimeSpan.FromDays(7));
+                if (!await IdentityAuthSessions.ChangeRememberAsync(IdentityAuthSessions.Database(http), key, refresh,
+                    request.RememberMe ? refreshLifetime : accessLifetime))
+                    return Unauthorized("Сессия истекла. Войдите заново.");
             }
-            else
-            {
-                ClearRefreshCookie(http);
-            }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
+            if (refresh is not null) SetRefreshCookie(http, refresh, refreshLifetime);
+            else ClearRefreshCookie(http);
             return Microsoft.AspNetCore.Http.Results.Ok(new { rememberMe = request.RememberMe });
         });
 
         app.MapPost("/api/auth/refresh", async (HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {
             http.Response.Headers.CacheControl = "no-store";
-            var principal = ValidateToken(ReadCookie(http, "tf_rt"), cfg, validateLifetime: true);
+            var oldRefresh = ReadCookie(http, "tf_rt");
+            var principal = ValidateToken(oldRefresh, cfg, validateLifetime: true);
             var unlimitedAiRefreshRate = principal != null
                 && string.Equals(principal.FindFirstValue("account_type"), "ai", StringComparison.OrdinalIgnoreCase)
                 && cfg.GetValue("AiAccounts:UnlimitedLoginRateLimit", true);
@@ -252,17 +278,42 @@ internal static partial class IdentityApiEndpoints
                 }, statusCode: StatusCodes.Status423Locked);
             }
 
-            var accessLifetime = TimeSpan.FromMinutes(cfg.GetValue<int?>("Jwt:ExpireMinutes") ?? 120);
-            var refreshLifetime = TimeSpan.FromDays(7);
+            var key = TaskForgeRequestSecurity.SessionKey(principal!);
+            if (key is null || !Guid.TryParse(principal!.FindFirstValue("tf_sid"), out var sid))
+                return Unauthorized("Сессия истекла. Войдите заново.");
             var roles = await RolesForUser(db, user);
-            var access = CreateJwt(user, cfg, accessLifetime, "access", roles);
-            var refresh = CreateJwt(user, cfg, refreshLifetime, "refresh", roles);
-            SetAuthCookies(http, access, refresh, accessLifetime, refreshLifetime);
-            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(access, ToProfile(user, roles), true));
+            var credentials = CreateLoginCredentials(user, cfg, roles, true, sid);
+            try
+            {
+                if (!await IdentityAuthSessions.RotateAsync(IdentityAuthSessions.Database(http), key, oldRefresh!, credentials.Refresh!, credentials.RefreshLifetime))
+                    return Unauthorized("Сессия истекла или refresh-токен уже использован. Войдите заново.");
+            }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
+            SetAuthCookies(http, credentials.Access, credentials.Refresh, credentials.AccessLifetime, credentials.RefreshLifetime);
+            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(credentials.Access, ToProfile(user, roles), true));
         });
 
-        app.MapPost("/api/auth/logout", (HttpContext http) =>
+        app.MapPost("/api/auth/logout", async (HttpContext http, IConfiguration cfg) =>
         {
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (token, type) in new[] { (ReadCookie(http, "tf_at"), "access"), (ReadCookie(http, "tf_rt"), "refresh") })
+            {
+                var principal = ValidateToken(token, cfg, validateLifetime: true);
+                if (principal?.FindFirstValue("token_type") == type && TaskForgeRequestSecurity.SessionKey(principal) is { } key)
+                    keys.Add(key);
+            }
+            var bearer = http.Request.Headers.Authorization.ToString();
+            if (bearer.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                var principal = ValidateToken(bearer[7..].Trim(), cfg, validateLifetime: true);
+                if (principal?.FindFirstValue("token_type") == "access" && TaskForgeRequestSecurity.SessionKey(principal) is { } key)
+                    keys.Add(key);
+            }
+            try
+            {
+                foreach (var key in keys) await IdentityAuthSessions.RevokeAsync(IdentityAuthSessions.Database(http), key);
+            }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
             ClearAuthCookies(http);
             return Microsoft.AspNetCore.Http.Results.Ok(new { message = "ok" });
         });
