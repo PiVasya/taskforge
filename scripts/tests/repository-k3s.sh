@@ -32,6 +32,7 @@ done
 # Cross-check actual generated resources and deployment inventories.
 node --test tools/k3s/local/local.test.mjs tools/k3s/local/sandbox.test.mjs
 python3 scripts/ci/test-k3s-retired-language-contract.py
+bash scripts/tests/sql-engine-gate-readiness.sh
 for f in infrastructure/k8s/taskforge-yugabyte/{local,db}/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do
   bash -n "$f"
 done

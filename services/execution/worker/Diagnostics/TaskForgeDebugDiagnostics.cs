@@ -6,8 +6,6 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Http;
@@ -36,41 +34,6 @@ internal static class TaskForgeDebugDiagnostics
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IHttpMessageHandlerBuilderFilter, TaskForgeDebugHttpMessageHandlerBuilderFilter>());
         TaskForgeDebugTrace.ServiceBoot(serviceName);
         return services;
-    }
-
-    public static IApplicationBuilder UseTaskForgeDebugRequestLogging(this IApplicationBuilder app, string serviceName)
-    {
-        if (!Enabled) return app;
-        return app.Use(async (context, next) =>
-        {
-            // Never trust a client-supplied trace ID, path, query, header or body.
-            var traceId = NewTraceId(serviceName);
-            context.Response.Headers["X-TaskForge-Trace-Id"] = traceId;
-            context.Items["TaskForgeTraceId"] = traceId;
-            using var traceScope = TaskForgeDebugTrace.PushTraceId(traceId);
-            var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.Debug.Inbound");
-            var started = Stopwatch.GetTimestamp();
-            var method = SafeMethod(context.Request.Method);
-            var route = (context.GetEndpoint() as Microsoft.AspNetCore.Routing.RouteEndpoint)?.RoutePattern.RawText ?? "unmatched";
-            logger.LogInformation("TFDBG IN START trace={TraceId} service={Service} method={Method} route={Route} contentLength={ContentLength}",
-                traceId, serviceName, method, route, context.Request.ContentLength);
-            try
-            {
-                await next();
-            }
-            catch (Exception ex)
-            {
-                logger.LogError("TFDBG IN EXCEPTION trace={TraceId} service={Service} method={Method} route={Route} exceptionType={ExceptionType}",
-                    traceId, serviceName, method, route, ex.GetType().Name);
-                throw;
-            }
-            finally
-            {
-                logger.LogInformation("TFDBG IN END trace={TraceId} service={Service} method={Method} route={Route} status={Status} durationMs={DurationMs:F2} responseLength={ResponseLength}",
-                    traceId, serviceName, method, route, context.Response.StatusCode,
-                    Stopwatch.GetElapsedTime(started).TotalMilliseconds, context.Response.ContentLength);
-            }
-        });
     }
 
     internal static string SafeMethod(string method) => method switch
