@@ -170,7 +170,7 @@ internal static partial class ExecutionApiEndpoints
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Interactive runner {Runner} is unavailable", session.RunnerService);
+                logger.LogWarning("Interactive runner {Runner} is unavailable", session.RunnerService);
                 await SendWebSocketJsonAsync(browserSocket, new { type = "error", message = "Раннер временно недоступен. Повторите запуск позже." }, linkedCts.Token);
                 await browserSocket.CloseAsync(WebSocketCloseStatus.InternalServerError, "runner unavailable", CancellationToken.None);
                 return;
@@ -229,7 +229,7 @@ internal static partial class ExecutionApiEndpoints
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Interactive compiler proxy session {SessionId} failed", sessionId);
+            logger.LogWarning("Interactive compiler proxy session {SessionId} failed", sessionId);
         }
         finally
         {

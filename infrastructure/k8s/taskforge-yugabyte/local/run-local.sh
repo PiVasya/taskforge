@@ -20,6 +20,8 @@ THIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RENDER="$(mktemp -d)"
 trap 'rm -rf "$RENDER"' EXIT
 if [[ "$PROFILE" == all-api ]]; then
+  TASKFORGE_SQL_IMAGES="$(python3 "$THIS/prepare-sql-runtime.py")"
+  export TASKFORGE_SQL_IMAGES
   # The guard above proves this is the dedicated single-node loopback cluster.
   # Permit only the real Kubernetes service IP and local node API endpoint(s),
   # since CNIs differ on whether policy is evaluated before or after DNAT.
@@ -64,10 +66,13 @@ fi
 "$THIS/init-secrets.sh"
 if [[ "$PROFILE" == all-api ]]; then
   python3 "$THIS/init-execution-keys.py"
+  python3 "$THIS/prepare-sql-runtime.py" --apply
 fi
 kubectl apply -f "$RENDER/01-infra.json.yaml"
-echo 'Waiting for Redis, RabbitMQ and SeaweedFS...'
-for dep in redis rabbitmq seaweedfs; do
+infra_deployments=(redis rabbitmq seaweedfs)
+if [[ "$PROFILE" == all-api ]]; then infra_deployments+=(sql-postgres sql-mysql); fi
+echo 'Waiting for local infrastructure...'
+for dep in "${infra_deployments[@]}"; do
   if ! kubectl -n taskforge-k3s-lab rollout status "deployment/$dep" --timeout=360s; then
     kubectl -n taskforge-k3s-lab get pods -o wide >&2 || true
     kubectl -n taskforge-k3s-lab describe "deployment/$dep" >&2 || true
@@ -76,7 +81,7 @@ for dep in redis rabbitmq seaweedfs; do
   fi
 done
 "$THIS/verify-storage.sh" direct
-echo 'Applying one-shot EF migrations (fresh local YSQL database only).'
+echo 'Applying one-shot EF migrations (isolated local YSQL; existing data preserved).'
 # Job pod templates are immutable. Recreate only COMPLETED sandbox migration Jobs
 # on re-deploy so a new local image runs its latest EF migrations.
 for db in identity education tasks solutions execution ai support minecraft files notifications observability; do

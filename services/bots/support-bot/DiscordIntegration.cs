@@ -41,7 +41,7 @@ public sealed class DiscordIntegration(IConfiguration cfg, IHttpClientFactory fa
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Discord gateway disconnected; reconnecting.");
+                logger.LogWarning("Discord gateway disconnected; reconnecting.");
                 delaySeconds = Math.Min(60, delaySeconds * 2);
             }
             finally { _connected = false; }
@@ -197,7 +197,7 @@ public sealed class DiscordIntegration(IConfiguration cfg, IHttpClientFactory fa
         {
             try { await ProcessDirectMessageAsync(payload, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
-            catch (Exception ex) { logger.LogWarning(ex, "Discord DM processing failed."); }
+            catch (Exception ex) { logger.LogWarning("Discord DM processing failed."); }
         }
     }
 
@@ -281,7 +281,7 @@ public sealed class DiscordIntegration(IConfiguration cfg, IHttpClientFactory fa
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Discord message delivery failed.");
+                logger.LogWarning("Discord message delivery failed.");
                 return new(false, false, "DISCORD_NETWORK_ERROR");
             }
         }

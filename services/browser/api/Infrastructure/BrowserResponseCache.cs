@@ -15,7 +15,7 @@ public sealed class BrowserResponseCache(IDistributedCache cache, ILogger<Browse
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Browser response cache read failed for {CacheKey}.", key);
+            _logger.LogWarning("Browser response cache read failed.");
             return null;
         }
     }
@@ -32,7 +32,7 @@ public sealed class BrowserResponseCache(IDistributedCache cache, ILogger<Browse
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Browser response cache write failed for {CacheKey}.", key);
+            _logger.LogWarning("Browser response cache write failed.");
         }
     }
 }

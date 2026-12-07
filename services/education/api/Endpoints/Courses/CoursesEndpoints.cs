@@ -224,7 +224,7 @@ internal static partial class EducationApiEndpoints
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Rating rebuild enqueue failed after course deletion; scheduled full rebuild remains available");
+                logger.LogWarning("Rating rebuild enqueue failed after course deletion; scheduled full rebuild remains available");
             }
             return Microsoft.AspNetCore.Http.Results.Ok(new { message = "deleted", deletedCourses = subtree.Count, ratingRebuildQueued });
         });

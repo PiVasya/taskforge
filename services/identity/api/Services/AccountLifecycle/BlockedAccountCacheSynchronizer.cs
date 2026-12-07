@@ -48,7 +48,7 @@ internal sealed class BlockedAccountCacheSynchronizer(
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Unable to synchronize blocked account cache");
+                logger.LogWarning("Unable to synchronize blocked account cache");
             }
 
             await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);

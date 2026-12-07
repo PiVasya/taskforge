@@ -64,7 +64,6 @@ IMAGES: tuple[Image, ...] = (
     Image("javascript-runner", "services/execution/runners/javascript-runner/Dockerfile", "services/execution/runners/javascript-runner", ("services/execution/runners/javascript-runner/",)),
     Image("pascal-runner", "services/execution/runners/pascal-runner/Dockerfile", "services/execution/runners/pascal-runner", ("services/execution/runners/pascal-runner/",)),
     Image("python-runner", "services/execution/runners/python-runner/Dockerfile", "services/execution/runners/python-runner", ("services/execution/runners/python-runner/",)),
-    Image("onec-runner", "services/execution/runners/onec-runner/Dockerfile", "services/execution/runners/onec-runner", ("services/execution/runners/onec-runner/",)),
     root_dotnet("ai-api", "services/ai/api", "services/shared/Import/"),
     Image("code-analyzer", "services/analyzers/code-analyzer/Dockerfile", "services/analyzers/code-analyzer", ("services/analyzers/code-analyzer/",)),
     Image("image-analyzer", "services/analyzers/image-analyzer/Dockerfile", "services/analyzers/image-analyzer", ("services/analyzers/image-analyzer/",)),
@@ -111,7 +110,7 @@ def validate(root: Path = ROOT) -> None:
     discovered = source_dockerfiles(root)
     if expected != discovered:
         raise ValueError(f"Dockerfile coverage mismatch: missing={sorted(discovered - expected)}, obsolete={sorted(expected - discovered)}")
-    if len(IMAGES) != 27:
+    if len(IMAGES) != 26:
         raise ValueError(f"Unexpected Docker inventory size: {len(IMAGES)}; review additions/deletions")
 
 

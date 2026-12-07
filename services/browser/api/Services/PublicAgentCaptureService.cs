@@ -225,7 +225,7 @@ public sealed class PublicAgentCaptureService : IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException && ex is not BrowserApiException)
         {
-            _logger.LogDebug(ex, "Public capture pointer cache was unavailable for {CaptureKey}.", key);
+            _logger.LogDebug("Public capture pointer cache was unavailable.");
             return null;
         }
     }
@@ -247,7 +247,7 @@ public sealed class PublicAgentCaptureService : IDisposable
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Failed to write public capture pointer cache for {CaptureKey}.", key);
+            _logger.LogDebug("Failed to write public capture pointer cache.");
         }
     }
 

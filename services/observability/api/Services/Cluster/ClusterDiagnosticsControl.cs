@@ -132,7 +132,7 @@ public sealed partial class ClusterTelemetryService
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                ClusterLogger.LogWarning(ex, "Unable to start diagnostics on node {Node}", nodeId);
+                ClusterLogger.LogWarning("Unable to start diagnostics on node {Node}", nodeId);
                 return new ClusterDiagnosticsJobResult(nodeId, false, null, "failed", "Не удалось связаться с Node Agent.", "DIAGNOSTICS_AGENT_UNAVAILABLE");
             }
         });
@@ -202,7 +202,7 @@ public sealed partial class ClusterTelemetryService
         }
         catch (Exception ex)
         {
-            ClusterLogger.LogWarning(ex, "Unable to list stored cluster diagnostics archives from S3.");
+            ClusterLogger.LogWarning("Unable to list stored cluster diagnostics archives from S3.");
             throw new ClusterDiagnosticsException(StatusCodes.Status503ServiceUnavailable, "DIAGNOSTICS_ARCHIVE_STORAGE_UNAVAILABLE", "Хранилище сохранённых архивов диагностики временно недоступно.");
         }
     }
@@ -223,7 +223,7 @@ public sealed partial class ClusterTelemetryService
         }
         catch (Exception ex)
         {
-            ClusterLogger.LogWarning(ex, "Unable to stream stored cluster diagnostics archive from S3.");
+            ClusterLogger.LogWarning("Unable to stream stored cluster diagnostics archive from S3.");
             throw new ClusterDiagnosticsException(StatusCodes.Status503ServiceUnavailable, "DIAGNOSTICS_ARCHIVE_STORAGE_UNAVAILABLE", "Сохранённый архив диагностики временно недоступен.");
         }
     }
@@ -262,7 +262,7 @@ public sealed partial class ClusterTelemetryService
             {
                 // Diagnostics persistence is deliberately best-effort: S3 or a
                 // remote agent outage must never affect cluster telemetry/readiness.
-                ClusterLogger.LogWarning(ex, "Cluster diagnostics archive persistence iteration failed.");
+                ClusterLogger.LogWarning("Cluster diagnostics archive persistence iteration failed.");
             }
 
             await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
@@ -309,7 +309,7 @@ public sealed partial class ClusterTelemetryService
             catch (Exception ex)
             {
                 DelayDiagnosticsArchiveRetry(pair.Key, tracked, TimeSpan.FromSeconds(30));
-                ClusterLogger.LogWarning(ex, "Unable to persist diagnostics archive node={Node} job={JobId}; retry scheduled.", tracked.Node, tracked.JobId);
+                ClusterLogger.LogWarning("Unable to persist diagnostics archive node={Node} job={JobId}; retry scheduled.", tracked.Node, tracked.JobId);
             }
         }
     }

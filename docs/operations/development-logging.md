@@ -1,77 +1,9 @@
 # Development logging policy
 
-TaskForge is currently in active development. All project images and Compose services must run with detailed TaskForge diagnostics enabled unless the user explicitly asks to switch to quiet logging.
+Keep `TASKFORGE_DEBUG_LOGS=1` in development by default. Detailed diagnostics must be **metadata-only**, not a copy of user traffic. Debug mode is not permission to log private data. No raw request/response body, query values, resolved user paths, credentials, submitted source/answers, filename, client-provided trace ID or exception message/stack in diagnostics. Use fixed event names, server-generated trace IDs, status, duration, byte/count metadata and exception type.
 
-## Mandatory current defaults
+The gateway uses metadata access logging even in quiet mode. HTTP clients and middleware must not use the framework's default raw URL logging. Runners/analyzers retain result counts and timings without source/output. Do not turn off useful metadata logs to hide failures.
 
-Both Docker workflows contain:
+Minecraft application code is outside this change; its legacy raw debug middleware is disabled in local K3s pending separate remediation. Historical logs are not automatically deleted or rewritten. Treat any older exported logs as sensitive.
 
-```yaml
-env:
-  TASKFORGE_BUILD_DEBUG_LOGS: "1"
-```
-
-Every project Dockerfile also defaults to:
-
-```dockerfile
-ARG TASKFORGE_DEBUG_LOGS=1
-ENV TASKFORGE_DEBUG_LOGS=${TASKFORGE_DEBUG_LOGS}
-```
-
-Development and production Compose templates currently pass:
-
-```yaml
-TASKFORGE_DEBUG_LOGS: ${TASKFORGE_DEBUG_LOGS:-1}
-```
-
-The corresponding `.env.example` files contain:
-
-```dotenv
-TASKFORGE_DEBUG_LOGS=1
-```
-
-This means GitHub Actions builds noisy development images, local Docker builds are noisy by default, and Compose does not accidentally override the image with quiet logging.
-
-## Hard change rule
-
-Do not change any of these values to `0`, remove development probes, or quiet service log levels unless the user explicitly asks to change the logging policy. An optimization, cleanup, production deployment update, or unrelated refactor is not permission to disable logs.
-
-When the user eventually requests quiet images, update the workflow build switch, Dockerfile defaults, Compose defaults, environment templates, this document, and the project AI rules together so the policy remains consistent.
-
-Manual `workflow_dispatch` keeps a `debug_logs` choice:
-
-```text
-1 = development diagnostics enabled
-0 = quiet images, only when explicitly requested
-```
-
-Manual runs rebuild all images by default unless an explicit image list is supplied.
-
-## What is logged
-
-### Gateway
-
-The gateway emits request and upstream timing details, trace identifiers, host, method, URI, status, user agent, and referer. It forwards TaskForge trace headers to backend services.
-
-### ASP.NET APIs
-
-`TaskForgeDebugDiagnostics` records inbound and outbound requests, response status and duration, relevant business identifiers, user-name enrichment chains, semantic mismatches, and exceptions. Obvious secrets are redacted.
-
-### Runners and analyzers
-
-Runners record request boundaries, execution timing, and result summaries. The image analyzer records file metadata, thresholds, similarity values, and pass/fail results. The code analyzer keeps verbose rule-scan diagnostics while the switch is enabled.
-
-## Reading a trace
-
-Start with one request or trace id and follow it through the browser, gateway, API, downstream HTTP calls, workers, and analyzers. Useful prefixes include:
-
-```text
-TFDBG-FRONT
-TFDBG GATEWAY
-TFDBG IN START
-TFDBG OUT START
-TFDBG USERS ASK
-TFDBG USERS GOT
-TFDBG USERS WRONG
-TFDBG OUT SEMANTIC-MISMATCH
-```
+For investigations use `TFDBG IN START`, `TFDBG OUT START`, `TFDBG IN END`, `TFDBG GATEWAY` and the runtime/queue event categories. Inspect authorized user data via the authenticated application, not by dumping HTTP payloads into logs.

@@ -126,12 +126,7 @@ internal sealed class CourseMapProjectionService
         CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        _logger.LogInformation(
-            "TFDBG MAP SESSION START requested={RequestedCourseId} user={UserId} bypass={Bypass} fresh={Fresh}",
-            requestedCourseId,
-            userId,
-            bypassStudentVisibility,
-            forceFresh);
+        _logger.LogInformation("TFDBG MAP SESSION START");
         TaskForgeDebugTrace.Map("SESSION_BEGIN",
             ("user", userId),
             ("requestedCourse", requestedCourseId),
@@ -141,7 +136,7 @@ internal sealed class CourseMapProjectionService
         var snapshot = await GetSnapshotAsync(requestedCourseId, ct, forceFresh: forceFresh);
         if (snapshot is null)
         {
-            _logger.LogWarning("TFDBG MAP SESSION MISS requested={RequestedCourseId} user={UserId} stage=snapshot", requestedCourseId, userId);
+            _logger.LogInformation("TFDBG MAP SESSION MISS");
             TaskForgeDebugTrace.Map("SESSION_MISS", ("user", userId), ("requestedCourse", requestedCourseId), ("stage", "snapshot"));
             return null;
         }
@@ -158,7 +153,7 @@ internal sealed class CourseMapProjectionService
         var evaluation = await EvaluateAsync(snapshot, requestedCourseId, userId, bypassStudentVisibility, solvedIds: null, ct);
         if (evaluation is null)
         {
-            _logger.LogWarning("TFDBG MAP SESSION MISS requested={RequestedCourseId} user={UserId} stage=evaluation version={Version}", requestedCourseId, userId, snapshot.Version);
+            _logger.LogInformation("TFDBG MAP SESSION MISS");
             TaskForgeDebugTrace.Map("SESSION_MISS",
                 ("user", userId),
                 ("requestedCourse", requestedCourseId),
@@ -188,19 +183,7 @@ internal sealed class CourseMapProjectionService
             snapshot.UpdatedAt,
             snapshot.UpdatedBy);
 
-        _logger.LogInformation(
-            "TFDBG MAP SESSION READY requested={RequestedCourseId} root={RootCourseId} user={UserId} version={Version} revision={Revision} visibleNodes={VisibleNodes} visibleEdges={VisibleEdges} visibleCourses={VisibleCourses} visibleAssignments={VisibleAssignments} solved={Solved} durationMs={DurationMs:F2}",
-            requestedCourseId,
-            snapshot.RootCourseId,
-            userId,
-            snapshot.Version,
-            state.ProjectionRevision,
-            state.VisibleNodeIds.Length,
-            state.VisibleEdgeIds.Length,
-            state.VisibleCourseIds.Length,
-            state.VisibleAssignmentIds.Length,
-            state.SolvedAssignmentIds.Length,
-            (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+        _logger.LogInformation("TFDBG MAP SESSION READY");
 
         LogProjectionState("SESSION_PROJECTION", state);
         TaskForgeDebugTrace.Map("SESSION_END",
@@ -221,13 +204,7 @@ internal sealed class CourseMapProjectionService
     {
         var startedAt = DateTimeOffset.UtcNow;
         var token = (request.ProjectionToken ?? string.Empty).Trim();
-        _logger.LogInformation(
-            "TFDBG MAP DELTA START requested={RequestedCourseId} user={UserId} bypass={Bypass} token={TokenPrefix} changedAssignment={ChangedAssignmentId}",
-            requestedCourseId,
-            userId,
-            bypassStudentVisibility,
-            token.Length > 10 ? token[..10] : token,
-            request.ChangedAssignmentId);
+        _logger.LogInformation("TFDBG MAP DELTA START");
         TaskForgeDebugTrace.Map("DELTA_BEGIN",
             ("user", userId),
             ("requestedCourse", requestedCourseId),
@@ -236,7 +213,7 @@ internal sealed class CourseMapProjectionService
             ("changedAssignment", request.ChangedAssignmentId));
         if (token.Length == 0)
         {
-            _logger.LogWarning("TFDBG MAP DELTA RESET requested={RequestedCourseId} user={UserId} reason=missing-token", requestedCourseId, userId);
+            _logger.LogInformation("TFDBG MAP DELTA RESET");
             TaskForgeDebugTrace.Map("DELTA_RESET", ("user", userId), ("requestedCourse", requestedCourseId), ("reason", "missing-token"));
             return ResetDelta();
         }
@@ -247,11 +224,7 @@ internal sealed class CourseMapProjectionService
             || previous.RequestedCourseId != requestedCourseId
             || previous.BypassStudentVisibility != bypassStudentVisibility)
         {
-            _logger.LogWarning(
-                "TFDBG MAP DELTA RESET requested={RequestedCourseId} user={UserId} reason=projection-state-mismatch found={Found}",
-                requestedCourseId,
-                userId,
-                previous is not null);
+            _logger.LogInformation("TFDBG MAP DELTA RESET");
             TaskForgeDebugTrace.Map("DELTA_RESET",
                 ("user", userId),
                 ("requestedCourse", requestedCourseId),
@@ -276,14 +249,7 @@ internal sealed class CourseMapProjectionService
             ("documentHash", TaskForgeDebugTrace.Fingerprint(snapshot.Document?.GetRawText())));
         if (snapshot.RootCourseId != previous.RootCourseId || snapshot.Version != previous.Version)
         {
-            _logger.LogWarning(
-                "TFDBG MAP DELTA RESET requested={RequestedCourseId} user={UserId} reason=map-version-changed previousRoot={PreviousRoot} nextRoot={NextRoot} previousVersion={PreviousVersion} nextVersion={NextVersion}",
-                requestedCourseId,
-                userId,
-                previous.RootCourseId,
-                snapshot.RootCourseId,
-                previous.Version,
-                snapshot.Version);
+            _logger.LogInformation("TFDBG MAP DELTA RESET");
             TaskForgeDebugTrace.Map("DELTA_RESET",
                 ("user", userId),
                 ("requestedCourse", requestedCourseId),
@@ -352,11 +318,7 @@ internal sealed class CourseMapProjectionService
             }
             else
             {
-                _logger.LogInformation(
-                    "TFDBG MAP DELTA REPLAY REJECT requested={RequestedCourseId} user={UserId} revision={Revision} reason=authoritative-progress-changed",
-                    requestedCourseId,
-                    userId,
-                    replayState.ProjectionRevision);
+                _logger.LogInformation("TFDBG MAP DELTA REPLAY REJECT");
                 TaskForgeDebugTrace.Map("DELTA_REPLAY_REJECT",
                     ("user", userId),
                     ("requestedCourse", requestedCourseId),
@@ -458,21 +420,7 @@ internal sealed class CourseMapProjectionService
             await SaveCurrentProjectionPointerAsync(next, ct);
         }
 
-        _logger.LogInformation(
-            "TFDBG MAP DELTA READY requested={RequestedCourseId} user={UserId} replay={Replay} version={Version} revision={Revision} addNodes={AddNodes} removeNodes={RemoveNodes} addEdges={AddEdges} removeEdges={RemoveEdges} assignmentChanges={AssignmentChanges} courseChanges={CourseChanges} openedCourses={OpenedCourses} durationMs={DurationMs:F2}",
-            requestedCourseId,
-            userId,
-            replayState is not null,
-            next.Version,
-            next.ProjectionRevision,
-            nodesAdded.Length,
-            nodeIdsRemoved.Length,
-            edgesAdded.Length,
-            edgeIdsRemoved.Length,
-            assignmentCards.Length,
-            courseCards.Length,
-            openedCourseIds.Length,
-            (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+        _logger.LogInformation("TFDBG MAP DELTA READY");
 
         TaskForgeDebugTrace.Map("DELTA_END",
             ("user", userId),
@@ -628,15 +576,7 @@ internal sealed class CourseMapProjectionService
         HashSet<Guid>? knownAccessibleCourseIds = null)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        _logger.LogInformation(
-            "TFDBG MAP EVAL START requested={RequestedCourseId} root={RootCourseId} user={UserId} version={Version} bypass={Bypass} knownAccess={KnownAccess} suppliedSolved={SuppliedSolved}",
-            requestedCourseId,
-            snapshot.RootCourseId,
-            userId,
-            snapshot.Version,
-            bypassStudentVisibility,
-            knownAccessibleCourseIds?.Count,
-            solvedIds?.Count);
+        _logger.LogInformation("TFDBG MAP EVAL START");
         TaskForgeDebugTrace.Map("PROJECTION_EVAL_BEGIN",
             ("user", userId),
             ("requestedCourse", requestedCourseId),
@@ -656,12 +596,7 @@ internal sealed class CourseMapProjectionService
             ("accessibleCourseIds", TaskForgeDebugTrace.MapList(accessibleCourseIds)));
         if (!accessibleCourseIds.Contains(requestedCourseId))
         {
-            _logger.LogWarning(
-                "TFDBG MAP EVAL DENY requested={RequestedCourseId} user={UserId} accessibleCourses={AccessibleCourses} durationMs={DurationMs:F2}",
-                requestedCourseId,
-                userId,
-                accessibleCourseIds.Count,
-                (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+            _logger.LogInformation("TFDBG MAP EVAL DENY");
             return null;
         }
 
@@ -694,16 +629,7 @@ internal sealed class CourseMapProjectionService
                 snapshot.UpdatedAt,
                 snapshot.UpdatedBy,
                 userId);
-            _logger.LogInformation(
-                "TFDBG MAP EVAL END requested={RequestedCourseId} user={UserId} fallback=true accessibleCourses={AccessibleCourses} assignments={Assignments} solved={Solved} visibleCourses={VisibleCourses} visibleAssignments={VisibleAssignments} durationMs={DurationMs:F2}",
-                requestedCourseId,
-                userId,
-                accessibleCourseIds.Count,
-                assignments.Count,
-                solvedIds.Count,
-                fallbackEvaluation.VisibleCourseIds.Count,
-                fallbackEvaluation.VisibleAssignmentIds.Count,
-                (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+            _logger.LogInformation("TFDBG MAP EVAL END");
             return fallbackEvaluation;
         }
 
@@ -721,17 +647,7 @@ internal sealed class CourseMapProjectionService
             userId);
 
         var visible = evaluation.VisibleCourseIds.Contains(requestedCourseId);
-        _logger.LogInformation(
-            "TFDBG MAP EVAL END requested={RequestedCourseId} user={UserId} fallback=false allowed={Allowed} accessibleCourses={AccessibleCourses} assignments={Assignments} solved={Solved} visibleCourses={VisibleCourses} visibleAssignments={VisibleAssignments} durationMs={DurationMs:F2}",
-            requestedCourseId,
-            userId,
-            visible,
-            accessibleCourseIds.Count,
-            assignments.Count,
-            solvedIds.Count,
-            evaluation.VisibleCourseIds.Count,
-            evaluation.VisibleAssignmentIds.Count,
-            (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+        _logger.LogInformation("TFDBG MAP EVAL END");
         return visible ? evaluation : null;
     }
 
@@ -744,7 +660,7 @@ internal sealed class CourseMapProjectionService
         var meta = await GetMapMetaAsync(requestedCourseId, ct, forceFresh || forceFreshMeta);
         if (meta is null || meta.RootCourseId == Guid.Empty)
         {
-            _logger.LogWarning("TFDBG MAP SNAPSHOT MISS requested={RequestedCourseId} stage=meta", requestedCourseId);
+            _logger.LogInformation("TFDBG MAP SNAPSHOT MISS");
             TaskForgeDebugTrace.Map("SNAPSHOT_MISS", ("requestedCourse", requestedCourseId), ("stage", "meta"));
             return null;
         }
@@ -752,11 +668,7 @@ internal sealed class CourseMapProjectionService
 
         if (forceFresh)
         {
-            _logger.LogInformation(
-                "TFDBG MAP SNAPSHOT FORCE requested={RequestedCourseId} root={RootCourseId} version={Version}",
-                requestedCourseId,
-                meta.RootCourseId,
-                meta.Version);
+            _logger.LogInformation("TFDBG MAP SNAPSHOT FORCE");
             TaskForgeDebugTrace.Map("SNAPSHOT_FORCE",
                 ("requestedCourse", requestedCourseId),
                 ("rootCourse", meta.RootCourseId),
@@ -767,7 +679,7 @@ internal sealed class CourseMapProjectionService
 
         if (_memory.TryGetValue<CourseMapSnapshot>(key, out var memorySnapshot) && memorySnapshot is not null)
         {
-            _logger.LogInformation("TFDBG MAP SNAPSHOT HIT requested={RequestedCourseId} root={RootCourseId} version={Version} layer=memory", requestedCourseId, meta.RootCourseId, meta.Version);
+            _logger.LogInformation("TFDBG MAP SNAPSHOT HIT");
             TaskForgeDebugTrace.Map("SNAPSHOT_HIT",
                 ("requestedCourse", requestedCourseId),
                 ("rootCourse", meta.RootCourseId),
@@ -782,7 +694,7 @@ internal sealed class CourseMapProjectionService
         if (cached is not null)
         {
             _memory.Set(key, cached, TimeSpan.FromSeconds(20));
-            _logger.LogInformation("TFDBG MAP SNAPSHOT HIT requested={RequestedCourseId} root={RootCourseId} version={Version} layer=redis", requestedCourseId, meta.RootCourseId, meta.Version);
+            _logger.LogInformation("TFDBG MAP SNAPSHOT HIT");
             TaskForgeDebugTrace.Map("SNAPSHOT_HIT",
                 ("requestedCourse", requestedCourseId),
                 ("rootCourse", meta.RootCourseId),
@@ -797,12 +709,7 @@ internal sealed class CourseMapProjectionService
             () => BuildAndCacheSnapshotAsync(meta, key),
             LazyThreadSafetyMode.ExecutionAndPublication);
         var lazy = SnapshotBuilds.GetOrAdd(key, candidate);
-        _logger.LogInformation(
-            "TFDBG MAP SNAPSHOT {Action} requested={RequestedCourseId} root={RootCourseId} version={Version}",
-            ReferenceEquals(lazy, candidate) ? "BUILD" : "JOIN",
-            requestedCourseId,
-            meta.RootCourseId,
-            meta.Version);
+        _logger.LogInformation("TFDBG MAP SNAPSHOT");
         TaskForgeDebugTrace.Map("SNAPSHOT_BUILD_REQUEST",
             ("requestedCourse", requestedCourseId),
             ("rootCourse", meta.RootCourseId),
@@ -865,7 +772,7 @@ internal sealed class CourseMapProjectionService
     private async Task<CourseMapSnapshot?> BuildSnapshotAsync(CourseMapMetaInternalResponse meta, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        _logger.LogInformation("TFDBG MAP SNAPSHOT BUILD START root={RootCourseId} version={Version}", meta.RootCourseId, meta.Version);
+        _logger.LogInformation("TFDBG MAP SNAPSHOT BUILD START");
         TaskForgeDebugTrace.Map("SNAPSHOT_BUILD_BEGIN", ("rootCourse", meta.RootCourseId), ("version", meta.Version));
         var mapTask = GetInternalAsync<CourseMapInternalResponse>(
             _clients,
@@ -915,13 +822,7 @@ internal sealed class CourseMapProjectionService
             map.UpdatedBy,
             tree,
             assignments);
-        _logger.LogInformation(
-            "TFDBG MAP SNAPSHOT BUILD END root={RootCourseId} version={Version} courses={Courses} assignments={Assignments} durationMs={DurationMs:F2}",
-            map.RootCourseId,
-            map.Version,
-            tree.CourseIds.Length,
-            assignments.Count,
-            (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+        _logger.LogInformation("TFDBG MAP SNAPSHOT BUILD END");
         TaskForgeDebugTrace.Map("SNAPSHOT_BUILD_END",
             ("rootCourse", map.RootCourseId),
             ("version", map.Version),
@@ -1082,17 +983,7 @@ internal sealed class CourseMapProjectionService
 
                 var segmentAssignments = entityIds.Where(assignmentById.ContainsKey).Select(id => CreateAssignmentCard(assignmentById[id], solved)).ToArray();
                 var segmentCourses = entityIds.Where(courseById.ContainsKey).Select(id => CreateCourseCard(courseById[id])).ToArray();
-                _logger.LogInformation(
-                    "TFDBG MAP SEGMENT root={RootCourseId} requested={RequestedCourseId} course={CourseId} chunk={Chunk}/{ChunkCount} nodes={Nodes} edges={Edges} assignments={Assignments} courses={Courses}",
-                    snapshot.RootCourseId,
-                    requestedCourseId,
-                    courseId,
-                    chunkIndex + 1,
-                    chunkCount,
-                    segmentNodes.Length,
-                    segmentEdges.Length,
-                    segmentAssignments.Length,
-                    segmentCourses.Length);
+                _logger.LogInformation("TFDBG MAP SEGMENT");
                 yield return new SegmentPayload(
                     courseId,
                     segmentNodes,
@@ -1469,7 +1360,7 @@ internal sealed class CourseMapProjectionService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Course-map projection pointer write failed for root {RootCourseId}", state.RootCourseId);
+            _logger.LogWarning("Course-map projection pointer write failed for root {RootCourseId}", state.RootCourseId);
         }
     }
 
@@ -1505,7 +1396,7 @@ internal sealed class CourseMapProjectionService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Course-map cache read failed for {CacheKey}", key);
+            _logger.LogWarning("Course-map cache read failed for {CacheKey}", key);
             return default;
         }
     }
@@ -1531,7 +1422,7 @@ internal sealed class CourseMapProjectionService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Course-map cache write failed for {CacheKey}", key);
+            _logger.LogWarning("Course-map cache write failed for {CacheKey}", key);
         }
     }
 
@@ -1559,7 +1450,7 @@ internal sealed class CourseMapProjectionService
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Course-map cache pointer read failed for {CacheKey}", key);
+            _logger.LogWarning("Course-map cache pointer read failed for {CacheKey}", key);
             var fallback = _memory.TryGetValue<byte[]>(key, out var cached) ? cached : null;
             TaskForgeDebugTrace.Map("POINTER_READ_FALLBACK",
                 ("cacheKey", key),

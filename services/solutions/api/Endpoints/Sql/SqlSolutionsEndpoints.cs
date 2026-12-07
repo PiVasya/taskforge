@@ -59,7 +59,7 @@ internal static partial class SolutionsApiEndpoints
             if (CheckUserRateLimit(http, cfg, "solution-submit") is { } limited) return limited;
             var userId = CurrentUserId(http, cfg);
             if (!userId.HasValue) return Unauthorized();
-            Console.WriteLine($"[SQL] RUN RECEIVED user={userId} assignment={request.AssignmentId} request={request.RequestId}");
+            Console.WriteLine("[SQL] RUN RECEIVED");
             ValidateSqlAttempt(request);
             var contract = await SqlSubmissionService.Contract(factory, cfg, request.AssignmentId, userId.Value, request.EngineProfileId, ct);
             if (!IsEditor(http, cfg) && !contract.CanSubmit) return Microsoft.AspNetCore.Http.Results.NotFound();
@@ -91,12 +91,12 @@ internal static partial class SolutionsApiEndpoints
             if (CheckUserRateLimit(http, cfg, "solution-submit") is { } limited) return limited;
             var userId = CurrentUserId(http, cfg);
             if (!userId.HasValue) return Unauthorized();
-            Console.WriteLine($"[SQL] CHECK RECEIVED user={userId} assignment={request.AssignmentId} request={request.RequestId}");
+            Console.WriteLine("[SQL] CHECK RECEIVED");
             ValidateSqlAttempt(request);
             var contract = await SqlSubmissionService.Contract(factory, cfg, request.AssignmentId, userId.Value, request.EngineProfileId, ct);
             if (!IsEditor(http, cfg) && !contract.CanSubmit) return Microsoft.AspNetCore.Http.Results.NotFound();
             var id = SqlSubmissionService.RequestSubmissionId(userId.Value, request.RequestId);
-            Console.WriteLine($"[SQL] CHECK SUBMISSION id={id}");
+            Console.WriteLine("[SQL] CHECK SUBMISSION");
             var existing = await db.Submissions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
             if (existing is not null) return ExistingSqlSubmission(existing, request, userId.Value);
             var payload = contract.Spec.Sql!;

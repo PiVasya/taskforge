@@ -84,7 +84,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "[TFQUEUE] WORKER_LOOP_FAILED worker={Worker} errorType={ErrorType}", _workerInstance, ex.GetType().Name);
+                logger.LogError("[TFQUEUE] WORKER_LOOP_FAILED worker={Worker} errorType={ErrorType}", _workerInstance, ex.GetType().Name);
                 await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
             }
         }
@@ -193,7 +193,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "[TFQUEUE] WORK_FAILED worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} stage={Stage} elapsedMs={ElapsedMs} errorType={ErrorType}",
+            logger.LogError("[TFQUEUE] WORK_FAILED worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} stage={Stage} elapsedMs={ElapsedMs} errorType={ErrorType}",
                 _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, stage, started.ElapsedMilliseconds, ex.GetType().Name);
             throw;
         }
@@ -231,7 +231,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             {
                 // A transient heartbeat error is not proof of lease loss; the
                 // worker must still confirm ownership before publishing.
-                logger.LogWarning(ex, "[TFQUEUE] HEARTBEAT_EXCEPTION worker={Worker} job={JobId} attempt={Attempt} errorType={ErrorType}",
+                logger.LogWarning("[TFQUEUE] HEARTBEAT_EXCEPTION worker={Worker} job={JobId} attempt={Attempt} errorType={ErrorType}",
                     _workerInstance, job.Id, job.AttemptCount, ex.GetType().Name);
             }
         }
@@ -462,16 +462,14 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             }
             catch (InvalidDataException ex)
             {
-                logger.LogError(ex,
-                    "[TFJUDGE OVERSIZED RESPONSE] job={JobId} language={Language} limit_bytes={LimitBytes}; no retry because the response violates the runner contract.",
+                logger.LogError("[TFJUDGE OVERSIZED RESPONSE] job={JobId} language={Language} limit_bytes={LimitBytes}; no retry because the response violates the runner contract.",
                     job.Id, language, MaxRunnerResponseBytes);
                 return RunnerResult.Error("JudgeUnavailable", "Runner returned a response larger than the safe limit.");
             }
             catch (Exception ex)
             {
                 var safeMessage = FriendlyRunnerText(ex.Message);
-                logger.LogWarning(ex,
-                    "[TFQUEUE] RUNNER_EXCEPTION worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} runnerAttempt={RunnerAttempt} runnerAttempts={RunnerAttempts} language={Language} errorType={ErrorType}",
+                logger.LogWarning("[TFQUEUE] RUNNER_EXCEPTION worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} runnerAttempt={RunnerAttempt} runnerAttempts={RunnerAttempts} language={Language} errorType={ErrorType}",
                     _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, attempt, attempts, language, ex.GetType().Name);
 
                 if (attempt < attempts)
@@ -574,7 +572,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 lastException = ex;
-                logger.LogWarning(ex, "Completing execution job {JobId} failed on attempt {Attempt}/{Attempts}.", jobId, attempt, attempts);
+                logger.LogWarning("Completing execution job {JobId} failed on attempt {Attempt}/{Attempts}.", jobId, attempt, attempts);
             }
 
             if (attempt < attempts) await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
@@ -620,7 +618,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 lastException = ex;
-                logger.LogWarning(ex, "Publishing verdict for submission {SubmissionId} failed on attempt {Attempt}/{Attempts}.", submissionId, attempt, attempts);
+                logger.LogWarning("Publishing verdict for submission {SubmissionId} failed on attempt {Attempt}/{Attempts}.", submissionId, attempt, attempts);
             }
 
             if (attempt < attempts) await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
@@ -641,7 +639,6 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         "javascript" => configuration["Runners:Javascript"] ?? "http://javascript-runner:8080",
         "pascal" => configuration["Runners:Pascal"] ?? "http://pascal-runner:8080",
         "pascalabc" => configuration["Runners:Pascal"] ?? "http://pascal-runner:8080",
-        "onec" => configuration["Runners:OneC"] ?? "http://onec-runner:8080",
         _ => null
     };
 
@@ -658,7 +655,6 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         "py" or "python" or "python3" => "python",
         "js" or "javascript" or "node" or "nodejs" or "node.js" => "javascript",
         "java" => "java",
-        "onec" or "1c" or "1с" or "1c:enterprise" or "1с:предприятие" => "onec",
         "pas" or "pascal" => "pascal",
         "pascalabc" or "pascalabcnet" or "pascalabc.net" or "pabc" => "pascalabc",
         var x => x

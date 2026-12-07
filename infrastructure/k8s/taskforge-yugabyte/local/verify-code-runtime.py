@@ -64,13 +64,14 @@ def interactive(service, message):
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
 
-def verify_sqlite():
+def verify_sql_engines():
     kube('-n', NS, 'exec', 'deployment/sql-worker', '--', '/app/sql-worker', 'self-test-isolation')
     raw = kube('-n', NS, 'exec', 'deployment/sql-worker', '--', '/app/sql-worker', 'ready', stdout=subprocess.PIPE).stdout
     data = json.loads(raw)
-    require(data.get('ready') is True and any(e.get('engine') == 'sqlite' and e.get('ready') is True and e.get('profile') for e in data.get('engines', [])),
-            'SQLite runtime did not register a ready immutable profile')
-    print('PASS: native SQL worker isolation and SQLite profile registration (PG/MySQL not deployed)', flush=True)
+    ready = {e.get('engine') for e in data.get('engines', []) if e.get('ready') is True and e.get('profile')}
+    require(data.get('ready') is True and {'sqlite', 'postgresql', 'mysql'} <= ready,
+            'Not all three SQL engines registered ready immutable profiles')
+    print('PASS: native SQL worker isolation and all three SQL engine profiles ready', flush=True)
 
 
 def verify():
@@ -111,7 +112,7 @@ def verify():
             output = ''.join(x.get('data', '') for x in messages if x.get('type') == 'output')
             require('TF_RUNTIME_OK' in output and any(x.get('type') == 'exit' and x.get('exitCode') == 0 for x in messages), f'{language}: interactive signed execution failed')
         print(f'PASS: {language} signed run, batch and supported interactive mode; missing/modified attestation rejected', flush=True)
-    verify_sqlite()
+    verify_sql_engines()
 
 
 if __name__ == '__main__':

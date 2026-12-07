@@ -62,7 +62,7 @@ internal sealed class AiRemoteBrowserService(
             NetworkKey: start.NetworkKey,
             CredentialWasPresented: false);
 
-        var created = await _browserSessions.CreateAgentInteractiveAsync(
+        var created = await _browserSessions.CreateAsync(
             new CreateBrowserSessionRequest(start.Site, start.Path, start.Width, start.Height, ReadOnly: false, WaitMs: start.WaitMs),
             caller,
             cancellationToken);
@@ -313,7 +313,7 @@ internal sealed class AiRemoteBrowserService(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogDebug(ex, "Failed to close expired AI remote-browser session {SessionId}.", session.Id);
+                _logger.LogDebug("Failed to close expired AI remote-browser session {SessionId}.", session.Id);
             }
         }
     }

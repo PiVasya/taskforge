@@ -32,7 +32,7 @@ public sealed class BrowserOpenApiDocumentEnhancer
         var info = EnsureObject(root, "info");
         info["title"] = "TaskForge.by Browser and Agent API";
         info["version"] = "1.3";
-        info["description"] = "Machine-readable TaskForge.by contract for public semantic inspection, PNG/PDF Chromium renders, crawler captures, ordinary AI-account authentication helpers, controlled interactive sessions and the low-level GET-compatible AI remote-browser adapter. The remote adapter controls the same real Chromium BrowserSessionRegistry and never chooses courses, assignments or answers for the agent.";
+        info["description"] = "Machine-readable TaskForge.by contract for public semantic inspection, PNG/PDF Chromium renders, crawler captures, ordinary AI-account authentication helpers, controlled interactive sessions.";
     }
 
     private static void PatchSecuritySchemes(JsonObject components)

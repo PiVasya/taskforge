@@ -125,7 +125,7 @@ public sealed partial class ClusterTelemetryService
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                ClusterLogger.LogWarning(ex, "Unable to clean logs on node {Node}", nodeId);
+                ClusterLogger.LogWarning("Unable to clean logs on node {Node}", nodeId);
                 return FailedLogCleanup(nodeId, "LOG_CLEANUP_AGENT_UNAVAILABLE", "Не удалось выполнить очистку логов через Node Agent.");
             }
         });

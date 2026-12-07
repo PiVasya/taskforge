@@ -39,17 +39,13 @@ model*. `taskforge_k3s_solutions` is the only source of truth for user results.
 - Administrative SSE: one durable Solutions outbox, one EventSource.
   `/api/admin/task-solution-events` is a backwards-compatible Solutions alias.
 
-## Generate migrations (no database writes)
+## Existing ownership migrations and drift checks
 
-Earlier EF migrations are historical source-controlled
-artifacts, NOT proof that the new model is migrated. After extracting this ZIP,
-**before** building or booting Kubernetes, on a machine with .NET 10 SDK:
+The `ConsolidateAttempts` migrations already exist in Tasks and Solutions.
+Verify actual EF model drift with the pinned CLI before deploying. Only generate
+additional migrations if a model changes. Do not regenerate or rewrite history.
 
-```bash
-bash scripts/generate-migrations.sh ConsolidateAttempts tasks,solutions
-```
-
-The generator targets **two services** (one migration per changed DbContext):
+The committed migrations target two services:
 
 - **Tasks:** drops the historical `TaskAttempts` table and its indexes. The
   cancelled `UnifiedTaskAttempts` and Tasks admin-feed migrations have been

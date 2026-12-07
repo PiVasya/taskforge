@@ -3,6 +3,7 @@ using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace TaskForge.Identity.Api.Tests;
@@ -57,6 +58,55 @@ public sealed class DebugResponseSafetyTests
             Assert.Equal((byte)'!', bytes[^1]);
             await Task.CompletedTask;
         });
+    }
+
+    [Fact]
+    public async Task PrivateRequestAndResponseValuesNeverReachDiagnosticLogger()
+    {
+        const string sentinel = "PRIVATE-DO-NOT-LOG-54ad777c";
+        var previous = Environment.GetEnvironmentVariable("TASKFORGE_DEBUG_LOGS");
+        Environment.SetEnvironmentVariable("TASKFORGE_DEBUG_LOGS", "1");
+        try
+        {
+            using var provider = new RecordingProvider();
+            using var services = new ServiceCollection().AddLogging(x => x.AddProvider(provider)).BuildServiceProvider();
+            var app = new ApplicationBuilder(services);
+            global::TaskForgeDebugDiagnostics.UseTaskForgeDebugRequestLogging(app, "identity-api");
+            app.Run(async context =>
+            {
+                using var reader = new StreamReader(context.Request.Body);
+                Assert.Equal(sentinel, await reader.ReadToEndAsync());
+                await context.Response.WriteAsync(sentinel);
+            });
+            var context = new DefaultHttpContext { RequestServices = services };
+            context.Request.Method = "POST";
+            context.Request.Path = "/" + sentinel;
+            context.Request.QueryString = new QueryString("?token=" + sentinel);
+            context.Request.Headers["Authorization"] = "Bearer " + sentinel;
+            context.Request.Headers["X-TaskForge-Trace-Id"] = sentinel;
+            using var input = new MemoryStream(Encoding.UTF8.GetBytes(sentinel));
+            using var output = new MemoryStream();
+            context.Request.Body = input;
+            context.Response.Body = output;
+            await app.Build()(context);
+            Assert.Equal(sentinel, Encoding.UTF8.GetString(output.ToArray()));
+            Assert.Contains(provider.Messages, x => x.Contains("TFDBG IN START"));
+            Assert.Contains(provider.Messages, x => x.Contains("TFDBG IN END"));
+            Assert.All(provider.Messages, x => Assert.DoesNotContain(sentinel, x));
+            Assert.DoesNotContain(sentinel, context.Response.Headers["X-TaskForge-Trace-Id"].ToString());
+        }
+        finally { Environment.SetEnvironmentVariable("TASKFORGE_DEBUG_LOGS", previous); }
+    }
+
+    private sealed class RecordingProvider : ILoggerProvider, ILogger
+    {
+        public List<string> Messages { get; } = new();
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => Messages.Add(formatter(state, exception) + exception?.Message);
     }
 
     private static async Task RunPipelineAsync(

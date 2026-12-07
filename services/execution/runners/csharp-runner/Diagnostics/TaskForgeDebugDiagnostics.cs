@@ -10,6 +10,17 @@ internal static class TaskForgeDebugDiagnostics
 
     public static IServiceCollection AddTaskForgeDebugDiagnostics(this IServiceCollection services, string serviceName)
     {
+        services.AddLogging(logging =>
+        {
+            logging.AddFilter("Microsoft.AspNetCore.Hosting.Diagnostics", LogLevel.None);
+            logging.AddFilter("Microsoft.AspNetCore.HttpLogging", LogLevel.None);
+            logging.AddFilter("Microsoft.AspNetCore.Diagnostics", LogLevel.None);
+            logging.AddFilter("Microsoft.AspNetCore.Server.Kestrel", LogLevel.None);
+            logging.AddFilter("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.None);
+            logging.AddFilter("Microsoft.EntityFrameworkCore.Update", LogLevel.None);
+            logging.AddFilter("Microsoft.EntityFrameworkCore.Query", LogLevel.None);
+            logging.AddFilter("System.Net.Http.HttpClient", LogLevel.None);
+        });
         if (Enabled)
         {
             Console.WriteLine($"[TFDBG BOOT] service={serviceName} logs=on utc={DateTimeOffset.UtcNow:O}");
@@ -26,7 +37,7 @@ internal static class TaskForgeDebugDiagnostics
 
         return app.Use(async (context, next) =>
         {
-            var traceId = ExistingTraceId(context) ?? NewTraceId(serviceName);
+            var traceId = NewTraceId(serviceName);
             context.Response.Headers["X-TaskForge-Trace-Id"] = traceId;
 
             var logger = context.RequestServices
@@ -35,14 +46,10 @@ internal static class TaskForgeDebugDiagnostics
             var started = Stopwatch.GetTimestamp();
 
             logger.LogInformation(
-                "TFDBG RUNNER IN START trace={TraceId} service={Service} method={Method} path={Path} query={Query} remote={Remote} contentType={ContentType} contentLength={ContentLength}",
+                "TFDBG RUNNER IN START trace={TraceId} service={Service} method={Method} contentLength={ContentLength}",
                 traceId,
                 serviceName,
-                context.Request.Method,
-                context.Request.Path.Value,
-                context.Request.QueryString.Value,
-                context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
-                context.Request.ContentType ?? "none",
+                SafeMethod(context.Request.Method),
                 context.Request.ContentLength);
 
             try
@@ -52,35 +59,33 @@ internal static class TaskForgeDebugDiagnostics
             catch (Exception ex)
             {
                 logger.LogError(
-                    ex,
-                    "TFDBG RUNNER IN EXCEPTION trace={TraceId} service={Service} method={Method} path={Path} durationMs={DurationMs:F2}",
+                    "TFDBG RUNNER IN EXCEPTION trace={TraceId} service={Service} method={Method} exceptionType={ExceptionType} durationMs={DurationMs:F2}",
                     traceId,
                     serviceName,
-                    context.Request.Method,
-                    context.Request.Path.Value,
+                    SafeMethod(context.Request.Method),
+                    ex.GetType().Name,
                     Stopwatch.GetElapsedTime(started).TotalMilliseconds);
                 throw;
             }
             finally
             {
                 logger.LogInformation(
-                    "TFDBG RUNNER IN END trace={TraceId} service={Service} method={Method} path={Path} status={Status} durationMs={DurationMs:F2} responseType={ResponseType} responseLength={ResponseLength}",
+                    "TFDBG RUNNER IN END trace={TraceId} service={Service} method={Method} status={Status} durationMs={DurationMs:F2} responseLength={ResponseLength}",
                     traceId,
                     serviceName,
-                    context.Request.Method,
-                    context.Request.Path.Value,
+                    SafeMethod(context.Request.Method),
                     context.Response.StatusCode,
                     Stopwatch.GetElapsedTime(started).TotalMilliseconds,
-                    context.Response.ContentType ?? "none",
                     context.Response.ContentLength);
             }
         });
     }
 
-    private static string? ExistingTraceId(HttpContext context)
-        => context.Request.Headers["X-TaskForge-Trace-Id"].FirstOrDefault()
-           ?? context.Request.Headers["X-Request-Id"].FirstOrDefault()
-           ?? context.Request.Headers["X-Correlation-Id"].FirstOrDefault();
+    private static string SafeMethod(string method) => method switch
+    {
+        "GET" or "HEAD" or "POST" or "PUT" or "PATCH" or "DELETE" or "OPTIONS" => method,
+        _ => "OTHER"
+    };
 
     private static string NewTraceId(string serviceName)
     {

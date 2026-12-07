@@ -408,6 +408,7 @@ class DeploymentTests(unittest.TestCase):
                 f=scripts/(name+'.sh'); f.write_text('#!/bin/sh\nexit 0\n'); f.chmod(0o755)
             # Key provisioning and the live runtime smoke test have dedicated tests.
             (scripts/'init-execution-keys.py').write_text('pass\n')
+            (scripts/'prepare-sql-runtime.py').write_text("import json\nprint(json.dumps({'postgres':'docker.io/library/postgres@sha256:'+'1'*64,'mysql':'docker.io/library/mysql@sha256:'+'2'*64}))\n")
             (scripts/'verify-code-runtime.py').write_text("import os, sys\nwith open(os.environ['MOCK_CALLS'], 'a') as f: f.write('verify-code-runtime\\n')\nsys.exit(os.environ['MOCK_FAIL'] == 'runtime')\n")
             verify=scripts/'verify-storage.sh'
             verify.write_text(r"""#!/usr/bin/env bash

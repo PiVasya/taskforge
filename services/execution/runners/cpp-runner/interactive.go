@@ -94,7 +94,7 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 		return
 	}
 	if err := verifyPolicyAttestation(kind, "standard", start.Code, start.Attestation); err != nil {
-		log.Printf("%s-runner rejected interactive unattested source: %v", kind, err)
+		log.Printf("%s-runner rejected interactive unattested source: %T", kind, err)
 		_ = writer.send(map[string]any{"type": "error", "message": "Код не прошёл обязательную проверку безопасности."})
 		return
 	}
@@ -142,7 +142,7 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 
 	childEnv, err := interactiveEnvironment(kind, program, runtimeMs)
 	if err != nil {
-		log.Printf("%s-runner interactive sandbox unavailable: %v", kind, err)
+		log.Printf("%s-runner interactive sandbox unavailable: %T", kind, err)
 		_ = writer.send(map[string]any{"type": "error", "message": "Защищённая среда запуска временно недоступна."})
 		return
 	}

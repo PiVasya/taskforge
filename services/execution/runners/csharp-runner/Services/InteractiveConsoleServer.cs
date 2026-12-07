@@ -207,7 +207,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
         }
         catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
         {
-            _logger.LogWarning(ex, "C# interactive session failed");
+            _logger.LogWarning("C# interactive session failed");
             try { await SendAsync(new { type = "error", message = "Интерактивная сессия завершилась с ошибкой." }, stoppingToken); } catch { }
         }
         finally

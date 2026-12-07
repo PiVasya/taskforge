@@ -43,7 +43,7 @@ internal static class AccountWorkerLease
         catch (OperationCanceledException) when (linked.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Lost account worker advisory-lock connection; cancelling active work");
+            logger.LogError("Lost account worker advisory-lock connection; cancelling active work");
             linked.Cancel();
         }
     }

@@ -108,7 +108,7 @@ public sealed class AiAccessTelemetryReporter(
         catch (Exception ex)
         {
             // Telemetry is intentionally fail-open. It must never break Browser API traffic.
-            logger.LogDebug(ex, "Failed to enqueue AI access telemetry event.");
+            logger.LogDebug("Failed to enqueue AI access telemetry event.");
         }
     }
 
@@ -183,7 +183,7 @@ public sealed class AiAccessTelemetryReporter(
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Failed to deliver AI access telemetry batch to support-bot. attempt={Attempt} count={Count}", attempt, batch.Count);
+                logger.LogWarning("Failed to deliver AI access telemetry batch to support-bot. attempt={Attempt} count={Count}", attempt, batch.Count);
             }
 
             if (attempt < 2) await Task.Delay(TimeSpan.FromMilliseconds(500), ct);

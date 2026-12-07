@@ -32,7 +32,7 @@ import sys
 root = pathlib.Path('.')
 runners = [
     'cpp-runner', 'java-runner', 'javascript-runner', 'python-runner',
-    'pascal-runner', 'onec-runner',
+    'pascal-runner',
 ]
 runner_services = runners + ['csharp-runner']
 

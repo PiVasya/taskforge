@@ -86,7 +86,7 @@ public sealed class IdentityAuthRateLimiter(IServiceProvider services, ILogger<I
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogWarning(ex, "Redis auth rate limiter failed; identity-api is using its process-local safety fallback.");
+                _logger.LogWarning("Redis auth rate limiter failed; identity-api is using its process-local safety fallback.");
             }
         }
 

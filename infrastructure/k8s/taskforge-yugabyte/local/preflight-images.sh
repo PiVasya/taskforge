@@ -6,6 +6,10 @@ ROOT="${1:?source checkout required}"
 PROFILE="${2:-all-api}"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+if [[ "$PROFILE" == all-api ]]; then
+  TASKFORGE_SQL_IMAGES="$(python3 "$THIS/prepare-sql-runtime.py")"
+  export TASKFORGE_SQL_IMAGES
+fi
 node "$ROOT/tools/k3s/local/generate.mjs" "$PROFILE" "$TMP"
 python3 - "$TMP/inventory.json" > "$TMP/third-party.list" <<'PY'
 import json,sys

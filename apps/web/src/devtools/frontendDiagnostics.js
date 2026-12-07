@@ -9,7 +9,8 @@ import {
   isCourseMapDiagnosticEvent,
 } from './frontendDiagnosticsModel';
 
-const DB_NAME = 'taskforge-frontend-diagnostics';
+// Do not export legacy records captured by the old payload-based logger.
+const DB_NAME = 'taskforge-frontend-diagnostics-metadata';
 const DB_VERSION = 1;
 const EVENTS_STORE = 'events';
 const META_STORE = 'meta';
@@ -388,11 +389,11 @@ function installGlobalRuntimeLogging() {
   const originalError = console.error;
   console.warn = (...args) => {
     logFrontendEvent('console', 'warn', { args: args.map(serializeConsoleArg) }, 'warn');
-    return originalWarn.apply(console, args);
+    return originalWarn.call(console, "[TaskForge] warning (details omitted)");
   };
   console.error = (...args) => {
     logFrontendEvent('console', 'error', { args: args.map(serializeConsoleArg) }, 'error');
-    return originalError.apply(console, args);
+    return originalError.call(console, "[TaskForge] error (details omitted)");
   };
   cleanup.push(() => { console.warn = originalWarn; console.error = originalError; });
 

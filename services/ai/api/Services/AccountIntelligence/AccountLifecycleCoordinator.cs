@@ -183,7 +183,7 @@ internal sealed class AccountLifecycleCoordinator(
                     operation.UpdatedAtUtc = DateTimeOffset.UtcNow;
                     operation.CompletedAtUtc = DateTimeOffset.UtcNow;
                     await db.SaveChangesAsync(ct);
-                    logger.LogError(ex, "Account lifecycle operation {OperationId} failed at {Step}", operation.Id, step.Key);
+                    logger.LogError("Account lifecycle operation {OperationId} failed at {Step}", operation.Id, step.Key);
                     return;
                 }
             }
@@ -214,7 +214,7 @@ internal sealed class AccountLifecycleCoordinator(
             operation.CompletedAtUtc = DateTimeOffset.UtcNow;
             operation.UpdatedAtUtc = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
-            logger.LogError(ex, "Account lifecycle operation {OperationId} failed", operation.Id);
+            logger.LogError("Account lifecycle operation {OperationId} failed", operation.Id);
         }
     }
 

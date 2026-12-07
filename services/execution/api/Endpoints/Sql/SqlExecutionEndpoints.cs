@@ -25,7 +25,7 @@ internal static partial class ExecutionApiEndpoints
         });
         group.MapPost("", async (SqlCreateJob request, ExecutionDbContext db, SqlWakeups wakeups, IConfiguration cfg, CancellationToken ct) =>
         {
-            Console.WriteLine($"[SQL] CREATE START kind={request.Kind} user={request.UserId} submission={request.SubmissionId} assignment={request.Payload?.AssignmentId}");
+            Console.WriteLine("[SQL] CREATE START");
             SqlQueueService.Validate(request);
             var payload = request.Payload ?? throw new ArgumentException("SQL payload is required.");
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
@@ -53,7 +53,7 @@ internal static partial class ExecutionApiEndpoints
                 Code = string.Empty, Language = string.Empty, Status = "queued"
             };
             db.ExecutionJobs.Add(job); await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
-            Console.WriteLine($"[SQL] CREATE DONE job={job.Id} status={job.Status}");
+            Console.WriteLine("[SQL] CREATE DONE");
             wakeups.Signal();
             return Microsoft.AspNetCore.Http.Results.Ok(SqlQueueService.View(job));
         });
@@ -82,7 +82,7 @@ internal static partial class ExecutionApiEndpoints
                     .SetProperty(x => x.LeaseToken, token).SetProperty(x => x.LeaseExpiresAt, now.AddSeconds(45)), ct);
                 if (count == 0) continue;
                 var job = await db.ExecutionJobs.AsNoTracking().SingleAsync(x => x.Id == id, ct);
-                Console.WriteLine($"[SQL] JOB CLAIMED job={job.Id} worker={request.WorkerId} kind={job.Kind} target={job.Target} attempt={job.AttemptCount}");
+                Console.WriteLine("[SQL] JOB CLAIMED");
                 return Microsoft.AspNetCore.Http.Results.Ok(new { job = SqlQueueService.View(job) });
             }
             return Microsoft.AspNetCore.Http.Results.Ok(new { job = (object?)null });
@@ -113,7 +113,7 @@ internal static partial class ExecutionApiEndpoints
             if (job.Kind == "sql-materialize" && request.Verdict is not ("Validated" or "ValidationFailed" or "JudgeUnavailable")) throw new ArgumentException("Materialization requires a validation verdict.");
             if (request.Passed != (request.Verdict == "Accepted")) throw new ArgumentException("Verdict and passed flag disagree.");
             job.Status = request.Verdict; job.CompletedAt = DateTimeOffset.UtcNow;
-            Console.WriteLine($"[SQL] JOB COMPLETED job={jobId} worker={request.WorkerId} verdict={request.Verdict} passed={request.Passed} durationMs={request.DurationMs}");
+            Console.WriteLine("[SQL] JOB COMPLETED");
             db.ExecutionResults.Add(new ExecutionResult { JobId = jobId, Status = request.Verdict, Passed = request.Passed,
                 Score = request.Passed ? 100 : 0, DurationMs = Math.Clamp(request.DurationMs, 0, 900_000), ResultJson = request.Result.GetRawText() });
             await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);

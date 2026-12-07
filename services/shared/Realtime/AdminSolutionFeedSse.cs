@@ -118,7 +118,7 @@ public static class AdminSolutionFeedSse
         catch (IOException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Admin solution feed SSE query/connection failed; the browser will reconnect using Last-Event-ID");
+            logger.LogWarning("Admin solution feed SSE query/connection failed; the browser will reconnect using Last-Event-ID");
             // Stop streaming: a new EventSource connection resumes at the last ID.
         }
     }

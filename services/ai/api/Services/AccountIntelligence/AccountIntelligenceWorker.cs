@@ -23,7 +23,7 @@ internal sealed class AccountIntelligenceWorker(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Account intelligence worker loop failed");
+                logger.LogError("Account intelligence worker loop failed");
             }
 
             try { await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken); }

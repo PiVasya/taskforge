@@ -140,7 +140,7 @@ public sealed class SnapshotBuilder(
         }
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
         {
-            _logger.LogDebug(ex, "Playwright ARIA snapshot was unavailable for {Url}.", SafePageUrl(page.Url));
+            _logger.LogDebug("Playwright ARIA snapshot unavailable. exceptionType={ExceptionType}", ex.GetType().Name);
             return string.Empty;
         }
     }

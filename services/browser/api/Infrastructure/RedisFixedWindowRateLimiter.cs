@@ -81,7 +81,7 @@ public sealed class RedisFixedWindowRateLimiter(
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogWarning(ex, "Redis rate limiter failed; browser-api is using its local fallback.");
+                _logger.LogWarning("Redis rate limiter failed; browser-api is using its local fallback.");
             }
         }
 

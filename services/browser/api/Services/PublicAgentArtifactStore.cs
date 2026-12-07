@@ -80,7 +80,7 @@ public sealed class PublicAgentArtifactStore(
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Failed to persist public agent artifact {ArtifactId}.", id);
+            _logger.LogWarning("Failed to persist public agent artifact {ArtifactId}.", id);
             throw new BrowserApiException(
                 StatusCodes.Status503ServiceUnavailable,
                 "AGENT_ARTIFACT_STORE_UNAVAILABLE",
@@ -114,7 +114,7 @@ public sealed class PublicAgentArtifactStore(
         }
         catch (Exception ex) when (ex is not OperationCanceledException && ex is not BrowserApiException)
         {
-            _logger.LogWarning(ex, "Failed to read public agent artifact {ArtifactId}.", id);
+            _logger.LogWarning("Failed to read public agent artifact {ArtifactId}.", id);
             throw new BrowserApiException(
                 StatusCodes.Status503ServiceUnavailable,
                 "AGENT_ARTIFACT_STORE_UNAVAILABLE",

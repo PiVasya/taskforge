@@ -79,9 +79,9 @@ class SmokeTests(unittest.TestCase):
                 return [{'type': 'error'}]
             return [{'type': 'output', 'data': 'TF_RUNTIME_OK'}, {'type': 'exit', 'exitCode': 0}]
 
-        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sqlite'), patch.object(smoke, 'post', side_effect=post), patch.object(smoke, 'interactive', side_effect=interactive):
+        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sql_engines'), patch.object(smoke, 'post', side_effect=post), patch.object(smoke, 'interactive', side_effect=interactive):
             smoke.verify()
-        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sqlite'), patch.object(smoke, 'post', side_effect=lambda s,p,b: post(s,p,b) if p == '/analyze' else (200, {'exitCode': 0})), self.assertRaisesRegex(RuntimeError, 'missing attestation'):
+        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sql_engines'), patch.object(smoke, 'post', side_effect=lambda s,p,b: post(s,p,b) if p == '/analyze' else (200, {'exitCode': 0})), self.assertRaisesRegex(RuntimeError, 'missing attestation'):
             smoke.verify()
 
 

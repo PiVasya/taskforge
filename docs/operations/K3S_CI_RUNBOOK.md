@@ -122,10 +122,11 @@ Its YugabyteDB RF=1 profile is not fault tolerant.
 
 ## Проверка готовности
 
-До первого локального запуска из корня проекта создать EF-миграции:
+Миграции `ConsolidateAttempts` уже в репозитории. Перед развёртыванием проверяйте drift:
 
 ```bash
-bash scripts/generate-migrations.sh ConsolidateAttempts tasks,solutions
+python3 scripts/ci/check-database-table-ownership.py
+python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education
 ```
 
 CI должен отклонять код, если EF-модель и snapshot расходятся.

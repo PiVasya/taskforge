@@ -19,46 +19,20 @@ def taskforge_debug_logs_enabled() -> bool:
 
 @app.middleware("http")
 async def taskforge_debug_request_log(request: Request, call_next):
-    if not taskforge_debug_logs_enabled():
-        return await call_next(request)
-
     started = time.perf_counter()
-    trace_id = request.headers.get("x-taskforge-trace-id") or f"image-analyzer-{time.time_ns()}"
-    caller = request.headers.get("x-taskforge-caller-service") or request.headers.get("x-forwarded-host") or "unknown"
-    logger.info(
-        "[TFDBG IMAGE IN START] trace=%s service=image-analyzer caller=%s method=%s path=%s query=%s content_type=%s content_length=%s",
-        trace_id,
-        caller,
-        request.method,
-        request.url.path,
-        request.url.query,
-        request.headers.get("content-type"),
-        request.headers.get("content-length"),
-    )
+    trace_id = f"image-analyzer-{time.time_ns()}"
+    if taskforge_debug_logs_enabled():
+        logger.info("[TFDBG IMAGE IN START] trace=%s", trace_id)
     try:
         response = await call_next(request)
-    except Exception:
-        elapsed_ms = (time.perf_counter() - started) * 1000
-        logger.exception(
-            "[TFDBG IMAGE IN EXCEPTION] trace=%s service=image-analyzer method=%s path=%s duration_ms=%.2f",
-            trace_id,
-            request.method,
-            request.url.path,
-            elapsed_ms,
-        )
-        raise
+    except Exception as error:
+        logger.error("[TFDBG IMAGE IN EXCEPTION] trace=%s error_type=%s", trace_id, type(error).__name__)
+        # Do not let the ASGI server dump exception messages containing upload data.
+        response = JSONResponse(status_code=500, content={"error": "Image analysis failed"})
     elapsed_ms = (time.perf_counter() - started) * 1000
     response.headers["X-TaskForge-Trace-Id"] = trace_id
-    logger.info(
-        "[TFDBG IMAGE IN END] trace=%s service=image-analyzer caller=%s method=%s path=%s status=%s duration_ms=%.2f response_type=%s",
-        trace_id,
-        caller,
-        request.method,
-        request.url.path,
-        response.status_code,
-        elapsed_ms,
-        response.headers.get("content-type"),
-    )
+    if taskforge_debug_logs_enabled():
+        logger.info("[TFDBG IMAGE IN END] trace=%s status=%s duration_ms=%.2f", trace_id, response.status_code, elapsed_ms)
     return response
 
 
@@ -96,10 +70,8 @@ async def compare(
 
     if taskforge_debug_logs_enabled():
         logger.info(
-            "[TFDBG IMAGE COMPARE INPUT] service=image-analyzer expected_file=%s expected_bytes=%d actual_file=%s actual_bytes=%d threshold=%.4f",
-            expected.filename,
+            "[TFDBG IMAGE COMPARE INPUT] service=image-analyzer expected_bytes=%d actual_bytes=%d threshold=%.4f",
             len(exp_b),
-            actual.filename,
             len(act_b),
             threshold,
         )

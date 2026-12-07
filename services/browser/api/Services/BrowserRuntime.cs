@@ -87,7 +87,7 @@ public sealed class BrowserRuntime(BrowserOptions options, ILogger<BrowserRuntim
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to close Chromium cleanly.");
+            _logger.LogWarning("Failed to close Chromium cleanly.");
         }
         finally
         {

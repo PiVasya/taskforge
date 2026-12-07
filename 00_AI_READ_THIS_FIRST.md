@@ -39,19 +39,18 @@ account integrations.
 There is no Ownership V2 relay, backfill, shadow attempt table or duplicate
 owner. The K3s namespace, databases and credentials are isolated.
 
-## Required migration work before first local startup
+## Required migration checks before deployment
 
-From the repository root on a machine with .NET 10 SDK:
+The Tasks and Solutions `ConsolidateAttempts` migrations are already committed.
+On a machine with .NET 10 SDK verify actual EF model drift:
 
 ```bash
-bash scripts/generate-migrations.sh ConsolidateAttempts tasks,solutions
+python3 scripts/ci/check-database-table-ownership.py
+python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education
 ```
 
-This scaffolds two EF migration pairs; it **does not apply SQL**. Review them,
-run `python3 scripts/ci/check-database-table-ownership.py` and .NET tests, then
-run the disposable YugabyteDB CI gate before deploying the local cluster.
-`build-images.sh` and `run-local.sh` refuse to proceed when EF ownership
-snapshots are not ready. Education needs no new ownership migration.
+Generate new migrations only for new model changes. Keep existing databases;
+never reset the populated local lab. Dedicated migration Jobs apply pending migrations.
 
 Never hand-edit generated active EF migrations or ModelSnapshot files as a
 substitute for EF generation. The canceled, unapplied sandbox staging migration
@@ -80,7 +79,7 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
   accounts; preserve idempotent charges, exact UUID ownership, single-choice
   offers and user-level shared balances. Keep only the supported plugins.
 - Do not log tokens, raw link codes, passwords, user-submitted private answers
-  or full item payloads. Retain useful request and failure diagnostics.
+  or full item payloads. Diagnostics must be metadata-only: no raw paths, query values, headers, request/response bodies, source text or exception messages. Retain bounded counts, status, duration and server-generated trace IDs.
 
 ## Tests and scope
 
@@ -102,10 +101,10 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
   The `core` K3s profile does not deploy language runner containers; their
   sandbox security must be verified separately before enabling them. The `all-api`
   local profile deploys the analyzer, six language runners, execution worker,
-  image analyzer and SQLite worker with split RSA secrets and scoped network
+  image analyzer and SQL worker with SQLite, dedicated PostgreSQL and MySQL sandbox providers with split RSA secrets and scoped network
   policies. It runs live signed/unsigned execution and selected network
   isolation checks; it is not evidence of full sandbox safety or production
-  readiness. PostgreSQL/MySQL student SQL and 1C remain separate work.
+  readiness. All three SQL profiles must be ready in `all-api`. 1C is retired; never restore its runner or dispatch routes.
 - Do not add release notes, historical stage summaries or extra installation
   wrappers to this root. User-authored `Планы.txt` is not a generated artifact.
 

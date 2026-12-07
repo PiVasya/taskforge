@@ -210,7 +210,7 @@ internal static partial class AssignmentApiEndpoints
 
             var bypass = await CanUserEditCourseAsync(courseId, http, cfg, clients, ct);
             var fresh = ReadFreshMapRequest(http);
-            logger.LogInformation("TFDBG MAP HTTP STREAM START requested={RequestedCourseId} user={UserId} bypass={Bypass} fresh={Fresh}", courseId, userId.Value, bypass, fresh);
+            logger.LogInformation("TFDBG MAP HTTP STREAM START");
             TaskForgeDebugTrace.Map("HTTP_STREAM_BEGIN",
                 ("user", userId.Value),
                 ("requestedCourse", courseId),
@@ -245,14 +245,7 @@ internal static partial class AssignmentApiEndpoints
                 ("visibleEdgeCount", session.Meta.VisibleEdgeCount));
             await http.Response.WriteAsync(JsonSerializer.Serialize(new { type = "meta", data = session.Meta }, jsonOptions) + "\n", ct);
             await http.Response.Body.FlushAsync(ct);
-            logger.LogInformation(
-                "TFDBG MAP HTTP STREAM META requested={RequestedCourseId} user={UserId} version={Version} visibleNodes={VisibleNodes} visibleEdges={VisibleEdges} durationMs={DurationMs:F2}",
-                courseId,
-                userId.Value,
-                session.Meta.Version,
-                session.Meta.VisibleNodeCount,
-                session.Meta.VisibleEdgeCount,
-                (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+            logger.LogInformation("TFDBG MAP HTTP STREAM META");
 
             var segmentIndex = 0;
             foreach (var segment in session.Segments)
@@ -269,17 +262,7 @@ internal static partial class AssignmentApiEndpoints
                     ("courseIds", TaskForgeDebugTrace.MapList(segment.Courses.Select(x => x.Id))));
                 await http.Response.WriteAsync(JsonSerializer.Serialize(new { type = "segment", data = segment }, jsonOptions) + "\n", ct);
                 await http.Response.Body.FlushAsync(ct);
-                logger.LogInformation(
-                    "TFDBG MAP HTTP STREAM FLUSH requested={RequestedCourseId} user={UserId} index={SegmentIndex} course={CourseId} nodes={Nodes} edges={Edges} assignments={Assignments} courses={Courses} elapsedMs={ElapsedMs:F2}",
-                    courseId,
-                    userId.Value,
-                    segmentIndex,
-                    segment.CourseId,
-                    segment.Nodes.Length,
-                    segment.Edges.Length,
-                    segment.Assignments.Length,
-                    segment.Courses.Length,
-                    (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+                logger.LogInformation("TFDBG MAP HTTP STREAM FLUSH");
             }
 
             TaskForgeDebugTrace.Map("HTTP_STREAM_END",
@@ -291,12 +274,7 @@ internal static partial class AssignmentApiEndpoints
                 ("revision", session.Meta.ProjectionRevision));
             await http.Response.WriteAsync(JsonSerializer.Serialize(new { type = "done", data = new { session.Meta.ProjectionToken, session.Meta.ProjectionRevision } }, jsonOptions) + "\n", ct);
             await http.Response.Body.FlushAsync(ct);
-            logger.LogInformation(
-                "TFDBG MAP HTTP STREAM DONE requested={RequestedCourseId} user={UserId} segments={Segments} durationMs={DurationMs:F2}",
-                courseId,
-                userId.Value,
-                segmentIndex,
-                (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
+            logger.LogInformation("TFDBG MAP HTTP STREAM DONE");
         });
 
         app.MapPost("/api/courses/{courseId:guid}/learning-map/delta", async (

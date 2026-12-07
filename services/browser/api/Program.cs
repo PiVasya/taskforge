@@ -71,7 +71,7 @@ builder.Services.AddSwaggerGen(options =>
     {
         Title = "TaskForge.by Browser and Agent API",
         Version = "1.3",
-        Description = "Public, rate-limited TaskForge.by APIs for semantic snapshots, visual renders, controlled interactive Chromium sessions and a low-level GET-compatible remote-browser adapter for restricted AI clients. All browser controls are restricted to configured TaskForge origins."
+        Description = "Public, rate-limited TaskForge.by APIs for semantic snapshots, visual renders, controlled interactive Chromium sessions. All browser controls are restricted to configured TaskForge origins."
     });
     options.AddSecurityDefinition("BrowserSessionToken", new OpenApiSecurityScheme
     {
@@ -93,7 +93,8 @@ builder.Services.AddHealthChecks().AddCheck<BrowserRuntimeHealthCheck>("chromium
 var app = builder.Build();
 
 ValidateConfiguration(app.Configuration, app.Environment, browserOptions, rateOptions);
-ValidateAiRemoteConfiguration(aiRemoteOptions, browserOptions);
+if (aiRemoteOptions.Enabled)
+    throw new InvalidOperationException("AI remote-browser compatibility mode is retired; use authenticated Browser API sessions.");
 var effectiveRemoteIdleMinutes = aiRemoteOptions.GetEffectiveSessionIdleMinutes(browserOptions);
 var effectiveRemoteAbsoluteMinutes = aiRemoteOptions.GetEffectiveSessionAbsoluteMinutes(browserOptions);
 if (effectiveRemoteIdleMinutes != aiRemoteOptions.SessionIdleMinutes
@@ -171,7 +172,7 @@ app.Use(async (http, next) =>
     {
         if (http.Response.HasStarted) throw;
         http.Response.Headers.CacheControl = "no-store";
-        app.Logger.LogInformation(ex, "Chromium request failed. trace={TraceId}", http.TraceIdentifier);
+        app.Logger.LogInformation("Chromium request failed. exceptionType={ExceptionType}", ex.GetType().Name);
         http.Response.StatusCode = StatusCodes.Status502BadGateway;
         http.Response.ContentType = "application/json; charset=utf-8";
         await http.Response.WriteAsJsonAsync(new ApiError("Chromium не смог отобразить страницу TaskForge.", "BROWSER_RENDER_FAILED", http.TraceIdentifier));
@@ -180,7 +181,7 @@ app.Use(async (http, next) =>
     {
         if (http.Response.HasStarted) throw;
         http.Response.Headers.CacheControl = "no-store";
-        app.Logger.LogError(ex, "Unhandled browser-api error. trace={TraceId}", http.TraceIdentifier);
+        app.Logger.LogError("Unhandled browser-api error. exceptionType={ExceptionType}", ex.GetType().Name);
         http.Response.StatusCode = StatusCodes.Status500InternalServerError;
         http.Response.ContentType = "application/json; charset=utf-8";
         await http.Response.WriteAsJsonAsync(new ApiError("Внутренняя ошибка Browser API.", "INTERNAL_ERROR", http.TraceIdentifier));
@@ -221,7 +222,7 @@ app.UseSwagger(options => options.RouteTemplate = "api/browser/{documentName}.js
 
 app.MapHealthChecks("/health").ExcludeFromDescription();
 
-app.MapAiRemoteBrowserEndpoints();
+// Retired anonymous compatibility endpoints are not registered.
 
 app.MapGet("/.well-known/taskforge-ai.json", (HttpRequest request, DiscoveryDocumentService discovery) =>
     Results.Json(discovery.BuildDiscovery(request)))
@@ -494,7 +495,7 @@ app.MapGet("/api/site/agent/playbook", (HttpRequest request, BrowserOptions opti
         workflow = new object[]
         {
             new { step = 1, action = "register-login", note = "Send X-TaskForge-CSRF: 1 with POST /api/auth/register and POST /api/auth/login. Login returns metadata and HttpOnly cookies, not a JSON token. Server-side Browser API clients may read tf_at from Set-Cookie for their explicit Bearer credential; page JavaScript must use cookies only." },
-            new { step = 2, action = "create-session", note = "Create readOnly=false session with Authorization: Bearer <access-token>, site=main, path=/courses. GET-only clients can use /.well-known/taskforge-ai-browser.json and /api/ai/browser/start instead." },
+            new { step = 2, action = "create-session", note = "Create readOnly=false session with Authorization: Bearer <access-token>, site=main, path=/courses." },
             new { step = 3, action = "choose-course", targetRole = "course-card", preferredState = "incomplete" },
             new { step = 4, action = "choose-assignment", targetRoles = new[] { "course-map-node", "assignment-card" }, targetAction = "open-assignment", preferredState = "unsolved", note = "Flow-map and card modes expose the same stable assignment-{id} automationId. In Browser Automation, one click on a flow assignment node performs open-assignment; normal human map behavior remains unchanged." },
             new { step = 5, action = "inspect-assignment", note = "Read the semantic snapshot and assignment kind. If ordinary HTTP is available, GET runtime-meta once, then use runtimeMeta.route for typed assignment/solve-shell/statement/tests URLs. For code tasks obey taskConstraints.required/forbidden. For test/math choices bind answers to questionId + answerOptionKey whenever available." },

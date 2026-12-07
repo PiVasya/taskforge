@@ -294,7 +294,7 @@ internal static class IdentityApiCommonService
         }
         catch (Exception ex)
         {
-            logger?.LogWarning(ex, "Public statistics request failed for user {UserId}", userId);
+            logger?.LogWarning("Public statistics request failed for user {UserId}", userId);
             return (null, false);
         }
     }

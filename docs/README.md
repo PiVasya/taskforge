@@ -14,18 +14,17 @@
 
 Подробности: [граница владения](architecture/TASK_DATA_OWNERSHIP.md).
 
-## Перед первым запуском
+## Проверка миграций
 
-На ПК с .NET 10 SDK, **из корня проекта**:
+Миграции `ConsolidateAttempts` уже есть в Tasks и Solutions. Проверяйте drift
+на ПК с .NET 10 SDK из корня проекта:
 
 ```bash
-bash scripts/generate-migrations.sh ConsolidateAttempts tasks,solutions
+python3 scripts/ci/check-database-table-ownership.py
+python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education
 ```
 
-Это создаёт **две EF-миграции в исходниках**, но не применяет SQL.
-Открой полученные `.cs` и `.Designer.cs`; проверь, что в Tasks удаляется
-только старая таблица `TaskAttempts`, а в Solutions она создаётся.
-После этого запусти проверки C# и только затем разверни пустую локальную БД.
+Новые миграции генерируются только при изменении модели. Не очищайте существующую локальную БД.
 
 Справочник: [локальная установка K3s](operations/README_K3S_BRANCH.md),
 [CI и диагностика](operations/K3S_CI_RUNBOOK.md).

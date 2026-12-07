@@ -19,7 +19,7 @@ type Config struct {
 	Pool                                                 PoolOptions
 	Broker                                               wakeup.Config
 	Engines                                              []ServerConfig
-	Debug                                                bool
+	Debug, RequireAllEngines                             bool
 }
 
 func env(name, defaultValue string) string {
@@ -82,6 +82,7 @@ func LoadConfig() (c Config, err error) {
 	c.Pool.IdleGolden = time.Duration(golden) * time.Second
 	c.Broker = wakeup.Config{Host: env("RABBITMQ_HOST", "rabbitmq"), Port: env("RABBITMQ_PORT", "5672"), VHost: env("RABBITMQ_VHOST", "/"), User: os.Getenv("RABBITMQ_USER"), Password: os.Getenv("RABBITMQ_PASSWORD")}
 	c.Debug = env("TASKFORGE_DEBUG_LOGS", "1") == "1"
+	c.RequireAllEngines = env("SQL_REQUIRE_ALL_ENGINES", "0") == "1"
 	for _, engine := range []struct{ name, prefix, port, user string }{{"postgresql", "SQL_POSTGRES_", "5432", "postgres"}, {"mysql", "SQL_MYSQL_", "3306", "root"}} {
 		host := os.Getenv(engine.prefix + "HOST")
 		if host == "" {
@@ -92,6 +93,9 @@ func LoadConfig() (c Config, err error) {
 			return c, e
 		}
 		c.Engines = append(c.Engines, ServerConfig{Config: native.Config{Engine: engine.name, Host: host, Port: strconv.Itoa(port), User: env(engine.prefix+"USER", engine.user), Password: os.Getenv(engine.prefix + "PASSWORD")}, RuntimeDigest: os.Getenv(engine.prefix + "RUNTIME_DIGEST"), Marker: os.Getenv("SQL_SANDBOX_MARKER")})
+	}
+	if c.RequireAllEngines && len(c.Engines) != 2 {
+		return c, fmt.Errorf("required PostgreSQL and MySQL sandbox endpoints are missing")
 	}
 	return
 }

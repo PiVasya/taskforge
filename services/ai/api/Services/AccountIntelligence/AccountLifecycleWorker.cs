@@ -23,7 +23,7 @@ internal sealed class AccountLifecycleWorker(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Account lifecycle worker loop failed");
+                logger.LogError("Account lifecycle worker loop failed");
             }
 
             try { await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken); }

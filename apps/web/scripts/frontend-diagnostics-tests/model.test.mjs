@@ -12,38 +12,26 @@ test('frontend log limit is bounded and defaults safely', () => {
   assert.equal(model.clampFrontendLogLimitMb(9999), 500);
 });
 
-test('diagnostic sanitizer redacts credentials and source/answers', () => {
+test('diagnostic sanitizer drops arbitrary fields and raw exception content', () => {
+  const marker = 'private-unique-sentinel';
   const value = model.sanitizeDiagnosticValue({
-    authorization: 'Bearer abc',
-    password: 'p',
-    accessToken: 't',
-    email: 'a@example.com',
-    sourceCode: 'int main(){}',
-    answer: '42',
-    safe: 'hello',
-    nested: { status: 500 },
+    authorization: marker, password: marker, code: marker, answer: marker,
+    nested: {status: 500, [marker]: marker}, safe: marker,
+    method: 'POST', durationMs: 42, error: new Error(marker),
+    url: `/api/courses/${marker}?arbitrary=${marker}`, args: [marker],
   });
-  assert.equal(value.authorization, '[redacted]');
-  assert.equal(value.password, '[redacted]');
-  assert.equal(value.accessToken, '[redacted]');
-  assert.equal(value.email, '[redacted]');
-  assert.equal(value.sourceCode, '[redacted]');
-  assert.equal(value.answer, '[redacted]');
-  assert.equal(value.safe, 'hello');
+  assert.doesNotMatch(JSON.stringify(value), new RegExp(marker));
   assert.equal(value.nested.status, 500);
-  const stringValue = model.sanitizeDiagnosticValue('Authorization: Bearer secret-token user=a@example.com');
-  assert.doesNotMatch(stringValue, /secret-token|a@example\.com/);
-  assert.match(stringValue, /\[redacted/);
+  assert.equal(value.method, 'POST');
+  assert.equal(value.durationMs, 42);
+  assert.equal(value.url, '/api/courses');
+  assert.equal(model.sanitizeDiagnosticValue(marker), '[redacted]');
 });
 
-test('diagnostic URL keeps routing context but redacts secret query values', () => {
-  const result = model.sanitizeDiagnosticUrl('/assignment/123?tab=tests&token=abc&email=a%40b.test#secret');
-  assert.match(result, /^\/assignment\/123\?/);
-  assert.match(result, /tab=tests/);
-  assert.match(result, /token=%5Bredacted%5D/);
-  assert.match(result, /email=%5Bredacted%5D/);
-  assert.match(result, /#…$/);
-  assert.doesNotMatch(result, /abc|a%40b/);
+test('diagnostic URL preserves only the allowlisted route family', () => {
+  assert.equal(model.sanitizeDiagnosticUrl('/assignment/123?tab=tests&token=abc#secret'), '/assignment');
+  assert.equal(model.sanitizeDiagnosticUrl('https://secret-host.test/api/courses/secret?arbitrary=secret'), '/api/courses');
+  assert.equal(model.sanitizeDiagnosticUrl('/private-secret-path?value=secret'), '/:other');
 });
 
 test('prefetch cache is garbage-collected even when it never had a subscriber', async () => {

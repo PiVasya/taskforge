@@ -4,9 +4,10 @@ export const MAX_FRONTEND_LOG_LIMIT_MB = 500;
 export const MAX_DIAGNOSTIC_STRING = 4096;
 export const MAX_DIAGNOSTIC_STACK = 16000;
 
-const SENSITIVE_KEY_RE = /(authorization|access[_-]?token|refresh[_-]?token|password|passwd|cookie|set-cookie|secret|credential|csrf|private[_-]?key|api[_-]?key|phone|email|source[_-]?code|starter[_-]?code|reference[_-]?solution|solution[_-]?code|answer(?:s)?$)/i;
-const URL_SECRET_KEY_RE = /(token|code|password|secret|key|auth|email|phone)/i;
-
+const ROUTE_FAMILIES = new Set(['courses','groups','assignments','task-graph','imports','taskgraph','auth','me','admin','sql','sql-assignments','sql-solutions','code-assignments','code-solutions','image-assignments','image-solutions','test-assignments','math-assignments','leaderboard','activity','browser','site','compiler','files','support','notifications','register','login','profile','assignment','health','news']);
+const SAFE_NUMERIC = new Set(['status','durationMs','elapsedMs','startMs','bytes','transferSize','responseBytes','contentLength','width','height','dpr','x','y','count','nodes','edges','lockedNodes','syntheticEdges','version','revision','segmentCount','retry','windowMs','maxEvents','suppressed','staleTime','updatedAt','lineno','colno','sizeBytes']);
+const SAFE_FLAGS = new Set(['online','persisted','force','fresh','checked','ctrl','meta','alt','shift','accepted','refetch','bypass','dirty','loading','enabled']);
+const SAFE_STRINGS = new Set(['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','course-map','support','minecraft-chat','hidden','visible','button','a','input','select','textarea','form','unknown','checkbox','radio','text','fetch','xhr','script','link','img','[redacted]']);
 
 export function advanceDiagnosticRateLimit(state, now, maxEvents = 150, windowMs = 1000) {
   const currentTime = Number(now) || 0;
@@ -48,59 +49,33 @@ export function clampFrontendLogLimitMb(value) {
 export function sanitizeDiagnosticUrl(value) {
   try {
     const parsed = new URL(String(value || ''), 'https://taskforge.invalid');
-    const safe = new URLSearchParams();
-    for (const [key, raw] of parsed.searchParams.entries()) {
-      safe.append(key, URL_SECRET_KEY_RE.test(key) ? '[redacted]' : String(raw).slice(0, 160));
-    }
-    const query = safe.toString();
-    return `${parsed.pathname}${query ? `?${query}` : ''}${parsed.hash ? '#…' : ''}`;
-  } catch {
-    return String(value || '').slice(0, MAX_DIAGNOSTIC_STRING);
-  }
-}
-
-function sanitizeString(value, key = '') {
-  if (SENSITIVE_KEY_RE.test(key)) return '[redacted]';
-  let text = String(value);
-  text = text
-    .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [redacted]')
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[redacted-jwt]')
-    .replace(/([?&](?:token|password|secret|key|auth)=)[^&#\s]*/gi, '$1[redacted]')
-    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[redacted-email]');
-  const max = /stack/i.test(key) ? MAX_DIAGNOSTIC_STACK : MAX_DIAGNOSTIC_STRING;
-  return text.length > max ? `${text.slice(0, max)}…` : text;
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (!segments.length) return '/';
+    const api = segments[0] === 'api';
+    const family = segments[api ? 1 : 0];
+    return `${api ? '/api' : ''}/${ROUTE_FAMILIES.has(family) ? family : ':other'}`;
+  } catch { return '/:other'; }
 }
 
 export function sanitizeDiagnosticValue(value, options = {}, depth = 0, seen = new WeakSet(), key = '') {
-  const maxDepth = Number.isFinite(options.maxDepth) ? options.maxDepth : 5;
-  if (depth > maxDepth) return '[max-depth]';
-  if (value == null || typeof value === 'boolean' || typeof value === 'number') return value;
-  if (typeof value === 'string') return sanitizeString(value, key);
-  if (typeof value === 'bigint') return String(value);
-  if (typeof value === 'function') return `[function ${value.name || 'anonymous'}]`;
-  if (value instanceof Date) return value.toISOString();
-  if (typeof URL !== 'undefined' && value instanceof URL) return sanitizeDiagnosticUrl(value.toString());
-  if (value instanceof Error) {
-    return {
-      name: sanitizeString(value.name || 'Error', 'name'),
-      message: sanitizeString(value.message || '', 'message'),
-      stack: sanitizeString(value.stack || '', 'stack'),
-      code: sanitizeString(value.code || '', 'errorCode'),
-    };
+  if (value == null) return null;
+  if (depth > 4) return '[redacted]';
+  if (typeof value === 'string') {
+    if (['url','route','href','pathname','filename'].includes(key)) return sanitizeDiagnosticUrl(value);
+    return ['method','hub','state','tag','role','type','transport','initiatorType'].includes(key) && SAFE_STRINGS.has(value) ? value : '[redacted]';
   }
-  if (typeof value !== 'object') return sanitizeString(value, key);
-  if (seen.has(value)) return '[circular]';
+  if (typeof value === 'number') return SAFE_NUMERIC.has(key) && Number.isFinite(value) ? value : '[redacted]';
+  if (typeof value === 'boolean') return SAFE_FLAGS.has(key) ? value : '[redacted]';
+  if (value instanceof Error) return { error: true };
+  if (typeof value !== 'object') return '[redacted]';
+  if (seen.has(value)) return '[redacted]';
   seen.add(value);
-  if (Array.isArray(value)) {
-    const out = value.slice(0, 50).map((item, index) => sanitizeDiagnosticValue(item, options, depth + 1, seen, String(index)));
-    if (value.length > 50) out.push(`[+${value.length - 50} more]`);
-    return out;
-  }
+  if (Array.isArray(value)) return { count: value.length };
   const out = {};
   for (const [childKey, childValue] of Object.entries(value).slice(0, 80)) {
-    out[childKey] = SENSITIVE_KEY_RE.test(childKey)
-      ? '[redacted]'
-      : sanitizeDiagnosticValue(childValue, options, depth + 1, seen, childKey);
+    if (SAFE_NUMERIC.has(childKey) || SAFE_FLAGS.has(childKey) || ['url','route','href','pathname','filename','method','hub','state','tag','role','type','transport','initiatorType','target','error','reason','detail','nested'].includes(childKey)) {
+      out[childKey] = sanitizeDiagnosticValue(childValue, options, depth + 1, seen, childKey);
+    }
   }
   return out;
 }
@@ -109,14 +84,7 @@ export function describeDiagnosticTarget(target) {
   if (!target || typeof target !== 'object') return null;
   const element = target.closest?.('button,a,input,select,textarea,[role],[data-testid]') || target;
   const tag = String(element.tagName || '').toLowerCase() || 'unknown';
-  const role = element.getAttribute?.('role') || undefined;
-  const id = element.id || undefined;
-  const name = element.getAttribute?.('name') || undefined;
-  const testId = element.getAttribute?.('data-testid') || undefined;
-  const ariaLabel = element.getAttribute?.('aria-label') || undefined;
-  const title = element.getAttribute?.('title') || undefined;
-  const href = tag === 'a' ? sanitizeDiagnosticUrl(element.getAttribute?.('href') || '') : undefined;
-  return sanitizeDiagnosticValue({ tag, role, id, name, testId, ariaLabel, title, href });
+  return sanitizeDiagnosticValue({ tag });
 }
 
 export function approximateDiagnosticBytes(record) {

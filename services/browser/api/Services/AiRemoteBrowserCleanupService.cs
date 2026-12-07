@@ -24,7 +24,7 @@ internal sealed class AiRemoteBrowserCleanupService(
                     // Cleanup is best-effort and must not permanently stop after one
                     // transient Chromium failure. BrowserSessionRegistry has its own
                     // expiration cleanup as a second safety net.
-                    logger.LogWarning(ex, "AI remote-browser cleanup iteration failed; retrying on the next tick.");
+                    logger.LogWarning("AI remote-browser cleanup iteration failed; retrying on the next tick.");
                 }
             }
         }

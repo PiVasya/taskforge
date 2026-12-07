@@ -110,48 +110,15 @@ for marker in (
     if marker not in sessions:
         die(f'session security marker missing: {marker}')
 
-# The GET-only compatibility layer may create a writable anonymous Chromium tab,
-# but only through one internal method. The normal Browser API contract must stay
-# bearer-protected for readOnly=false.
-for marker in ('CreateAgentInteractiveAsync', 'allowAnonymousInteractive: false', 'allowAnonymousInteractive: true'):
-    if marker not in sessions:
-        die(f'AI remote-browser bootstrap marker missing: {marker}')
+if 'allowAnonymousInteractive' in sessions or 'CreateAgentInteractiveAsync' in sessions:
+    die('writable sessions must not bypass user authentication')
+if 'app.MapAiRemoteBrowserEndpoints();' in text('services/browser/api/Program.cs'):
+    die('retired anonymous remote-browser endpoints must not be registered')
 
 identity_auth = text('services/identity/api/Endpoints/Auth/AuthEndpoints.cs')
 for marker in ('firstHumanUser', 'x.AccountType == "human"', '? "User"', 'ResolveInitialRole(email ?? string.Empty, firstHumanUser, cfg)'):
     if marker not in identity_auth:
         die(f'AI self-registration must not consume or inherit first-human bootstrap privileges: {marker}')
-
-remote_endpoints = text('services/browser/api/Endpoints/AiRemoteBrowserEndpoints.cs')
-remote_service = text('services/browser/api/Services/AiRemoteBrowserService.cs')
-remote_store = text('services/browser/api/Services/AiRemoteBrowserSessionStore.cs')
-for marker in (
-    'MapGet("/api/ai/browser/start"',
-    'MapGet("/api/ai/browser/confirm"',
-    '/s/{id:guid}/snapshot',
-    '/s/{id:guid}/screenshot',
-    '/s/{id:guid}/view',
-    '/s/{id:guid}/navigate',
-    '/s/{id:guid}/fill',
-    '/s/{id:guid}/insert',
-    '/s/{id:guid}/click',
-    '/s/{id:guid}/mouse-click',
-    '/s/{id:guid}/hover',
-    '/s/{id:guid}/key',
-    'fullPage=true',
-    'accountCreationIsNotAutomated',
-    'agentControlsRealRegistrationAndLoginForms',
-):
-    if marker not in remote_endpoints:
-        die(f'AI remote-browser primitive missing: {marker}')
-for forbidden in ('next-assignment', 'choose-course', 'solve-course', 'solve-assignment', 'create-account-for-agent'):
-    if forbidden in (remote_endpoints + remote_service).lower():
-        die(f'AI remote browser must stay low-level; found high-level workflow marker: {forbidden}')
-for marker in ('RandomSecret(32)', 'FixedEquals', 'SecretHash = Hash(secret)', 'MaxSessionsPerNetwork'):
-    if marker not in remote_store:
-        die(f'AI remote-browser capability security marker missing: {marker}')
-if 'BrowserSessionToken' not in remote_store or 'BrowserSessionToken' not in remote_service:
-    die('AI compatibility layer must wrap the existing BrowserSessionRegistry token instead of creating a second browser backend')
 
 access_policy = text('services/browser/api/Security/BrowserSessionAccessPolicy.cs')
 for marker in (
@@ -206,11 +173,6 @@ for forbidden_marker in ('Request.Cookies', 'Headers.Authorization', 'AccessToke
     if forbidden_marker in telemetry:
         die(f'AI access telemetry must not collect sensitive value: {forbidden_marker}')
 
-debug_diag = text('services/browser/api/Diagnostics/TaskForgeDebugDiagnostics.cs')
-for required_marker in ('IsSensitiveAiRemotePath', '[redacted-ai-remote-query]', '<redacted ai-remote request body>', '!sensitiveAiRemote && ShouldCaptureResponse'):
-    if required_marker not in debug_diag:
-        die(f'AI remote-browser secret/input logging protection missing: {required_marker}')
-
 gateway_debug = text('apps/gateway/99-select-config.sh')
 gateway_ai_telemetry = text('apps/gateway/snippets/ai-telemetry-http.conf')
 if '$http_referer' in gateway_debug or '$http_referer' in gateway_ai_telemetry:
@@ -238,7 +200,6 @@ for forbidden_marker in ('Password', 'Email', 'Authorization', 'Cookie', 'Access
 
 for required_marker in (
     'MapGet("/ai-access"',
-    'MapAiRemoteBrowserEndpoints()',
     'MapGet("/api/site/agent/playbook"',
     'MapGet("/api/site/agent/capture/{site}/{width:int}/{height:int}/{mode}/{**path}"',
     'MapGet("/ai-artifacts/{id}/{fileName}"',
@@ -320,25 +281,6 @@ for marker in ('authoritativeApi', '/api/courses', '/learning-map', '/solve-shel
 if 'X-TaskForge-AI-Rate-Multiplier' not in discovery or 'X-TaskForge-AI-Rate-Multiplier' not in program or 'X-TaskForge-AI-Rate-Multiplier' not in openapi_enhancer:
     die('authenticated AI Browser rate multiplier is not consistently discoverable')
 
-if 'limiter.CheckAsync(operation, caller.OwnerKey, caller.NetworkKey' not in remote_endpoints:
-    die('AI remote-browser limiter key ordering regressed')
-if 'limiter.CheckAsync(caller.OwnerKey, caller.NetworkKey, operation' in remote_endpoints:
-    die('AI remote-browser limiter is using the old owner/network/operation parameter order')
-for marker in (
-    'rateLimits = new',
-    'authenticatedAiMultiplier = Math.Clamp(rateOptions.AuthenticatedAiMultiplier, 1, 20)',
-    'RateLimit-Reset',
-    'RateLimit-Policy',
-    'X-RateLimit-Reset',
-    'X-TaskForge-AI-Rate-Multiplier',
-    'resetSemantics = "RateLimit-Reset is seconds until reset; X-RateLimit-Reset is the UTC Unix timestamp."',
-    'var resetAfterSeconds = Math.Max(0, (int)Math.Ceiling((decision.ResetAtUtc - DateTimeOffset.UtcNow).TotalSeconds))',
-    'http.Response.Headers["RateLimit-Reset"] = resetAfterSeconds.ToString',
-    'http.Response.Headers["X-RateLimit-Reset"] = resetUnix',
-):
-    if marker not in remote_endpoints:
-        die(f'AI remote-browser rate contract marker missing: {marker}')
-
 course_map_primitives = text('apps/web/src/features/course-assignments/nodes/CourseMapNodePrimitives.jsx')
 for marker in ('window.__TASKFORGE_BROWSER_AUTOMATION__ !== true', 'data?.editorMode', 'action();', 'activateCourseMapAssignmentNode', 'interactiveTarget'):
     if marker not in course_map_primitives:
@@ -401,7 +343,7 @@ for required_marker in ('bool HasPdf = true', 'RenderArtifact? pdf', 'if (pdf is
         die(f'public agent artifact optional-PDF resilience marker missing: {required_marker}')
 
 frontend_index = text('apps/web/public/index.html')
-for required_marker in ('href="/ai-access"', 'taskforge-ai-discovery', 'href="/llms.txt"', 'taskforge-ai-browser.json'):
+for required_marker in ('href="/ai-access"', 'taskforge-ai-discovery', 'href="/llms.txt"'):
     if required_marker not in frontend_index:
         die(f'root HTML no longer advertises AI discovery without JavaScript: {required_marker}')
 

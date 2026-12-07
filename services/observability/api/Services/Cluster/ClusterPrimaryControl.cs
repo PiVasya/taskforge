@@ -260,7 +260,7 @@ public sealed partial class ClusterTelemetryService
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            ClusterLogger.LogWarning(ex, "Unable to read Patroni cluster before admin switchover.");
+            ClusterLogger.LogWarning("Unable to read Patroni cluster before admin switchover.");
             throw new ClusterPrimarySwitchException(StatusCodes.Status502BadGateway, "PATRONI_CLUSTER_UNAVAILABLE", "Не удалось прочитать состояние Patroni перед переключением.");
         }
     }
@@ -308,7 +308,7 @@ public sealed partial class ClusterTelemetryService
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            ClusterLogger.LogWarning(ex, "Patroni switchover request failed for {Leader}->{Target}", leader, target);
+            ClusterLogger.LogWarning("Patroni switchover request failed for {Leader}->{Target}", leader, target);
             throw new ClusterPrimarySwitchException(StatusCodes.Status502BadGateway, "PATRONI_SWITCH_FAILED", "Не удалось отправить запрос переключения Patroni. Обновите состояние перед повторной попыткой.");
         }
     }

@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       build_all:
-        description: Explicitly rebuild and publish all 27 K3s images.
+        description: Explicitly rebuild and publish all 26 K3s images.
         type: boolean
         default: false
       images:
@@ -126,7 +126,7 @@ jobs:
           with open(sys.argv[2], 'a') as output:
               output.write(f'runtime_changed={str(runtime_changed).lower()}\n')
           print(f'Tooling regressions needed: {tooling_changed}')
-          print(f'Selected {count} of 27 images ({dotnet_count} .NET projects)')
+          print(f'Selected {count} of 26 images ({dotnet_count} .NET projects)')
           PYMATRIX
 
   k3s-manifests:

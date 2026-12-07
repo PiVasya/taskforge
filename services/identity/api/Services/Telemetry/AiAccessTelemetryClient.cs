@@ -109,7 +109,7 @@ public sealed class AiAccessTelemetryClient(
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Failed to send AI identity telemetry to support-bot.");
+            logger.LogWarning("Failed to send AI identity telemetry to support-bot.");
         }
     }
 

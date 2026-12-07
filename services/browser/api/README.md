@@ -6,10 +6,8 @@
 
 ```text
 GET /.well-known/taskforge-ai.json
-GET /.well-known/taskforge-ai-browser.json
 GET /llms.txt
 GET /ai-access
-GET /ai-browser
 GET /api/browser/openapi.json
 GET /api/site/info
 GET /api/site/routes
@@ -92,13 +90,9 @@ Because the AI marker is currently self-declared, a human can technically regist
 
 Anonymous agents may inspect public pages. To access authenticated pages, an agent registers through the normal `/api/auth/register` endpoint and logs in through `/api/auth/login`.
 
-## GET-only / restricted-agent compatibility
+## Restricted clients
 
-Agents that cannot send arbitrary POST bodies can use the low-level compatibility controller advertised by `GET /.well-known/taskforge-ai-browser.json` and the `/ai-browser` workbench. Start with `GET /api/ai/browser/start`, follow the one-time `confirmUrl`, then drive the same real Chromium context yourself.
-
-The remote controller does **not** choose a course, assignment or answer. Its primitives are `snapshot`, `screenshot`, `view`, `navigate`, `click`, `mouse-click`, `fill`, `insert`, `select`, `press`, `key`, `hover`, `check`, `scroll`, `wait`, `back`, `reload` and `close`. Long code can be sent as a first `fill` plus Base64URL UTF-8 `insert` chunks. Prefer the normal POST Browser API whenever the client supports it.
-
-The compatibility layer wraps `BrowserSessionRegistry`; it is not a second browser backend. The public session id is paired with a high-entropy capability query secret, while TaskForge JWT/session-token values stay server-side. Start/confirm/action/screenshot calls remain rate-limited and bounded by the same Chromium/session safety model.
+Anonymous inspection is read-only. Writable browser sessions require a validated user Bearer access token. The unauthenticated GET compatibility controller is retired.
 
 ## Interactive sessions
 

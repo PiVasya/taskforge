@@ -2,8 +2,8 @@ namespace TaskForge.Browser.Api.Configuration;
 
 public sealed class AiRemoteBrowserOptions
 {
-    public bool Enabled { get; set; } = true;
-    public bool AllowGetMutations { get; set; } = true;
+    public bool Enabled { get; set; } = false;
+    public bool AllowGetMutations { get; set; } = false;
     public string DefaultSite { get; set; } = "main";
     public string DefaultPath { get; set; } = "/";
     public int DefaultWidth { get; set; } = 1440;

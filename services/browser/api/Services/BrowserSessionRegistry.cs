@@ -29,34 +29,16 @@ public sealed partial class BrowserSessionRegistry(
 
     public int ActiveCount => _sessions.Count;
 
-    public Task<(BrowserSession Session, string RawToken, SiteSnapshotResponse Snapshot)> CreateAsync(
+    public async Task<(BrowserSession Session, string RawToken, SiteSnapshotResponse Snapshot)> CreateAsync(
         CreateBrowserSessionRequest request,
         BrowserCaller caller,
-        CancellationToken cancellationToken)
-        => CreateCoreAsync(request, caller, allowAnonymousInteractive: false, cancellationToken);
-
-    // Internal compatibility entry point for restricted AI remote-browser sessions.
-    // It is intentionally not exposed as a normal Browser API endpoint: the public
-    // POST /api/browser/sessions contract still requires a real TaskForge bearer
-    // token for readOnly=false. The AI bridge protects this session with its own
-    // high-entropy capability key and never exposes the raw browser session token.
-    internal Task<(BrowserSession Session, string RawToken, SiteSnapshotResponse Snapshot)> CreateAgentInteractiveAsync(
-        CreateBrowserSessionRequest request,
-        BrowserCaller caller,
-        CancellationToken cancellationToken)
-        => CreateCoreAsync(request with { ReadOnly = false }, caller, allowAnonymousInteractive: true, cancellationToken);
-
-    private async Task<(BrowserSession Session, string RawToken, SiteSnapshotResponse Snapshot)> CreateCoreAsync(
-        CreateBrowserSessionRequest request,
-        BrowserCaller caller,
-        bool allowAnonymousInteractive,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var width = request.Width ?? 1440;
         var height = request.Height ?? 900;
         var readOnly = request.ReadOnly ?? true;
-        if (!readOnly && !caller.IsAuthenticated && !allowAnonymousInteractive)
+        if (!BrowserSessionAccessPolicy.CanCreate(readOnly, caller.IsAuthenticated, caller.AccessToken))
         {
             throw new BrowserApiException(
                 StatusCodes.Status401Unauthorized,
@@ -462,7 +444,7 @@ public sealed partial class BrowserSessionRegistry(
         }
         catch (PlaywrightException ex)
         {
-            _logger.LogInformation(ex, "Browser session {SessionId} operation {Operation} failed.", id, operation);
+            _logger.LogInformation("Browser session {SessionId} operation {Operation} failed.", id, operation);
             throw new BrowserApiException(
                 StatusCodes.Status409Conflict,
                 "BROWSER_ACTION_FAILED",

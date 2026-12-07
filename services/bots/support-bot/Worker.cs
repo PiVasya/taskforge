@@ -109,7 +109,7 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
         }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Failed to delete Telegram webhook before polling start.");
+            logger.LogWarning("Failed to delete Telegram webhook before polling start.");
         }
 
         var receiverOptions = new ReceiverOptions { AllowedUpdates = Array.Empty<UpdateType>() };
@@ -132,7 +132,7 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Support bot polling iteration failed.");
+                logger.LogError("Support bot polling iteration failed.");
             }
 
             await Task.Delay(TimeSpan.FromSeconds(PollIntervalSeconds()), stoppingToken);
@@ -161,7 +161,7 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
         catch (Exception ex)
         {
             aiAccess.MarkFailed(DateTimeOffset.UtcNow);
-            logger.LogWarning(ex, "Failed to send AI access telemetry digest to Telegram.");
+            logger.LogWarning("Failed to send AI access telemetry digest to Telegram.");
         }
     }
 
@@ -290,7 +290,7 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            logger.LogWarning(ex, "Failed to resolve preferred messenger for support reply {UserId}", userId);
+            logger.LogWarning("Failed to resolve preferred messenger for support reply {UserId}", userId);
             return (null, true);
         }
     }
@@ -362,7 +362,7 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Telegram update processing failed.");
+            logger.LogError("Telegram update processing failed.");
         }
     }
 
@@ -546,7 +546,7 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
         }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Telegram link confirmation failed.");
+            logger.LogError("Telegram link confirmation failed.");
             await _bot.SendTextMessageAsync(msg.Chat.Id, "Сервис сейчас недоступен. Попробуй позже.", cancellationToken: ct);
         }
     }

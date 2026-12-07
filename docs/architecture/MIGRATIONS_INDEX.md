@@ -5,18 +5,15 @@ The service migrations are stored under `services/*/api/Migrations/` (Tasks:
 `scripts/generate-migrations.sh`. Do not hand-edit generated migrations or
 model snapshots.
 
-For the fresh K3s lab, the canceled staging migration pairs were removed
-before the database was initialized. Two migrations still need to be generated:
-
-```bash
-bash scripts/generate-migrations.sh ConsolidateAttempts tasks,solutions
-```
+The ownership migrations `ConsolidateAttempts` are committed in Tasks and Solutions.
+Check actual model drift before deploying; generate new migrations only for
+new model changes. Existing local databases are retained.
 
 Tasks must **not** own attempts; Solutions must own test/math `TaskAttempts`
 alongside code/SQL/image submissions. Education owns course structure; Tasks
 owns task definitions.
 
-Check model-vs-snapshot drift after generation with:
+Check model-vs-snapshot drift before deployment with:
 
 ```bash
 python3 scripts/ci/check-database-table-ownership.py

@@ -37,7 +37,7 @@ test('Core deploys five DB-owning APIs plus rating worker, front, gateway and lo
  assert.deepEqual(new Set(m.infra.filter(x=>x.kind==='Deployment').map(x=>x.metadata.name)),new Set(['redis','rabbitmq','seaweedfs']));
  assert.equal(m.infra.filter(x=>x.kind==='PersistentVolumeClaim').length,3);
  assert.equal(m.infra.filter(x=>x.kind==='Namespace').length,1);
- assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,7);
+ assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,8);
  assert.ok(m.infra.some(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config'));
  for(const obj of m.apps.filter(x=>x.kind==='Deployment')){
   assert.equal(obj.spec.replicas,1);

@@ -115,7 +115,7 @@ public sealed class BrowserPageFactory(
             }
             catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
             {
-                _logger.LogDebug(ex, "Failed to close an unexpected browser popup.");
+                _logger.LogDebug("Failed to close an unexpected browser popup.");
             }
         }
 
@@ -133,7 +133,7 @@ public sealed class BrowserPageFactory(
 
         var unsafeUrl = SafeRequestUrl(handle.Page.Url);
         var fallback = handle.LastSafeUrl ?? handle.SiteBaseUri.AbsoluteUri;
-        _logger.LogWarning("Browser page attempted to leave selected TaskForge origin. unsafe={UnsafeUrl} fallback={Fallback}", unsafeUrl, SafeRequestUrl(fallback));
+        _logger.LogWarning("Browser page attempted to leave selected TaskForge origin.");
 
         try
         {
@@ -146,7 +146,7 @@ public sealed class BrowserPageFactory(
         }
         catch (Exception ex) when (ex is PlaywrightException or TimeoutException)
         {
-            _logger.LogInformation(ex, "Failed to restore the last safe TaskForge page after blocked navigation.");
+            _logger.LogInformation("Failed to restore the last safe TaskForge page after blocked navigation.");
         }
 
         throw new BrowserApiException(
@@ -277,7 +277,7 @@ public sealed class BrowserPageFactory(
         }
         catch (PlaywrightException ex)
         {
-            _logger.LogDebug(ex, "Browser route was already handled or closed.");
+            _logger.LogDebug("Browser route was already handled or closed.");
         }
     }
 

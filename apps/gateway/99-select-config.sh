@@ -90,15 +90,14 @@ render_conf () {
     > /etc/nginx/snippets/api-routes.rendered.conf
   export GATEWAY_TLS_CERT_FILE GATEWAY_TLS_KEY_FILE
   envsubst '${DOMAIN} ${BROWSER_EDGE_RATE_RPS} ${TASKFORGE_UPSTREAM_DNS} ${GATEWAY_TLS_CERT_FILE} ${GATEWAY_TLS_KEY_FILE}' < "/etc/nginx/templates/$1" > /etc/nginx/conf.d/default.conf
-  if [ "$TASKFORGE_DEBUG_LOGS" = "1" ]; then
-    cat > /tmp/taskforge-debug-nginx-prefix.conf <<'EOF'
-log_format taskforge_debug 'TFDBG GATEWAY request_id=$request_id remote=$remote_addr host=$host method=$request_method path="$uri" status=$status bytes=$body_bytes_sent request_time=$request_time upstream="$upstream_addr" upstream_status="$upstream_status" upstream_time="$upstream_response_time" ua="$http_user_agent"';
+  # The default combined log contains raw URLs even with debug disabled.
+  cat > /tmp/taskforge-debug-nginx-prefix.conf <<'EOF'
+log_format taskforge_debug 'TFDBG GATEWAY request_id=$request_id status=$status bytes=$body_bytes_sent request_time=$request_time upstream_status="$upstream_status" upstream_time="$upstream_response_time"';
 access_log /var/log/nginx/access.log taskforge_debug;
-error_log /var/log/nginx/error.log info;
+error_log /var/log/nginx/error.log crit;
 EOF
     cat /tmp/taskforge-debug-nginx-prefix.conf /etc/nginx/conf.d/default.conf > /tmp/taskforge-debug-default.conf
     mv /tmp/taskforge-debug-default.conf /etc/nginx/conf.d/default.conf
-  fi
 }
 
 if [ "$GATEWAY_MODE" = "dev" ]; then

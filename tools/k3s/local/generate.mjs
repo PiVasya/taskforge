@@ -22,6 +22,8 @@ export const LOCAL_NAMESPACE='taskforge-k3s-lab';
 // Fixed stable version with the 2026-11 HTTP/2 security fixes.
 export const GATEWAY_VERSION='1.30.8';
 export const GATEWAY_IMAGE=`docker.io/library/nginx:${GATEWAY_VERSION}-alpine`;
+export const RABBIT_IMAGE='docker.io/library/rabbitmq:3.13-management-alpine';
+export const SQL_IMAGE_DEFAULTS=Object.freeze({postgres:'postgres:18-bookworm',mysql:'mysql@sha256:3466ba4a4828aa8d46fb7c3bc16b67b781c98413cf4ea0fac6feaa6e881faa26'});
 export const STORAGE_IMAGE='docker.io/chrislusf/seaweedfs:4.56';
 export const STORAGE_PROBE_IMAGE='docker.io/curlimages/curl:8.20.0';
 export const STORAGE_BUCKET='taskforge-k3s-lab-files';
@@ -83,7 +85,36 @@ function executionWorker(){
   envSecret('InternalApi__Key','InternalApi__Key'),envSecret('Redis__ConnectionString','Redis__ConnectionString')];
  return d;
 }
-function sqliteWorker(){
+function sqlProvider(engine,image){
+ const pg=engine==='postgres', name=pg?'sql-postgres':'sql-mysql', port=pg?5432:3306;
+ const args=pg?['-c','shared_buffers=64MB','-c','max_connections=32','-c','fsync=off','-c','full_page_writes=off','-c','log_min_error_statement=panic','-c','log_error_verbosity=terse']:
+  ['--innodb-buffer-pool-size=134217728','--innodb-redo-log-capacity=67108864','--performance-schema=OFF','--skip-log-bin','--mysqlx=OFF','--local-infile=OFF','--secure-file-priv=NULL','--max-connections=32'];
+ const env=[envSecret('SQL_SANDBOX_MARKER','SQL_SANDBOX_MARKER','taskforge-sql-secrets'),
+  ...(pg?[{name:'POSTGRES_USER',value:'postgres'},envSecret('POSTGRES_PASSWORD','SQL_POSTGRES_PASSWORD','taskforge-sql-secrets')]:
+   [{name:'MYSQL_ROOT_HOST',value:'%'},envSecret('MYSQL_ROOT_PASSWORD','SQL_MYSQL_PASSWORD','taskforge-sql-secrets')])];
+ const d=dep(name,image,port,{memory:pg?'768Mi':'1Gi',args,env});
+ const pod=d.spec.template.spec,c=pod.containers[0];
+ d.spec.template.metadata.labels[RESTRICTED]='sql-engine';
+ pod.enableServiceLinks=false;
+ pod.securityContext={seccompProfile:{type:'RuntimeDefault'}};
+ // Official entrypoints initialize as root, then exec the non-root database
+ // daemon. Grant only the initialization capabilities; no network/admin caps.
+ c.securityContext={runAsUser:0,runAsGroup:0,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,
+  capabilities:{drop:['ALL'],add:['CHOWN','DAC_OVERRIDE','FOWNER','SETGID','SETUID']},seccompProfile:{type:'RuntimeDefault'}};
+ c.resources={requests:{cpu:'50m',memory:'128Mi','ephemeral-storage':'64Mi'},limits:{cpu:'1',memory:pg?'768Mi':'1Gi','ephemeral-storage':'1Gi'}};
+ pod.volumes=[{name:'data',emptyDir:{sizeLimit:pg?'384Mi':'512Mi'}},{name:'socket',emptyDir:{sizeLimit:'8Mi'}},
+  {name:'tmp',emptyDir:{sizeLimit:'32Mi'}},{name:'init',configMap:{name:`${name}-init`,defaultMode:365}}];
+ c.volumeMounts=[{name:'data',mountPath:pg?'/var/lib/postgresql':'/var/lib/mysql'},
+  {name:'socket',mountPath:pg?'/var/run/postgresql':'/var/run/mysqld'},
+  {name:'tmp',mountPath:'/tmp'},{name:'init',mountPath:'/docker-entrypoint-initdb.d',readOnly:true}];
+ const probe=pg?`test "$(cat /proc/1/comm)" = postgres && test "$(awk '/^Uid:/{print $2}' /proc/1/status)" != 0 && test "$(PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U postgres -d postgres -Atqc 'SELECT token FROM taskforge_sql_guard.runtime WHERE singleton=1')" = "$SQL_SANDBOX_MARKER"`:
+  `test "$(cat /proc/1/comm)" = mysqld && test "$(awk '/^Uid:/{print $2}' /proc/1/status)" != 0 && test "$(MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql --protocol=tcp -h 127.0.0.1 -u root -Nse 'SELECT token FROM taskforge_sql_guard.runtime WHERE singleton=1')" = "$SQL_SANDBOX_MARKER"`;
+ c.startupProbe={exec:{command:['sh','-ec',probe]},periodSeconds:5,timeoutSeconds:4,failureThreshold:100};
+ c.readinessProbe={exec:{command:['sh','-ec',probe]},periodSeconds:10,timeoutSeconds:4};
+ const source=fs.readFileSync(new URL(`../../../infrastructure/sql/${engine}-init/10-sandbox-guard.sh`,import.meta.url),'utf8');
+ return [configMap(`${name}-init`,{'10-sandbox-guard.sh':source}),d,svc(name,port)];
+}
+function sqlWorker(){
  const d=dep('sql-worker',execImage('sql-worker'),8081,{local:true,memory:'768Mi',ready:'/ready'});
  const pod=d.spec.template.spec,c=pod.containers[0];
  d.spec.template.metadata.labels[RESTRICTED]='sql';
@@ -97,12 +128,13 @@ function sqliteWorker(){
  c.startupProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4,failureThreshold:100};
  c.readinessProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4};
  c.livenessProbe={httpGet:{path:'/health',port:'http'},periodSeconds:15,timeoutSeconds:3,failureThreshold:4};
- c.env=[{name:'SQL_WORKER_ID',value:'sql-lab1'},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'2'},
+ c.env=[{name:'SQL_WORKER_ID',value:'sql-lab1'},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'2'},{name:'SQL_REQUIRE_ALL_ENGINES',value:'1'},
   {name:'TASKS_API_URL',value:'http://tasks-api:8080'},{name:'EXECUTION_API_URL',value:'http://execution-api:8080'},
   {name:'RABBITMQ_HOST',value:'rabbitmq'},{name:'RABBITMQ_USER',value:'taskforge'},
   envSecret('TASKFORGE_INTERNAL_KEY','InternalApi__Key'),envSecret('RABBITMQ_PASSWORD','RABBITMQ_PASSWORD')];
- // SQLite uses the native provider inside the mandatory Go isolated child. Do
- // not set PG/MySQL hosts to the business YSQL cluster, even for local testing.
+ // All engines are mandatory in the full lab. The server endpoints never refer to YSQL.
+ c.env.push({name:'SQL_POSTGRES_HOST',value:'sql-postgres'},{name:'SQL_MYSQL_HOST',value:'sql-mysql'},
+  ...['SQL_POSTGRES_PASSWORD','SQL_MYSQL_PASSWORD','SQL_SANDBOX_MARKER','SQL_POSTGRES_RUNTIME_DIGEST','SQL_MYSQL_RUNTIME_DIGEST'].map(key=>envSecret(key,key,'taskforge-sql-secrets')));
  return d;
 }
 const resource=(kind,name,spec,extra={})=>({apiVersion:kind==='Namespace'?'v1':kind==='Deployment'?'apps/v1':'v1',kind,metadata:{name,...(kind==='Namespace'?{}:{namespace:LOCAL_NAMESPACE})},...extra,...(spec?{spec}:{})});
@@ -266,7 +298,10 @@ map $http_upgrade $tf_connection_upgrade {
   default upgrade;
   '' close;
 }
+log_format tf_metadata 'TFDBG GATEWAY request_id=$request_id status=$status bytes=$body_bytes_sent request_time=$request_time upstream_status=$upstream_status upstream_time=$upstream_response_time';
 server {
+  access_log /dev/stdout tf_metadata;
+  error_log /dev/stderr crit;
   listen 8080;
   http2 on;
   server_name _;
@@ -324,7 +359,10 @@ export function kubernetesTelemetryResources(apiAccess=null){
  return resources;
 }
 
-export function buildLocalManifests(profile='core',apiAccess=null){
+export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS){
+ if(sqlImages!==SQL_IMAGE_DEFAULTS){
+  for(const name of ['postgres','mysql'])if(!new RegExp(`^(?:docker.io/library/)?${name}@sha256:[a-f0-9]{64}$`).test(sqlImages?.[name]||''))throw new Error('Invalid pinned student SQL image');
+ }
  if(!['core','all-api'].includes(profile))throw new Error(`Unknown profile ${profile}`);
  const services=profile==='core'?DATABASE_SERVICES.filter(s=>CORE_NAMES.includes(s.name)):DATABASE_SERVICES;
  const opts={namespace:LOCAL_NAMESPACE,replicas:1,release:LOCAL_RELEASE,imagePrefix:LOCAL_IMAGE_PREFIX,imageTag:LOCAL_IMAGE_TAG,imagePullSecret:''};
@@ -337,6 +375,7 @@ export function buildLocalManifests(profile='core',apiAccess=null){
   if(obj.kind==='Deployment'){
     const c=obj.spec.template.spec.containers[0];c.imagePullPolicy='Never';
     c.resources={requests:{cpu:'50m',memory:'128Mi'},limits:{memory:'768Mi'}};
+    if(obj.metadata.name==='minecraft-api') c.env.push({name:'TASKFORGE_DEBUG_LOGS',value:'0'});
   }
  }
  const observability=apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='observability-api');
@@ -379,15 +418,18 @@ export function buildLocalManifests(profile='core',apiAccess=null){
  const sqlSelector={matchLabels:{[RESTRICTED]:'sql',app:'sql-worker'}};
  const sqlApiSelector={matchExpressions:[{key:'app',operator:'In',values:['tasks-api','execution-api']},...trusted.matchExpressions]};
  const sqlRabbitSelector={matchLabels:{app:'rabbitmq'},matchExpressions:trusted.matchExpressions};
- const sqlPolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-isolation'},spec:{podSelector:sqlSelector,policyTypes:['Ingress','Egress'],ingress:[],egress:[{to:[{podSelector:sqlApiSelector}],ports:[{protocol:'TCP',port:8080}]},{to:[{podSelector:sqlRabbitSelector}],ports:[{protocol:'TCP',port:5672}]},isolation.spec.egress[2]]}};
+ const pgSelector={matchLabels:{app:'sql-postgres',[RESTRICTED]:'sql-engine'}};
+ const mySelector={matchLabels:{app:'sql-mysql',[RESTRICTED]:'sql-engine'}};
+ const providerPolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sql-provider-isolation'},spec:{podSelector:{matchLabels:{[RESTRICTED]:'sql-engine'}},policyTypes:['Ingress','Egress'],egress:[],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:5432},{protocol:'TCP',port:3306}]}]}};
+ const sqlPolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-isolation'},spec:{podSelector:sqlSelector,policyTypes:['Ingress','Egress'],ingress:[],egress:[{to:[{podSelector:sqlApiSelector}],ports:[{protocol:'TCP',port:8080}]},{to:[{podSelector:sqlRabbitSelector}],ports:[{protocol:'TCP',port:5672}]},{to:[{podSelector:pgSelector}],ports:[{protocol:'TCP',port:5432}]},{to:[{podSelector:mySelector}],ports:[{protocol:'TCP',port:3306}]},isolation.spec.egress[2]]}};
  const sqlApiIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-api-ingress'},spec:{podSelector:sqlApiSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:8080}]}]}};
  const sqlRabbitIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-rabbit-ingress'},spec:{podSelector:sqlRabbitSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:5672}]}]}};
- const infra=[ns,isolation,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api'),AdminDirectory__MinecraftEnabled:String(profile==='all-api')}),
+ const infra=[ns,isolation,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,providerPolicy,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api'),AdminDirectory__MinecraftEnabled:String(profile==='all-api')}),
   ...(observability?kubernetesTelemetryResources(apiAccess):[]),
   pvc('redis','2Gi'),pvc('rabbitmq','2Gi'),pvc('seaweedfs','5Gi'),
   dep('redis','redis:7.4-alpine',6379,{mount:'/data',memory:'256Mi',command:['sh','-ec'],args:['exec redis-server --appendonly yes --appendfsync always --requirepass "$REDIS_PASSWORD"'],env:[envSecret('REDIS_PASSWORD','REDIS_PASSWORD')]}),
   svc('redis',6379),
-  dep('rabbitmq','rabbitmq:3.13-management-alpine',5672,{mount:'/var/lib/rabbitmq',memory:'512Mi',env:[{name:'RABBITMQ_DEFAULT_USER',value:'taskforge'},envSecret('RABBITMQ_DEFAULT_PASS','RABBITMQ_PASSWORD')]}),
+  dep('rabbitmq',RABBIT_IMAGE,5672,{mount:'/var/lib/rabbitmq',memory:'512Mi',env:[{name:'RABBITMQ_DEFAULT_USER',value:'taskforge'},envSecret('RABBITMQ_DEFAULT_PASS','RABBITMQ_PASSWORD')]}),
   svc('rabbitmq',5672,5672,[{name:'management',port:15672,targetPort:15672}]),
   dep('seaweedfs',STORAGE_IMAGE,8333,{mount:'/data',memory:'1Gi',
     // Use the official image entrypoint; mini bootstraps the authenticated S3 bucket.
@@ -396,9 +438,10 @@ export function buildLocalManifests(profile='core',apiAccess=null){
   svc('seaweedfs',8333),
  ];
  if(profile==='all-api'){
+  infra.push(...sqlProvider('postgres',sqlImages.postgres),...sqlProvider('mysql',sqlImages.mysql));
   apps.push(...isolatedRuntime('code-analyzer',{uid:1000,analyzer:true}),
    ...LANGUAGE_RUNNERS.flatMap(name=>isolatedRuntime(name,{signed:true,interactive:name!=='javascript-runner',memory:name==='pascal-runner'?'1536Mi':'1Gi'})),
-   ...isolatedRuntime('image-analyzer',{memory:'4Gi',ready:'/health'}),executionWorker(),sqliteWorker());
+   ...isolatedRuntime('image-analyzer',{memory:'4Gi',ready:'/health'}),executionWorker(),sqlWorker());
   const api=apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='execution-api').spec.template.spec.containers[0];
   api.env.push({name:'Sql__RabbitManagementUrl',value:'http://rabbitmq:15672'},{name:'Sql__RabbitUser',value:'taskforge'},envSecret('Sql__RabbitPassword','RABBITMQ_PASSWORD'));
   for(const d of apps.filter(x=>x.kind==='Deployment'&&EXECUTION_IMAGES.includes(x.metadata.name)))d.metadata.labels={...(d.metadata.labels||{}),'taskforge.io/local-runtime':'true'};
@@ -419,8 +462,8 @@ export function buildLocalManifests(profile='core',apiAccess=null){
  return{profile,infra,jobs,apps,web,dbNames:services.map(s=>s.database)};
 }
 
-export function writeLocalFiles(dir,profile='core',apiAccess=null){
- const files=buildLocalManifests(profile,apiAccess);
+export function writeLocalFiles(dir,profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS){
+ const files=buildLocalManifests(profile,apiAccess,sqlImages);
  if(fs.existsSync(dir)&&fs.readdirSync(dir).length)throw new Error('Refusing to overwrite nonempty output directory: '+dir);
  fs.mkdirSync(dir,{recursive:true});
  for(const [name,value] of Object.entries({'01-infra.json.yaml':files.infra,'02-migrations.json.yaml':files.jobs,'03-apis.json.yaml':files.apps,'04-web.json.yaml':files.web}))
@@ -431,7 +474,8 @@ export function writeLocalFiles(dir,profile='core',apiAccess=null){
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
   const args=process.argv.slice(2);if(![2,3].includes(args.length)||!['core','all-api'].includes(args[0])||(args.length===3&&args[0]!=='all-api'))throw new Error('Usage: node generate.mjs core|all-api OUTPUT_EMPTY_DIR [VERIFIED_LOCAL_API_JSON]');
-  const f=writeLocalFiles(path.resolve(args[1]),args[0],args[2]?JSON.parse(args[2]):null);
+  const sqlImages=process.env.TASKFORGE_SQL_IMAGES?JSON.parse(process.env.TASKFORGE_SQL_IMAGES):SQL_IMAGE_DEFAULTS;
+  const f=writeLocalFiles(path.resolve(args[1]),args[0],args[2]?JSON.parse(args[2]):null,sqlImages);
   console.log(`LOCAL K3S: ${f.profile}; ${f.jobs.length} DB migration Jobs, ${f.apps.filter(x=>x.kind==='Deployment').length} application/worker/runtime Deployments, real front + gateway, Redis/RabbitMQ/SeaweedFS.`);
  }catch(e){console.error('ERROR:',e.message);process.exitCode=2;}
 }

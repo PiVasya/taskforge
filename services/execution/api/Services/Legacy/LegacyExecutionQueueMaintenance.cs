@@ -42,7 +42,7 @@ internal sealed class LegacyExecutionQueueMaintenance(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Legacy execution queue recovery failed; will retry.");
+                logger.LogWarning("Legacy execution queue recovery failed; will retry.");
             }
 
             try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
@@ -212,7 +212,7 @@ internal sealed class LegacyExecutionQueueMaintenance(
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
-                    logger.LogWarning(ex, "[TFQUEUE] DELIVERY_EXCEPTION api={ApiInstance} job={JobId} submission={SubmissionId} errorType={ErrorType}",
+                    logger.LogWarning("[TFQUEUE] DELIVERY_EXCEPTION api={ApiInstance} job={JobId} submission={SubmissionId} errorType={ErrorType}",
                         CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, ex.GetType().Name);
                 }
             }

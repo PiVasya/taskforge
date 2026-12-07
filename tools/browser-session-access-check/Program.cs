@@ -1,5 +1,19 @@
 using TaskForge.Browser.Api.Security;
 
+foreach (var (readOnly, authenticated, token, expected) in new (bool, bool, string?, bool)[]
+{
+    (true, false, null, true),
+    (false, false, null, false),
+    (false, false, "not-authenticated", false),
+    (false, true, null, false),
+    (false, true, " ", false),
+    (false, true, "validated-token", true)
+})
+{
+    if (BrowserSessionAccessPolicy.CanCreate(readOnly, authenticated, token) != expected)
+        throw new InvalidOperationException("Writable-session creation policy failed");
+}
+
 var cases = new[]
 {
     new Case("anonymous same network", false, "anonymous:network-a", false, "anonymous:network-a", true),

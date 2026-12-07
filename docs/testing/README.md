@@ -37,7 +37,7 @@ SeaweedFS smoke сохраняет существующее ограничени
 | `npm --prefix apps/web run test:ui` | React/Jest: рендер настоящих компонентов и действия через Testing Library; зависимости npm должны быть установлены |
 | `bash scripts/tests/frontend.sh` | Установка зависимостей, Node-модели, React/Jest и production build |
 | `bash scripts/check-sql-go.sh` | Go vet/race, изолированный SQLite, лимиты и жизненный цикл SQL-worker, нагрузочный сценарий 100 Run + 100 Check |
-| `bash scripts/tests/sandbox.sh` | Go-модули раннеров, включая вложенный модуль драйвера 1C; Rust-анализатор, C-защита, исполняемые .NET-проверки политик и Java-правила Minecraft |
+| `bash scripts/tests/sandbox.sh` | Go-модули поддерживаемых раннеров; Rust-анализатор, C-защита, исполняемые .NET-проверки политик и Java-правила Minecraft |
 | `bash scripts/tests/redis.sh` | Реальный Redis: ротация/отзыв сессий, однократные билеты и общий лимит интерактивных сессий между экземплярами |
 | `bash scripts/tests/integration-k3s.sh` | Одноразовая YugabyteDB: миграции, запись/чтение, владение таблицами и advisory locks на независимых соединениях |
 | `bash scripts/sql/test-engines.sh` | Одноразовые PostgreSQL, MySQL и RabbitMQ для SQL-worker; пользовательский SQL не направляется в БД приложения |

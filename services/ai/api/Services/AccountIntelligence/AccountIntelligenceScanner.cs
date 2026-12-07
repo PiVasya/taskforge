@@ -199,7 +199,7 @@ internal sealed class AccountIntelligenceScanner(
             run.CompletedAtUtc = DateTimeOffset.UtcNow;
             run.UpdatedAtUtc = DateTimeOffset.UtcNow;
             await db.SaveChangesAsync(CancellationToken.None);
-            logger.LogError(ex, "Account analysis run {RunId} failed", run.Id);
+            logger.LogError("Account analysis run {RunId} failed", run.Id);
         }
     }
 
@@ -443,7 +443,7 @@ internal sealed class AccountIntelligenceScanner(
         {
             sources[source] = false;
             warnings.Add($"Источник {source} недоступен: {ex.Message}");
-            logger.LogWarning(ex, "Account intelligence source {Source} is unavailable", source);
+            logger.LogWarning("Account intelligence source {Source} is unavailable", source);
             return default;
         }
     }

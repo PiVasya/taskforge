@@ -8,7 +8,7 @@
 - K3s на одном Linux ПК / VM, один YugabyteDB YSQL universe (один master, один tserver, RF=1, постоянные PVC). **RF=1 не обеспечивает отказоустойчивость** и не создаёт три копии данных.
 - Локальный профиль `core`: фронтенд, gateway, 5 API (`identity`, `education`, `tasks`, `solutions`, `execution`), `rating-worker`, Redis, RabbitMQ и SeaweedFS 4.56 (S3).
 - Отдельные пространства имён `taskforge-k3s-lab` и `taskforge-k3s-lab-db`; базы `taskforge_k3s_*`; секреты создаются локально; доступ к сайту через `127.0.0.1:18080`.
-- Новый CI `.github/workflows/k3s-sandbox-ci.yml`: проверка Kubernetes и Docker-контекстов, .NET 10 build и тесты, все фронтенд-тесты, выбор затронутых OCI-образов из 27, EF-миграции на временной YugabyteDB и отдельные GHCR-образы `taskforge-k3s-lab` с SHA-тегами. **Никакого автоматического деплоя на VPS или в production.**
+- Новый CI `.github/workflows/k3s-sandbox-ci.yml`: проверка Kubernetes и Docker-контекстов, .NET 10 build и тесты, все фронтенд-тесты, выбор затронутых OCI-образов из 26, EF-миграции на временной YugabyteDB и отдельные GHCR-образы `taskforge-k3s-lab` с SHA-тегами. **Никакого автоматического деплоя на VPS или в production.**
 - В исходниках сохранён необязательный функционал других микросервисов, но в режиме `core` он **не развёрнут**. Компиляторные runner'ы и SQL-песочницы тоже не поднимаются.
 - Отдельный проект подготовки по русскому языку (каталог, части A/B, учебные Telegram-боты), LLM-агент и прежние `deploy/prod`, `deploy/dev`, `deploy/cluster`, `scripts/prod`, `develop-*` workflows удалены из **этого дерева**. Обычные тестовые и математические задания остались.
 
@@ -18,7 +18,7 @@
 `bash scripts/tests/fast.sh` (.NET/Go и модели React),
 `bash scripts/tests/all.sh` (включая сборку React и временную YugabyteDB).
 Архитектура и подготовка новой БД: `docs/architecture/TASK_DATA_OWNERSHIP.md`.
-На ПК до первого запуска сгенерируй две EF-миграции (Tasks и Solutions): `bash scripts/generate-migrations.sh ConsolidateAttempts tasks,solutions`. Генератор только создаёт исходные файлы EF-миграций: он не применяет SQL к БД.
+Миграции `ConsolidateAttempts` уже существуют. Перед обновлением выполни `python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education`; новые миграции создаются только при новом изменении модели. Существующая БД сохраняется.
 Затем проверь созданные файлы и запусти `dotnet test` для Tasks, Solutions и
 rating-worker. Проверку на реальной YugabyteDB выполнить отдельно перед использованием.
 
@@ -128,7 +128,7 @@ curl -i http://127.0.0.1:18080/health/gateway
 ### Полное локальное развёртывание для функционального тестирования
 
 `install-fedora.sh --profile all-api` теперь включает анализатор кода, шесть
-раннеров, execution-worker, image-analyzer и SQLite worker. Обязательные
+раннеров, execution-worker, image-analyzer и SQL worker со всеми тремя движками (SQLite, PostgreSQL, MySQL). Обязательные
 подписи, отдельные ключи и сетевые ограничения не отключаются. `core` остаётся
 минимальным профилем. Команды и границы проверки:
 [START_LOCAL_RU.md](../../infrastructure/k8s/taskforge-yugabyte/local/START_LOCAL_RU.md).

@@ -90,7 +90,7 @@ internal sealed class CodeSubmissionRecovery(
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex) { logger.LogWarning(ex, "[TFQUEUE] SUBMISSION_WATCHDOG_ERROR api={ApiInstance} errorType={ErrorType}", Instance, ex.GetType().Name); }
+            catch (Exception ex) { logger.LogWarning("[TFQUEUE] SUBMISSION_WATCHDOG_ERROR api={ApiInstance} errorType={ErrorType}", Instance, ex.GetType().Name); }
             try { await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken); }
             catch (OperationCanceledException) { break; }
         }

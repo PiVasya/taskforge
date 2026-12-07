@@ -80,7 +80,7 @@ public sealed partial class ClusterTelemetryService(
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Cluster telemetry polling iteration failed.");
+                logger.LogError("Cluster telemetry polling iteration failed.");
             }
 
             await Task.Delay(TimeSpan.FromSeconds(PollSeconds), stoppingToken);
@@ -136,7 +136,7 @@ public sealed partial class ClusterTelemetryService(
         }
         catch (Exception ex)
         {
-            logger.LogDebug(ex, "Unable to read local TaskForge node telemetry file.");
+            logger.LogDebug("Unable to read local TaskForge node telemetry file.");
         }
     }
 
@@ -278,7 +278,7 @@ public sealed partial class ClusterTelemetryService(
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            logger.LogDebug(ex, "Node Agent telemetry failed for {AgentUrl}; liveness is tracked separately.", baseUrl);
+            logger.LogDebug("Node Agent telemetry failed for {AgentUrl}; liveness is tracked separately.", baseUrl);
         }
     }
 
@@ -558,12 +558,12 @@ public sealed partial class ClusterTelemetryService(
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
-            logger.LogWarning(ex, "Support bot cluster-event delivery timed out; it will be retried.");
+            logger.LogWarning("Support bot cluster-event delivery timed out; it will be retried.");
             return false;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            logger.LogWarning(ex, "Failed to forward cluster event to support bot; it will be retried.");
+            logger.LogWarning("Failed to forward cluster event to support bot; it will be retried.");
             return false;
         }
     }

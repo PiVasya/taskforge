@@ -41,7 +41,7 @@ public sealed class GatewayAiAccessLogIngestor(
             }
             catch (Exception ex)
             {
-                logger.LogWarning(ex, "Gateway AI telemetry tail failed for {Path}; reopening shortly.", path);
+                logger.LogWarning("Gateway AI telemetry tail failed for {Path}; reopening shortly.", path);
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
             }
         }
@@ -121,7 +121,7 @@ public sealed class GatewayAiAccessLogIngestor(
         }
         catch (JsonException ex)
         {
-            logger.LogDebug(ex, "Ignoring malformed gateway AI telemetry line.");
+            logger.LogDebug("Ignoring malformed gateway AI telemetry line.");
             return null;
         }
     }

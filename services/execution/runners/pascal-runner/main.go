@@ -1032,17 +1032,14 @@ func (w *taskforgeStatusWriter) Write(p []byte) (int, error) {
 func taskforgeDebugMiddleware(service string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		traceID := r.Header.Get("X-TaskForge-Trace-Id")
-		if traceID == "" {
-			traceID = fmt.Sprintf("%s-%d", service, time.Now().UnixNano())
-		}
-		log.Printf("[TFDBG RUNNER IN START] trace=%s service=%s method=%s path=%s query=%s remote=%s content_length=%d content_type=%q", traceID, service, r.Method, r.URL.Path, r.URL.RawQuery, r.RemoteAddr, r.ContentLength, r.Header.Get("Content-Type"))
+		traceID := fmt.Sprintf("%s-%d", service, time.Now().UnixNano())
+		log.Printf("[TFDBG RUNNER IN START] trace=%s service=%s content_length=%d", traceID, service, r.ContentLength)
 		sw := &taskforgeStatusWriter{ResponseWriter: w}
 		next.ServeHTTP(sw, r)
 		if sw.status == 0 {
 			sw.status = http.StatusOK
 		}
-		log.Printf("[TFDBG RUNNER IN END] trace=%s service=%s method=%s path=%s status=%d duration=%s response_bytes=%d", traceID, service, r.Method, r.URL.Path, sw.status, time.Since(start), sw.bytes)
+		log.Printf("[TFDBG RUNNER IN END] trace=%s service=%s status=%d duration=%s response_bytes=%d", traceID, service, sw.status, time.Since(start), sw.bytes)
 	})
 }
 
@@ -1105,7 +1102,7 @@ func main() {
 			return
 		}
 		if err := verifyPolicyAttestation(kind, "standard", req.Code, req.Attestation); err != nil {
-			log.Printf("%s-runner rejected unattested source: %v", kind, err)
+			log.Printf("%s-runner rejected unattested source: %T", kind, err)
 			sendJSON(w, http.StatusForbidden, map[string]any{"status": "policy_error", "message": "Решение не прошло обязательную проверку безопасности."})
 			return
 		}
@@ -1146,7 +1143,7 @@ func main() {
 			return
 		}
 		if err := verifyPolicyAttestation(kind, "standard", req.Code, req.Attestation); err != nil {
-			log.Printf("%s-runner rejected unattested source: %v", kind, err)
+			log.Printf("%s-runner rejected unattested source: %T", kind, err)
 			sendJSON(w, http.StatusForbidden, map[string]any{"status": "policy_error", "message": "Решение не прошло обязательную проверку безопасности."})
 			return
 		}
@@ -1157,7 +1154,7 @@ func main() {
 			}
 			timeMs := boundedIntValue(req.TimeLimitMs, defaultTimeMs(kind), minTimeLimitMs, maxTimeLimitMs)
 			memMb := boundedIntValue(req.MemoryLimitMb, defaultMemoryMb(kind), minMemoryLimitMb, maxMemoryLimitMb)
-			log.Printf("[TFJUDGE BATCH START] trace=%s runner=%s tests=%d time_limit_ms=%d memory_limit_mb=%d", r.Header.Get("X-TaskForge-Trace-Id"), kind, len(req.Tests), timeMs, memMb)
+			log.Printf("[TFJUDGE BATCH START] runner=%s tests=%d time_limit_ms=%d memory_limit_mb=%d", kind, len(req.Tests), timeMs, memMb)
 			batchStarted := time.Now()
 			dir, err := os.MkdirTemp("", "taskforge-"+kind+"-tests-")
 			if err != nil {
@@ -1193,12 +1190,12 @@ func main() {
 				run := executeProgramContext(batchContext, executionKind, program, given, timeMs)
 				passed := run.ExitCode == 0 && normalizeOutputForComparison(run.Stdout) == normalizeOutputForComparison(expected)
 				results = append(results, scrubHiddenResult(testResult{Input: previewCaseTextWithLimit(given, previewLimit), ExpectedOutput: previewCaseTextWithLimit(expected, previewLimit), ActualOutput: previewCaseTextWithLimit(run.Stdout, previewLimit), Passed: passed, Status: run.Status, ExitCode: run.ExitCode, Stderr: previewCaseTextWithLimit(run.Stderr, previewLimit), CompileStderr: run.CompileStderr, Hidden: t.IsHidden}))
-				log.Printf("[TFJUDGE CASE END] trace=%s runner=%s test_index=%d status=%s exit_code=%d duration_ms=%d stdout_bytes=%d stderr_bytes=%d passed=%t", r.Header.Get("X-TaskForge-Trace-Id"), kind, testIndex, run.Status, run.ExitCode, time.Since(caseStarted).Milliseconds(), len(run.Stdout), len(run.Stderr), passed)
+				log.Printf("[TFJUDGE CASE END] runner=%s test_index=%d status=%s exit_code=%d duration_ms=%d stdout_bytes=%d stderr_bytes=%d passed=%t", kind, testIndex, run.Status, run.ExitCode, time.Since(caseStarted).Milliseconds(), len(run.Stdout), len(run.Stderr), passed)
 				if batchContext.Err() != nil {
 					break
 				}
 			}
-			log.Printf("[TFJUDGE BATCH END] trace=%s runner=%s completed_tests=%d requested_tests=%d duration_ms=%d cancelled=%t", r.Header.Get("X-TaskForge-Trace-Id"), kind, len(results), len(req.Tests), time.Since(batchStarted).Milliseconds(), batchContext.Err() != nil)
+			log.Printf("[TFJUDGE BATCH END] runner=%s completed_tests=%d requested_tests=%d duration_ms=%d cancelled=%t", kind, len(results), len(req.Tests), time.Since(batchStarted).Milliseconds(), batchContext.Err() != nil)
 			sendJSON(w, http.StatusOK, map[string]any{"results": results})
 		})
 	}

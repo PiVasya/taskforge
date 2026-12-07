@@ -129,8 +129,27 @@ test('all-api runtime has signed execution, scoped secrets and separate additive
  }
  const sql=get('sql-worker').spec.template.spec.containers[0];
  assert.equal(sql.envFrom,undefined);
- assert.ok(!sql.env.some(x=>/^SQL_(POSTGRES|MYSQL)_/.test(x.name)));
- assert.deepEqual(pol('sqlite-worker-isolation').egress.flatMap(x=>x.ports.map(y=>y.port)),[8080,5672,53,53]);
+ assert.equal(sql.env.find(x=>x.name==='SQL_REQUIRE_ALL_ENGINES').value,'1');
+ for(const [engine,prefix,port] of [['postgres','POSTGRES',5432],['mysql','MYSQL',3306]]){
+  const name=`sql-${engine}`;
+  const provider=m.infra.find(x=>x.kind==='Deployment'&&x.metadata.name===name);
+  const pod=provider.spec.template.spec,c=pod.containers[0];
+  assert.equal(pod.automountServiceAccountToken,false);
+  assert.equal(provider.spec.template.metadata.labels[key],'sql-engine');
+  assert.equal(c.securityContext.readOnlyRootFilesystem,true);
+  assert.equal(c.securityContext.allowPrivilegeEscalation,false);
+  assert.deepEqual(c.securityContext.capabilities.drop,['ALL']);
+  assert.equal(c.envFrom,undefined);
+  assert.ok(c.env.filter(x=>x.valueFrom).every(x=>x.valueFrom.secretKeyRef.name==='taskforge-sql-secrets'));
+  assert.ok(pod.volumes.find(x=>x.name==='data').emptyDir.sizeLimit);
+  assert.equal(sql.env.find(x=>x.name===`SQL_${prefix}_HOST`).value,name);
+  assert.equal(sql.env.find(x=>x.name===`SQL_${prefix}_PASSWORD`).valueFrom.secretKeyRef.name,'taskforge-sql-secrets');
+  assert.deepEqual(m.infra.find(x=>x.kind==='Service'&&x.metadata.name===name).spec.ports.map(x=>x.port),[port]);
+  assert.ok(!core.infra.some(x=>x.metadata.name===name));
+ }
+ assert.deepEqual(pol('sql-provider-isolation').egress,[]);
+ assert.deepEqual(pol('sql-provider-isolation').ingress[0].from,[{podSelector:{matchLabels:{[key]:'sql',app:'sql-worker'}}}]);
+ assert.deepEqual(pol('sqlite-worker-isolation').egress.flatMap(x=>x.ports.map(y=>y.port)),[8080,5672,5432,3306,53,53]);
  assert.ok(get('execution-worker'));
  assert.ok(!core.apps.some(x=>x.metadata.name==='execution-worker'));
 });

@@ -169,29 +169,7 @@ public sealed class DiscoveryDocumentService(BrowserUrlPolicy urlPolicy, Browser
                 },
                 recoveryRule = "If a UI or HTTP submit response is lost, query the matching attempt/solution GET before retrying the mutation."
             },
-            remoteBrowserCompatibility = new
-            {
-                enabled = _remoteOptions.Enabled,
-                discovery = $"{root}/.well-known/taskforge-ai-browser.json",
-                workbench = $"{root}/ai-browser",
-                start = $"{root}/api/ai/browser/start",
-                purpose = "For agents that cannot send arbitrary POST/fill requests. This is a low-level adapter over the same real Chromium BrowserSessionRegistry, not a solver or second backend.",
-                agentChoosesEverything = true,
-                getOnlyActions = _remoteOptions.AllowGetMutations,
-                actions = new[] { "snapshot", "screenshot", "view", "navigate", "click", "mouse-click", "fill", "insert", "select", "press", "key", "hover", "check", "scroll", "wait", "back", "reload", "close" },
-                registration = $"Navigate the remote Chromium tab to /register?accountType=ai and fill/click the ordinary UI yourself.",
-                authenticatedPrivateScreenshots = true,
-                fullPageScreenshots = true,
-                sessionLifetime = new
-                {
-                    configuredIdleMinutes = _remoteOptions.SessionIdleMinutes,
-                    configuredAbsoluteMinutes = _remoteOptions.SessionAbsoluteMinutes,
-                    effectiveIdleMinutes = _remoteOptions.GetEffectiveSessionIdleMinutes(_options),
-                    effectiveAbsoluteMinutes = _remoteOptions.GetEffectiveSessionAbsoluteMinutes(_options)
-                },
-                secretTransport = "public session GUID in path + high-entropy k query capability; JWT/browser-session token stay server-side",
-                maxWaitMilliseconds = _options.MaxWaitMilliseconds
-            },
+            remoteBrowserCompatibility = new { enabled = false },
             rateLimits = new
             {
                 headers = new[] { "RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset", "RateLimit-Policy", "X-TaskForge-AI-Rate-Multiplier" },

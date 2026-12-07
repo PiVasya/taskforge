@@ -68,7 +68,7 @@ public static class TaskForgeCache
         if (!configuration.GetValue("Cache:Enabled", true))
         {
             DebugCache("BYPASS", key, ttl, "cache_disabled");
-            logger?.LogInformation("TFDBG CACHE BYPASS key={CacheKey} reason=cache_disabled", key);
+            logger?.LogInformation("TFDBG CACHE BYPASS reason=cache_disabled");
             return await factory(ct);
         }
 
@@ -81,23 +81,23 @@ public static class TaskForgeCache
                 if (value is not null)
                 {
                     DebugCache("HIT", key, ttl, $"bytes={cached.Length}");
-                    logger?.LogInformation("TFDBG CACHE HIT key={CacheKey} bytes={CacheBytes}", key, cached.Length);
+                    logger?.LogInformation("TFDBG CACHE HIT bytes={CacheBytes}", cached.Length);
                     return value;
                 }
 
                 DebugCache("BAD", key, ttl, "deserialize_null");
-                logger?.LogWarning("TFDBG CACHE BAD key={CacheKey} reason=deserialize_null", key);
+                logger?.LogWarning("TFDBG CACHE BAD reason=deserialize_null");
             }
             else
             {
                 DebugCache("MISS", key, ttl, "empty");
-                logger?.LogInformation("TFDBG CACHE MISS key={CacheKey}", key);
+                logger?.LogInformation("TFDBG CACHE MISS");
             }
         }
         catch (Exception ex)
         {
             DebugCache("READ-FAIL", key, ttl, ex.GetType().Name);
-            logger?.LogWarning(ex, "TFDBG CACHE READ-FAIL key={CacheKey}; falling back to source", key);
+            logger?.LogWarning( "TFDBG CACHE READ-FAIL; falling back to source");
         }
 
         var fresh = await factory(ct);
@@ -110,12 +110,12 @@ public static class TaskForgeCache
                 new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl },
                 ct);
             DebugCache("SET", key, ttl, $"bytes={payload.Length}");
-            logger?.LogInformation("TFDBG CACHE SET key={CacheKey} ttl={CacheTtlSeconds}s bytes={CacheBytes}", key, ttl.TotalSeconds, payload.Length);
+            logger?.LogInformation("TFDBG CACHE SET ttl={CacheTtlSeconds}s bytes={CacheBytes}", ttl.TotalSeconds, payload.Length);
         }
         catch (Exception ex)
         {
             DebugCache("WRITE-FAIL", key, ttl, ex.GetType().Name);
-            logger?.LogWarning(ex, "TFDBG CACHE WRITE-FAIL key={CacheKey}", key);
+            logger?.LogWarning( "TFDBG CACHE WRITE-FAIL");
         }
 
         return fresh;
@@ -136,7 +136,7 @@ public static class TaskForgeCache
     private static void DebugCache(string action, string key, TimeSpan ttl, string details)
     {
         if (!DebugLogsEnabled) return;
-        Console.WriteLine($"[TFDBG CACHE {action}] key={key} ttl={System.Math.Round(ttl.TotalSeconds)}s details={details} utc={DateTimeOffset.UtcNow:O}");
+        Console.WriteLine($"[TFDBG CACHE {action}] ttl={System.Math.Round(ttl.TotalSeconds)}s details={details} utc={DateTimeOffset.UtcNow:O}");
     }
 
     private static string NormalizePart(object? value)

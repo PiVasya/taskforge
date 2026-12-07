@@ -46,7 +46,7 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration configuration,
             }
             catch (Exception ex)
             {
-                logger.LogError(ex, "Rating projection update failed.");
+                logger.LogError("Rating projection update failed.");
                 await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
             }
         }

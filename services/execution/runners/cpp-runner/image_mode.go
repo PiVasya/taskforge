@@ -1027,7 +1027,7 @@ func imageMode_handleRender(kind string, debug bool) http.HandlerFunc {
 			return
 		}
 		if err := verifyPolicyAttestation(kind, "image", req.Source, req.Attestation); err != nil {
-			log.Printf("image-%s-runner rejected unattested source: %v", kind, err)
+			log.Printf("image-%s-runner rejected unattested source: %T", kind, err)
 			imageMode_sendError(w, http.StatusForbidden, "Решение не прошло обязательную проверку безопасности.", "", "")
 			return
 		}
@@ -1123,17 +1123,14 @@ func (w *imageMode_taskforgeStatusWriter) Write(p []byte) (int, error) {
 func imageMode_taskforgeDebugMiddleware(service string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
-		traceID := r.Header.Get("X-TaskForge-Trace-Id")
-		if traceID == "" {
-			traceID = fmt.Sprintf("%s-%d", service, time.Now().UnixNano())
-		}
-		log.Printf("[TFDBG RUNNER IN START] trace=%s service=%s method=%s path=%s query=%s remote=%s content_length=%d content_type=%q", traceID, service, r.Method, r.URL.Path, r.URL.RawQuery, r.RemoteAddr, r.ContentLength, r.Header.Get("Content-Type"))
+		traceID := fmt.Sprintf("%s-%d", service, time.Now().UnixNano())
+		log.Printf("[TFDBG RUNNER IN START] trace=%s service=%s content_length=%d", traceID, service, r.ContentLength)
 		writer := &imageMode_taskforgeStatusWriter{ResponseWriter: w}
 		next.ServeHTTP(writer, r)
 		if writer.status == 0 {
 			writer.status = http.StatusOK
 		}
-		log.Printf("[TFDBG RUNNER IN END] trace=%s service=%s method=%s path=%s status=%d duration=%s response_bytes=%d", traceID, service, r.Method, r.URL.Path, writer.status, time.Since(started), writer.bytes)
+		log.Printf("[TFDBG RUNNER IN END] trace=%s service=%s status=%d duration=%s response_bytes=%d", traceID, service, writer.status, time.Since(started), writer.bytes)
 	})
 }
 

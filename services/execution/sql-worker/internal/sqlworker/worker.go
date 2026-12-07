@@ -263,6 +263,16 @@ func (w *Worker) execute(ctx context.Context, job Job) {
 	// The API owns terminal state and expired-lease recovery.
 	slog.Warn("sql_job_unacknowledged", "job", job.ID, "error_class", "completion-or-lease")
 }
+func requiredEnginesReady(statuses []map[string]any) bool {
+	ready := map[string]bool{}
+	for _, status := range statuses {
+		engine, _ := status["engine"].(string)
+		profile, _ := status["profile"].(string)
+		available, _ := status["ready"].(bool)
+		ready[engine] = available && profile != ""
+	}
+	return ready["sqlite"] && ready["postgresql"] && ready["mysql"]
+}
 func (w *Worker) HealthHandler() http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		if req.Method != "GET" {
@@ -275,12 +285,16 @@ func (w *Worker) HealthHandler() http.Handler {
 			_, _ = rw.Write([]byte(w.Metrics.Render()))
 		case "/health", "/ready":
 			live := !w.stopping.Load() && time.Since(time.Unix(0, w.lastTick.Load())) < 60*time.Second
+			statuses := w.Registry.Status()
 			ready := len(w.Registry.Targets()) > 0
+			if w.Config.RequireAllEngines {
+				ready = requiredEnginesReady(statuses)
+			}
 			rw.Header().Set("Content-Type", "application/json")
 			if !live || (req.URL.Path == "/ready" && !ready) {
 				rw.WriteHeader(http.StatusServiceUnavailable)
 			}
-			_ = json.NewEncoder(rw).Encode(map[string]any{"live": live, "ready": ready, "implementation": ImplementationVersion, "buildFingerprint": w.BuildFingerprint, "engines": w.Registry.Status(), "pool": w.Pool.Stats()})
+			_ = json.NewEncoder(rw).Encode(map[string]any{"live": live, "ready": ready, "implementation": ImplementationVersion, "buildFingerprint": w.BuildFingerprint, "engines": statuses, "pool": w.Pool.Stats()})
 		default:
 			http.NotFound(rw, req)
 		}

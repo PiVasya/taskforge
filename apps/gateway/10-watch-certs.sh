@@ -15,9 +15,9 @@ export GATEWAY_TLS_CERT_FILE GATEWAY_TLS_KEY_FILE
 
 render_https() {
   envsubst '${DOMAIN} ${BROWSER_EDGE_RATE_RPS} ${TASKFORGE_UPSTREAM_DNS} ${GATEWAY_TLS_CERT_FILE} ${GATEWAY_TLS_KEY_FILE}' < "${TPL_DIR}/https.conf" > "${CONF}"
-  if [ "$TASKFORGE_DEBUG_LOGS" = "1" ]; then
-    sed -i '1i error_log /var/log/nginx/error.log info;' "${CONF}"
-  fi
+  # Preserve the safe HTTP-level logging prefix on the HTTPS transition.
+  cat /tmp/taskforge-debug-nginx-prefix.conf "${CONF}" > /tmp/taskforge-https-safe.conf
+  mv /tmp/taskforge-https-safe.conf "${CONF}"
 }
 
 ensure_https_config () {
