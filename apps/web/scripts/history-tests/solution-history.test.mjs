@@ -5,11 +5,11 @@ import { dirname, resolve } from 'node:path';
 import test from 'node:test';
 
 const current = dirname(fileURLToPath(import.meta.url));
-const source = readFileSync(resolve(current, '../../apps/web/src/utils/solutionTimeline.js'), 'utf8');
+const source = readFileSync(resolve(current, '../../src/utils/solutionTimeline.js'), 'utf8');
 const { mergeSolutionTimeline, timelineHasMore, timelineNextPageRequests } =
   await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 
-const liveSource = readFileSync(resolve(current, '../../apps/web/src/features/admin-solutions/adminSolutionLiveModel.js'), 'utf8');
+const liveSource = readFileSync(resolve(current, '../../src/features/admin-solutions/adminSolutionLiveModel.js'), 'utf8');
 const { filterLiveItemsByTab } = await import(`data:text/javascript;base64,${Buffer.from(liveSource).toString('base64')}`);
 
 function attempt(id, time) { return { id, submittedAt: time }; }

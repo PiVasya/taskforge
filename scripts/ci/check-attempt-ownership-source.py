@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Guard the local-only K3s split: Tasks definitions, Solutions all attempts."""
 from pathlib import Path
-from local_gateway_contract import assert_admin_feed_gateway
 root = Path(__file__).resolve().parents[2]
 def source(p): return (root/p).read_text(encoding='utf-8-sig')
 tasks = source('services/tasks/assignment-api/Data/TasksDbContext.cs')
 solutions = source('services/solutions/api/Data/SolutionsDbContext.cs')
 education = source('services/education/api/Data/EducationDbContext.cs')
-worker = source('services/solutions/rating-worker/Worker.cs')
 assert 'DbSet<Assignment> Assignments' in tasks
 assert 'DbSet<TaskAttempt>' not in tasks and 'DbSet<UnifiedTaskAttempt>' not in tasks
 assert 'DbSet<AdminSolutionFeedEntry>' not in tasks
@@ -15,9 +13,6 @@ assert 'DbSet<TaskDefinition>' not in education and 'DbSet<SqlCatalogResource>' 
 assert 'DbSet<TaskAttempt> TaskAttempts' in solutions
 assert 'DbSet<SolutionSubmission> Submissions' in solutions
 assert 'DbSet<UserImageTaskSolution> ImageSolutions' in solutions
-assert 'CaptureInteractiveAttemptEvents();' in solutions
-assert 'FROM "TaskAttempts"' in worker and 'UseUnifiedRating' not in worker
-assert 'LoadTaskRowsAsync(connection, ids' in worker
 assert not (root/'services/tasks/assignment-api/Endpoints/Internal/UnifiedAttemptOwnershipEndpoints.cs').exists()
 assert not (root/'services/tasks/assignment-api/Endpoints/Realtime/AdminTaskSolutionEventsEndpoints.cs').exists()
 assert not (root/'services/solutions/api/Services/Results/OwnershipAttemptRelay.cs').exists()
@@ -27,5 +22,4 @@ files = [* (root/'services/tasks/assignment-api/Endpoints').rglob('*.cs'),
 for p in files:
     text = p.read_text(encoding='utf-8-sig')
     assert 'db.Attempts' not in text, p
-assert_admin_feed_gateway()
-print('PASS: single Solutions attempt owner for five types, Tasks definitions only, single SSE owner')
+print('PASS: single Solutions attempt owner for five types, Tasks definitions only, no retired ownership relay')

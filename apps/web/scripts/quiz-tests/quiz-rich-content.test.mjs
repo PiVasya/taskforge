@@ -127,16 +127,6 @@ test('a fill blank split across marked text nodes remains answerable', () => {
   assert.equal(quizHasInlineBlank({ promptContentJson: broken }), false);
 });
 
-test('learner and review rendering remains independent of Tiptap editor runtime', () => {
-  const viewSource = readFileSync(new URL('../../src/features/task-test/QuizRichView.jsx', import.meta.url), 'utf8');
-  const staticSource = readFileSync(new URL('../../src/components/tiptap/StaticStatementViewer.jsx', import.meta.url), 'utf8');
-  assert.match(viewSource, /components\/tiptap\/StaticStatementViewer/);
-  assert.doesNotMatch(viewSource, /components\/tiptap\/StatementViewer['"]/);
-  assert.doesNotMatch(staticSource, /@tiptap\//);
-  assert.match(staticSource, /quizAnswerBlank/);
-  assert.match(staticSource, /mathInline/);
-});
-
 test('an empty migrated document does not hide the original legacy text', () => {
   const richEmpty = JSON.stringify({ type: 'doc', content: [{ type: 'paragraph', content: [] }] });
   const recovered = quizRichValue(richEmpty, 'Старый вопрос');
@@ -147,39 +137,4 @@ test('an empty migrated document does not hide the original legacy text', () => 
     { type: 'text', text: 'Новый вопрос', marks: [{ type: 'bold' }] },
   ] }] });
   assert.equal(quizRichValue(richContent, 'Старый вопрос'), richContent);
-});
-
-test('quiz editor exposes one tiny theme-neutral mode toggle per question, with no choice toggles or visible hints', () => {
-  const editor = readFileSync(new URL('../../src/features/task-test/TaskTestEditor.jsx', import.meta.url), 'utf8');
-  const css = readFileSync(new URL('../../src/features/task-test/task-test-editor.css', import.meta.url), 'utf8');
-  assert.match(editor, /toggleQuestionFormatting/);
-  assert.match(editor, /setQuizQuestionEditorMode/);
-  assert.match(editor, /aria-pressed=\{q\.promptEditorMode === 'rich'\}/);
-  assert.doesNotMatch(editor, /ChevronUp|Свернуть редактор вопроса|Свернуть вариант/);
-  assert.equal((editor.match(/<PenLine\b/g) || []).length, 1);
-  assert.match(editor, /mode=\{mode\}/); // Options inherit the parent's mode.
-  assert.match(editor, /const mode = q\.promptEditorMode === 'rich'/);
-  assert.doesNotMatch(editor, /renderModeButtons|>TXT<|>Tiptap<|>Редактировать<|Нажми, чтобы/);
-  assert.match(css, /width: 22px;/);
-  assert.match(css, /box-shadow: none;/);
-  assert.doesNotMatch(css, /brand-300|btn-primary/);
-});
-
-test('authoring surfaces contain no instructional help lines or search decorations', () => {
-  const search = readFileSync(new URL('../../src/features/admin-solutions/components/AdminUserSearchCombobox.jsx', import.meta.url), 'utf8');
-  const tiptap = readFileSync(new URL('../../src/components/tiptap/StatementEditor.jsx', import.meta.url), 'utf8');
-  assert.doesNotMatch(search, /<Search|\bSearch, X\b|Поиск учитывает|Аккаунт выбирается|Совпадения ранжируются|searchMatchLabel/);
-  assert.doesNotMatch(tiptap, /Можно вставлять картинки/);
-  assert.doesNotMatch(tiptap, /<ToolbarButton[^>]*title=\{/);
-});
-
-test('Tiptap highlight color picker uses compact theme-aware swatches instead of a wide native select', () => {
-  const editor = readFileSync(new URL('../../src/components/tiptap/StatementEditor.jsx', import.meta.url), 'utf8');
-  const styles = readFileSync(new URL('../../src/components/tiptap/tiptap.css', import.meta.url), 'utf8');
-  assert.match(editor, /HIGHLIGHT_COLORS\.map/);
-  assert.match(editor, /aria-pressed=\{highlightColor === color\}/);
-  assert.match(editor, /setHighlight\(\{ color \}\)/);
-  assert.match(styles, /\.tiptap-highlight-swatches/);
-  assert.match(styles, /background: rgb\(var\(--card\)\)/);
-  assert.doesNotMatch(editor, /<option value="#bbf7d0"/);
 });

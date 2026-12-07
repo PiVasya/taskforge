@@ -20,6 +20,10 @@ for (const name of [
   "WebAssembly"
 ]) {
   try {
+    // Node installs some web globals as lazy accessors. Replacing them directly
+    // can initialize Undici while process/global/WASM are already unavailable.
+    // Delete the configurable accessor first, without evaluating its getter.
+    Reflect.deleteProperty(globalThis, name);
     Object.defineProperty(globalThis, name, {
       value: undefined,
       writable: false,

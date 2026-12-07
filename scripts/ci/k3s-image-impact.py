@@ -10,11 +10,26 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+
+# These directories are dependency/build outputs excluded from Docker contexts.
+# A local npm ci or dotnet build must not turn a dependency's Dockerfile into a
+# newly supported TaskForge service.
+GENERATED_DIRECTORIES = frozenset({
+    '.git', 'node_modules', 'bin', 'obj', 'target', 'dist', 'build',
+    'coverage', 'coverage-report', 'TestResults', 'test-results',
+})
+
+DOTNET_TEST_INPUTS = (
+    'services/shared/testing/', 'scripts/tests/',
+    'scripts/ci/k3s-image-impact.py', '.github/workflows/k3s-sandbox-ci.yml',
+    'Directory.Build.props', 'Directory.Build.targets', 'global.json',
+)
 
 
 @dataclass(frozen=True)
@@ -63,6 +78,16 @@ IMAGES: tuple[Image, ...] = (
 )
 
 
+def source_dockerfiles(root: Path) -> set[str]:
+    discovered = set()
+    for base in (root / 'services', root / 'apps'):
+        for directory, children, files in os.walk(base):
+            children[:] = [name for name in children if name not in GENERATED_DIRECTORIES]
+            if 'Dockerfile' in files:
+                discovered.add((Path(directory) / 'Dockerfile').relative_to(root).as_posix())
+    return discovered
+
+
 def validate(root: Path = ROOT) -> None:
     expected = set()
     names = set()
@@ -83,11 +108,7 @@ def validate(root: Path = ROOT) -> None:
             for path in re.findall(r"^COPY\s+(services/shared/[A-Za-z0-9_-]+)(?:/|\s)", content, flags=re.M):
                 if f"{path}/" not in spec.paths:
                     raise ValueError(f"Untracked shared Docker COPY for {spec.name}: {path}")
-    discovered = {
-        p.relative_to(root).as_posix()
-        for base in (root / "services", root / "apps")
-        for p in base.rglob("Dockerfile")
-    }
+    discovered = source_dockerfiles(root)
     if expected != discovered:
         raise ValueError(f"Dockerfile coverage mismatch: missing={sorted(discovered - expected)}, obsolete={sorted(expected - discovered)}")
     if len(IMAGES) != 27:
@@ -107,10 +128,15 @@ def select(changed: list[str], *, all_images: bool = False, requested: str = "")
     ]
 
 
-def selected_dotnet(selected: list[Image]) -> dict:
-    """Mirror the OCI image impact to avoid rebuilding unrelated .NET projects."""
+def selected_dotnet(selected: list[Image], changed: list[str] | None = None) -> dict:
+    """Validate consumers of changed test inputs without publishing extra images."""
+    paths = {p.strip().replace('\\', '/') for p in (changed or []) if p.strip()}
+    all_tests = any(
+        path == source or (source.endswith('/') and path.startswith(source))
+        for path in paths for source in DOTNET_TEST_INPUTS
+    )
     projects = []
-    for image in selected:
+    for image in IMAGES if all_tests else selected:
         docker = ROOT / image.file
         if 'RUN dotnet publish ' not in docker.read_text(encoding='utf-8'):
             continue
@@ -149,7 +175,7 @@ def main() -> int:
             changed = sys.stdin.read().splitlines()
         affected = select(changed, all_images=args.all, requested=args.images)
         if args.dotnet:
-            print(json.dumps(selected_dotnet(affected), separators=(",", ":")))
+            print(json.dumps(selected_dotnet(affected, changed), separators=(",", ":")))
         elif args.explain:
             print(f"Changed paths: {len(changed)}; selected images: {len(affected)} / {len(IMAGES)}")
             for image in affected:

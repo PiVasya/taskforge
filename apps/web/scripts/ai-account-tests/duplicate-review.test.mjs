@@ -1,13 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import {
   decisionFindingStatus,
   duplicateFindingStatus,
   filterAccountReviewFindings,
 } from '../../src/pages/admin/accountDuplicateReview.mjs';
-
-const page = await readFile(new URL('../../src/pages/admin/AdminAiAccountManagerPage.jsx', import.meta.url), 'utf8');
 
 const pair = (id, status = 'open') => ({
   id, kind: 'duplicate', status, score: 95,
@@ -71,57 +68,4 @@ test('decision mapping and asynchronous merge progress are unambiguous', () => {
   assert.equal(duplicateFindingStatus(pair('one', 'merge-queued'), { status: 'merge-queued' }, { status: 'failed' }), 'merge-failed');
   assert.equal(duplicateFindingStatus(pair('one', 'merge-queued'), { status: 'merge-queued' }, { status: 'cancelled' }), 'merge-cancelled');
   assert.equal(duplicateFindingStatus(pair('one', 'resolved-by-merge'), { status: 'merge-queued' }, { status: 'failed' }), 'resolved-by-merge');
-});
-
-test('compact pair header is accessible, only expanded rows contain actions and sensitive detail', () => {
-  assert.match(page, /<button[\s\S]*?aria-expanded=\{expanded\}[\s\S]*?onClick=\{\(\) => onToggle\(finding\.id\)\}/);
-  assert.match(page, /<DuplicateAccountPreview account=\{accounts\[0\]\}/);
-  assert.match(page, /<DuplicateAccountPreview account=\{accounts\[1\]\}/);
-  assert.match(page, /\{expanded \? \([\s\S]*?<AccountPanel[\s\S]*?<EvidenceList/);
-  assert.match(page, /expanded=\{expandedFindingId === finding\.id\}/);
-  assert.match(page, /onToggle=\{\(findingId\) => setExpandedFindingId/);
-  assert.match(page, /className=\{tab === 'duplicates' \? 'space-y-1\.5' : 'space-y-4'\}/);
-  assert.match(page, /status === 'confirmed' \? \([\s\S]*?handlers\.openMerge\(finding, accounts\)/);
-});
-
-test('successful merge stays on the duplicates tab and retains the row at its scroll position', () => {
-  assert.match(page, /if \(value\.finding\?\.id\) acceptDuplicateDecision\(value\.finding\.id, 'merge-queued', operation\?\.id\)/);
-  assert.match(page, /if \(value\.mode !== 'merge'\) setTab\(/);
-  assert.match(page, /scrollAnchorRef\.current = \{[\s\S]*?findingId,[\s\S]*?top:/);
-  assert.match(page, /window\.scrollBy\(0, difference\)/);
-  assert.match(page, /setExpandedFindingId\(null\)/);
-  assert.match(page, /const enqueueMerge = async \(value\) => \{[\s\S]*?setDialog\(null\)/);
-  assert.doesNotMatch(page, /if \(success\) \{ setDialog\(null\); setTab\(/);
-});
-
-test('a successful operation is never reported as failed just because refreshing failed', () => {
-  assert.match(page, /const result = await callback\(\)/);
-  assert.match(page, /if \(onAccepted\) onAccepted\(result\)/);
-  assert.match(page, /catch \(refreshError\)/);
-  assert.match(page, /'Действие выполнено, но не удалось обновить список'/);
-});
-
-test('merge ack releases the review immediately without a blocking findings refresh', () => {
-  const start = page.indexOf('const enqueueMerge = async (value) =>');
-  const end = page.indexOf('const submitDialog = async (value) =>', start);
-  assert.ok(start !== -1 && end > start);
-  const body = page.slice(start, end);
-  assert.match(body, /await createAccountOperation\(/);
-  assert.match(body, /setOperations\(\(previous\) => \[operation,/);
-  assert.match(body, /setDialog\(null\)/);
-  assert.match(body, /finally \{ setBusy\(false\); \}/);
-  assert.doesNotMatch(body, /await loadFindings|await loadReviews|await loadBlocked|await loadOperations/);
-  assert.match(page, /retryOperation: retryMergeInPlace/);
-});
-
-test('pair decisions update the returned finding/review inline without making the reviewer wait for another scan', () => {
-  const start = page.indexOf('const decision = async (findingId, value) =>');
-  const end = page.indexOf('const verify =', start);
-  assert.ok(start !== -1 && end > start);
-  const body = page.slice(start, end);
-  assert.match(body, /await decideAccountFinding\(findingId, value\)/);
-  assert.match(body, /acceptDuplicateDecision\(findingId, decisionFindingStatus\(value\)\)/);
-  assert.match(body, /setFindings\(\(current\) => current\.map/);
-  assert.match(body, /setReviews\(\(current\) => \[result\.review,/);
-  assert.doesNotMatch(body, /await loadFindings|await loadReviews|await loadBlocked|await loadOperations/);
 });

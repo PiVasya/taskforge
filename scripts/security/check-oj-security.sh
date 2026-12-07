@@ -4,6 +4,17 @@ set -euo pipefail
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 cd "$ROOT"
 
+case "${1:-}" in
+  '') ;;
+  --required)
+    for tool in go cargo gcc g++ node python3; do
+      command -v "$tool" >/dev/null || { echo "ERROR: $tool is required for the complete sandbox source gate." >&2; exit 2; }
+    done
+    ;;
+  *) echo "Usage: $0 [--required]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then echo "Usage: $0 [--required]" >&2; exit 2; fi
+
 fail() {
   printf 'OJ security invariant failed: %s\n' "$*" >&2
   exit 1
@@ -209,29 +220,8 @@ for payload in \
   fi
 done
 
-printf '[oj-security] JavaScript bootstrap smoke test\n'
-if command -v node >/dev/null 2>&1; then
-  mkdir -p "$tmp/js"
-  cp services/execution/runners/javascript-runner/security/js_bootstrap.mjs "$tmp/js/bootstrap.mjs"
-  cat > "$tmp/js/main.mjs" <<'JS'
-console.log([1, 2, 3].map(x => x * 2).join(','));
-JS
-  (
-    cd "$tmp/js"
-    node \
-      --experimental-permission \
-      --no-warnings \
-      --no-addons \
-      --no-expose-wasm \
-      --disallow-code-generation-from-strings \
-      --disable-proto=throw \
-      --allow-fs-read="$tmp/js/bootstrap.mjs" \
-      --allow-fs-read="$tmp/js" \
-      "$tmp/js/bootstrap.mjs" | grep -qx '2,4,6'
-  )
-else
-  printf '[oj-security] node unavailable; bootstrap runtime smoke test skipped\n'
-fi
+printf '[oj-security] JavaScript bootstrap behavior\n'
+python3 scripts/security/test-javascript-bootstrap.py
 
 printf '[oj-security] C sandbox sources\n'
 if command -v gcc >/dev/null 2>&1; then
@@ -253,14 +243,26 @@ fi
 
 printf '[oj-security] Go runner tests and vet\n'
 if command -v go >/dev/null 2>&1; then
-  for runner in \
-    cpp-runner java-runner javascript-runner python-runner pascal-runner onec-runner; do
+  while IFS= read -r module; do
     (
-      cd "services/execution/runners/$runner"
-      go test ./...
+      directory="$(dirname "$module")"
+      name="${directory#services/execution/runners/}"
+      name="${name//\//-}"
+      cd "$directory"
+      coverage_args=()
+      if [[ "${TASKFORGE_COVERAGE:-0}" == 1 ]]; then
+        results="$ROOT/artifacts/coverage/go/$name"
+        mkdir -p "$results"
+        coverage_args=(-covermode=atomic -coverprofile="$results/coverage.out")
+      fi
+      go test -race -count=1 -v "${coverage_args[@]}" ./...
       go vet ./...
+      if [[ "${TASKFORGE_COVERAGE:-0}" == 1 ]]; then
+        go tool cover -func="$results/coverage.out" > "$results/summary.txt"
+        go tool cover -html="$results/coverage.out" -o "$results/index.html"
+      fi
     )
-  done
+  done < <(find services/execution/runners -type d \( -name bin -o -name obj -o -name target \) -prune -o -type f -name go.mod -print | sort)
 else
   printf '[oj-security] go unavailable; Go tests skipped\n'
 fi
@@ -272,4 +274,4 @@ else
   printf '[oj-security] cargo unavailable; analyzer compilation is verified by its Docker image build\n'
 fi
 
-printf '[oj-security] all available checks passed\n'
+printf '[oj-security] source gates passed; deployed container/network isolation requires a real cluster test\n'

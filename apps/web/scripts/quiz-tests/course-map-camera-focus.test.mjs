@@ -159,24 +159,6 @@ test('a course with code only never requests unrelated histories', async () => {
   assert.deepEqual(fakeHistory.calls, ['solutions']);
 });
 
-test('normal and browser-back routes retain task IDs without changing editor view', async () => {
-  const flowSource = await readFile(new URL('../../src/features/course-assignments/components/CourseFlowEditor.jsx', import.meta.url), 'utf8');
-  const solveSource = await readFile(new URL('../../src/features/assignment-solve/components/AssignmentSolvePresentation.jsx', import.meta.url), 'utf8');
-  const nextSource = await readFile(new URL('../../src/features/assignment-solve/useAssignmentNextNavigation.js', import.meta.url), 'utf8');
-  const progressSource = await readFile(new URL('../../src/features/course-assignments/courseProgressionFreshness.js', import.meta.url), 'utf8');
-  assert.match(flowSource, /rememberCourseMapReturn\(/);
-  assert.match(flowSource, /readCourseMapReturn\(/);
-  assert.match(flowSource, /completedCourseLearnerView\.collapsedCourseIds/);
-  assert.match(flowSource, /validReturnAssignmentId = getAssignmentCameraNode\(nodes, returnAssignmentId\)/);
-  assert.match(flowSource, /if \(!learnerProjectionReady\) return;/);
-  assert.match(flowSource, /if \(editorMode \|\| focusCourseId/);
-  assert.doesNotMatch(flowSource, /learnerEntryFocusCandidate/);
-  assert.match(solveSource, /courseMapReturnAssignmentId: assignmentId/);
-  assert.match(solveSource, /focusAssignment=/);
-  assert.match(nextSource, /courseMapEntryKey: context\.courseMapEntryKey/);
-  assert.match(progressSource, /rememberSolvedForCourseMap\(/);
-});
-
 test.after(() => {
   globalThis.window = originalWindow;
   delete globalThis.__taskforgeCameraMock;

@@ -1,19 +1,21 @@
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Ai.Api.Data;
 using TaskForge.Shared.Import;
+using TaskForge.Testing;
 using Xunit;
 
 namespace TaskForge.Ai.Api.Tests;
 
 public sealed class AccountWorkerAdvisoryLockTests
 {
-    [Fact]
-    public async Task OnlyOneReplicaCanOwnAnOperationAndCrashReleasesItsLease()
+    [PostgresFact]
+    [Trait("Category", "Ysql")]
+    public async Task OnlyOneReplicaCanOwnAnOperationAndDisposingReleasesItsLock()
     {
-        // Optional integration test: set this only to a disposable PostgreSQL instance.
-        // Session advisory locks do not need any TaskForge schema objects.
-        var connection = Environment.GetEnvironmentVariable("TASKFORGE_TEST_POSTGRES");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        // The YSQL gate supplies a disposable YugabyteDB connection. PostgreSQL
+        // can also run this test, but does not prove YugabyteDB compatibility.
+        // Advisory locks need no TaskForge schema objects.
+        var connection = PostgresFactAttribute.ConnectionString();
 
         var options = new DbContextOptionsBuilder<AiDbContext>().UseNpgsql(connection).Options;
         await using var first = new AiDbContext(options);

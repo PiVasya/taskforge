@@ -47,6 +47,8 @@ jobs:
       count: ${{ steps.impact.outputs.count }}
       dotnet_matrix: ${{ steps.impact.outputs.dotnet_matrix }}
       dotnet_count: ${{ steps.impact.outputs.dotnet_count }}
+      tooling_changed: ${{ steps.impact.outputs.tooling_changed }}
+      runtime_changed: ${{ steps.impact.outputs.runtime_changed }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -96,7 +98,7 @@ jobs:
           echo "matrix=$(cat "$RUNNER_TEMP/k3s-image-matrix.json")" >> "$GITHUB_OUTPUT"
           python3 scripts/ci/k3s-image-impact.py "${args[@]}" --dotnet > "$RUNNER_TEMP/k3s-dotnet-matrix.json"
           echo "dotnet_matrix=$(cat "$RUNNER_TEMP/k3s-dotnet-matrix.json")" >> "$GITHUB_OUTPUT"
-          python3 - "$RUNNER_TEMP/k3s-image-matrix.json" "$GITHUB_OUTPUT" <<'PYMATRIX'
+          python3 - "$RUNNER_TEMP/k3s-image-matrix.json" "$GITHUB_OUTPUT" "$changed" "$force_all" <<'PYMATRIX'
           import json,os,sys
           count=len(json.load(open(sys.argv[1]))['include'])
           with open(sys.argv[2],'a') as output: output.write(f'count={count}\n')
@@ -104,11 +106,32 @@ jobs:
               dotnet_count=len(json.load(source)['include'])
           with open(sys.argv[2], 'a') as output:
               output.write(f'dotnet_count={dotnet_count}\n')
+          # Tool regression suites only need to rerun when their inputs change.
+          paths=open(sys.argv[3]).read().splitlines()
+          tooling_prefixes=('scripts/', 'tools/', 'infrastructure/', '.github/', '.config/', 'apps/gateway/', 'services/shared/')
+          tooling_changed=sys.argv[4]=='true' or any(
+              p.startswith(tooling_prefixes) or p.endswith(('/Dockerfile', '.csproj', '.dockerignore'))
+              or p in ('Directory.Build.props', 'global.json', '.dockerignore', '.gitignore', '00_AI_READ_THIS_FIRST.md')
+              for p in paths)
+          with open(sys.argv[2], 'a') as output:
+              output.write(f'tooling_changed={str(tooling_changed).lower()}\n')
+          runtime_prefixes=('services/execution/', 'services/analyzers/code-analyzer/', 'services/shared/',
+              'services/browser/api/', 'services/observability/api/', 'services/tasks/assignment-api/', 'services/solutions/api/',
+              'scripts/security/', 'scripts/sql/', 'scripts/tests/', 'infrastructure/sql/', 'tools/csharp-runner-policy-check/',
+              'tools/browser-url-policy-check/', 'tools/browser-session-access-check/', 'tools/sql-domain-check/',
+              'tools/cluster-telemetry-check/', 'plugins/minecraft/minecraft-plugin-folia/CustomMobTweaksPlugin/')
+          runtime_changed=sys.argv[4]=='true' or any(
+              p.startswith(runtime_prefixes) or p in ('scripts/check-sql-go.sh', '.github/workflows/k3s-sandbox-ci.yml',
+              'global.json', 'Directory.Build.props', 'Directory.Build.targets') for p in paths)
+          with open(sys.argv[2], 'a') as output:
+              output.write(f'runtime_changed={str(runtime_changed).lower()}\n')
+          print(f'Tooling regressions needed: {tooling_changed}')
           print(f'Selected {count} of 27 images ({dotnet_count} .NET projects)')
           PYMATRIX
 
   k3s-manifests:
     name: 01 | Repository & Kubernetes validation
+    needs: changes
     if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
     runs-on: ubuntu-24.04
     timeout-minutes: 12
@@ -117,97 +140,34 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: '22'
-      - name: Verify isolated branch content
+      - name: Check repository and generated deployment boundaries
         shell: bash
+        env:
+          TOOLING_CHANGED: ${{ needs.changes.outputs.tooling_changed }}
         run: |
           set -Eeuo pipefail
-          python3 scripts/ci/check-k3s-branch-layout.py
-      - name: Verify CI triggers and release boundaries
-        run: python3 scripts/ci/check-k3s-workflow-trigger.py
-      - name: Validate Docker build contexts
-        run: python3 scripts/ci/check-k3s-docker-context.py
-      - name: Regression-test missing shared Docker sources
-        run: python3 scripts/ci/test-k3s-docker-context.py
-      - name: Test changed-image classification and complete OCI inventory
-        run: python3 scripts/ci/test-k3s-image-impact.py
-      - name: Audit rendered K3s release and network boundaries
-        run: python3 scripts/ci/check-k3s-release-boundaries.py
-      - name: Validate EF migration jobs and YSQL compatibility
-        run: python3 scripts/ci/check-k3s-migration-contract.py
-      - name: Validate EF migration history and table ownership
-        shell: bash
+          # Missing/unknown output is a fail-safe full tooling run.
+          if [[ "$TOOLING_CHANGED" == 'false' ]]; then
+            bash scripts/tests/repository-k3s.sh
+          else
+            bash scripts/tests/repository-k3s.sh --tooling
+          fi
+      - name: Test real Nginx gateway routing and streaming
+        env:
+          TF_GATEWAY_TEST_DOCKER: '1'
+        run: python3 scripts/ci/test-local-gateway.py
+      - uses: actions/setup-python@v6
+        if: needs.changes.outputs.tooling_changed != 'false'
+        with:
+          python-version: '3.12'
+      - name: Test graph repair and generated model geometry
+        if: needs.changes.outputs.tooling_changed != 'false'
         run: |
-          set -Eeuo pipefail
-          python3 scripts/ci/check-migration-tooling-safety.py
-          python3 scripts/ci/test-ef-migration-check.py
-          python3 scripts/ci/test-generate-migrations-cli.py
-          python3 scripts/ci/check-database-table-ownership.py
-          for dir in \
-            services/identity/api/Migrations \
-            services/education/api/Migrations \
-            services/tasks/assignment-api/Migrations \
-            services/solutions/api/Migrations \
-            services/execution/api/Migrations; do
-            python3 scripts/ci/check-ef-migration-history.py --dir "$dir"
-          done
-      - name: Validate single-owner attempt architecture
-        run: python3 scripts/ci/check-attempt-ownership-source.py
-      - name: Validate durable admin feed ownership and no map presence
-        run: python3 scripts/ci/check-admin-solution-feed.py
-      - name: Verify Browser API source security invariants
-        run: bash scripts/security/check-browser-api-security.sh
-      - name: Test Kubernetes manifest generation
-        run: node --test tools/k3s/local/local.test.mjs tools/k3s/local/sandbox.test.mjs
-      - name: Test live Nginx gateway origin, routing and streaming contract
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          # Exercise exactly the reviewed deployment image, not Ubuntu's
-          # potentially older system Nginx (which may lack `http2 on`).
-          TF_GATEWAY_TEST_DOCKER=1 python3 scripts/ci/test-local-gateway.py
-      - name: Regression-test CI database readiness and failure reporting
-        run: python3 scripts/ci/test-yugabyte-smoke.py
-      - name: Regression-test K3s RF and actual probe verification
-        run: python3 scripts/ci/test-k3s-yugabyte-replication.py
-      - name: Regression-test Fedora lab installer and network preflight
-        run: python3 scripts/ci/test-fedora-installer.py
-      - name: Regression-test local signing keys and runtime gate
-        run: python3 scripts/ci/test-local-runtime.py
-      - name: Verify retired service inventories and guarded local cleanup
-        run: |
-          python3 scripts/ci/test-k3s-retired-language-contract.py
-          python3 scripts/ci/test-retire-language-workloads.py
-      - name: Regression-test S3 protocol, authorization and cleanup
-        run: python3 scripts/ci/test-s3-storage.py
+          python3 -m pip install --disable-pip-version-check -r tools/minecraft-mob-renderer/requirements.txt
+          python3 -m unittest discover -s tools/task-graph/tests -v
+          python3 -m unittest discover -s tools/minecraft-mob-renderer -p 'test_*.py' -v
       - name: Real isolated SeaweedFS S3 integration test
         run: bash scripts/ci/seaweedfs-smoke.sh
-      - name: Validate shell scripts
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          for f in infrastructure/k8s/taskforge-yugabyte/{local,db}/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do bash -n "$f"; done
-      - name: Generate Kubernetes manifests
-        run: node tools/k3s/local/generate.mjs core "$RUNNER_TEMP/tf-k3s"
-      - name: Validate Kubernetes resource isolation
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          python3 - <<'PY'
-          import json,os,pathlib
-          p=pathlib.Path(os.environ['RUNNER_TEMP'])/'tf-k3s'
-          for f in sorted(p.glob('*.json.yaml')):
-              resources=[json.loads(x) for x in f.read_text().strip().split('\n---\n')]
-              assert resources, f
-              for r in resources:
-                  name=r['metadata']['name']
-                  ns=r['metadata'].get('namespace')
-                  assert ns=='taskforge-k3s-lab' or r['kind']=='Namespace', (name,ns)
-                  if r['kind']=='Service':
-                      assert r['spec'].get('type','ClusterIP')=='ClusterIP',name
-                  if r['kind']=='Deployment':
-                      assert r['spec']['replicas']==1,name
-          print('PASS: sandbox Kubernetes resources only; ClusterIP; no public LoadBalancer')
-          PY
       - name: Publish validation report
         if: success()
         shell: bash
@@ -248,14 +208,15 @@ jobs:
         run: dotnet publish "${{ matrix.project }}" -c Release -o "${{ runner.temp }}/${{ matrix.service }}" /p:UseAppHost=false
       - name: Execute API test suite
         env:
-          TASKFORGE_TEST_REDIS: 127.0.0.1:${{ job.services.redis.ports[6379] }},abortConnect=false
+          TASKFORGE_TEST_REDIS: 127.0.0.1:${{ job.services.redis.ports['6379'] }},abortConnect=false
         shell: bash
         run: |
           set -Eeuo pipefail
           test_project="${{ matrix.test_project }}"
           if [[ -n "$test_project" ]]; then
             dotnet test "$test_project" -c Release --logger 'trx;LogFileName=tests.trx' \
-              --results-directory "${{ runner.temp }}/${{ matrix.service }}-tests"
+              --results-directory "${{ runner.temp }}/${{ matrix.service }}-tests" \
+              --collect 'XPlat Code Coverage' --settings scripts/tests/coverage.runsettings
           else
             echo "No test project for ${{ matrix.service }}; Release publish already passed."
           fi
@@ -268,8 +229,8 @@ jobs:
             echo '- .NET 10 Release publication: passed.'
             echo '- Service test suite: passed (where available).'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Preserve failed test reports
-        if: failure()
+      - name: Preserve test and coverage reports
+        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: k3s-${{ matrix.service }}-test-results
@@ -295,17 +256,72 @@ jobs:
           GENERATE_SOURCEMAP: 'false'
         run: |
           npm ci --no-audit --no-fund
-          node --test scripts/*/*.test.mjs
-          node scripts/check-architecture.js
+          npm run test:behavior
+          npm run test:ui:coverage
+          npm run check:content
           npm run build
       - name: Report frontend validation
         if: success()
         run: |
           {
             echo '### React application'
-            echo '- Dependency installation, frontend tests and architecture checks: passed.'
+            echo '- Model tests, actual React interactions and structural checks: passed.'
             echo '- Production bundle: built successfully.'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve React coverage reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: taskforge-react-coverage
+          path: apps/web/coverage/ui/
+          if-no-files-found: warn
+          retention-days: 14
+
+  runtime-tests:
+    name: 02 | SQL, runner and analyzer behavior
+    needs: changes
+    if: needs.changes.outputs.runtime_changed != 'false' && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TASKFORGE_COVERAGE: '1'
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.8'
+          cache: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare native SQL and analyzer toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential libpq-dev libmariadb-dev libsqlite3-dev pkg-config
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Test SQL worker races, isolation and bounded load
+        run: bash scripts/check-sql-go.sh
+      - name: Test all runner modules, analyzer and executable policies
+        run: bash scripts/tests/sandbox.sh
+      - name: Test real disposable PostgreSQL, MySQL and RabbitMQ
+        run: bash scripts/sql/test-engines.sh
+      - name: Preserve Go coverage reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: taskforge-go-coverage
+          path: artifacts/coverage/go/
+          if-no-files-found: warn
+          retention-days: 14
 
   yugabyte-migrations:
     name: 03 | YugabyteDB - schema & persistence
@@ -348,6 +364,15 @@ jobs:
       - name: Validate schema and read/write operations
         shell: bash
         run: bash scripts/ci/yugabyte-smoke.sh verify
+      - name: Verify actual YSQL advisory-lock concurrency
+        shell: bash
+        env:
+          TASKFORGE_TEST_POSTGRES: Host=127.0.0.1;Port=15433;Database=taskforge_k3s_ai;Username=yugabyte;SSL Mode=Disable;Pooling=false
+        run: |
+          dotnet test services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj \
+            -c Release --filter 'Category=Ysql' --logger 'trx;LogFileName=ysql.trx' \
+            --results-directory "${{ runner.temp }}/ysql-tests"
+          python3 scripts/tests/require-executed-tests.py "${{ runner.temp }}/ysql-tests/ysql.trx"
       - name: Capture database diagnostics on failure
         if: failure()
         shell: bash
@@ -367,8 +392,8 @@ jobs:
 
   publish-lab-images:
     name: 04 | GHCR release - ${{ matrix.name }}
-    needs: [changes, k3s-manifests, dotnet-build, frontend, yugabyte-migrations]
-    if: always() && needs.changes.result == 'success' && needs.k3s-manifests.result == 'success' && (needs.dotnet-build.result == 'success' || needs.dotnet-build.result == 'skipped') && needs.frontend.result == 'success' && needs.yugabyte-migrations.result == 'success' && needs.changes.outputs.count != '0' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
+    needs: [changes, k3s-manifests, dotnet-build, frontend, runtime-tests, yugabyte-migrations]
+    if: always() && needs.changes.result == 'success' && needs.k3s-manifests.result == 'success' && (needs.dotnet-build.result == 'success' || needs.dotnet-build.result == 'skipped') && needs.frontend.result == 'success' && (needs.runtime-tests.result == 'success' || needs.runtime-tests.result == 'skipped') && needs.yugabyte-migrations.result == 'success' && needs.changes.outputs.count != '0' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:

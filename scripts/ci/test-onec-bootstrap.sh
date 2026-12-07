@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BOOTSTRAP="$ROOT/services/execution/runners/onec-runner/bootstrap.sh"
-td="$(mktemp -d /tmp/taskforge-onec-bootstrap.XXXXXX)"
+td="$(mktemp -d "${TMPDIR:-/tmp}/taskforge-onec-bootstrap.XXXXXX")"
 trap 'rm -rf "$td"' EXIT
 mkdir -p "$td/bin" "$td/platform" "$td/runtime" "$td/cache" "$td/source"
 

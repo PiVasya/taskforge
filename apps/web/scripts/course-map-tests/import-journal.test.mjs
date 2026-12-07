@@ -155,11 +155,3 @@ test('saved graph diff remains available without a browser preview',()=>{
   const diff={previousVersion:7,savedVersion:8,nodes:{added:['n1'],removed:['n2'],changed:['n3']},edges:{added:['e1'],removed:['e2'],changed:[]}};
   assert.deepEqual(helpers.buildTaskGraphAudit({audit:{mapDiff:diff}}).mapDiff,diff);
 });
-
-test('documentation and application explain identical operation semantics',async()=>{
-  const fs=await import('node:fs/promises');
-  const guide=JSON.parse(await fs.readFile(new URL('../../../../docs/import-export/expected-behavior.json',import.meta.url),'utf8'));
-  const model=await loadSourceModule(new URL('../../src/features/course-assignments/courseTaskGraphJson.js',import.meta.url));
-  assert.deepEqual(model.TASK_GRAPH_BEHAVIOR_GUIDE,guide.rules);
-  for(const key of ['operationIdentity','resume','mapConflict','audit','stop']) assert.ok(guide.rules[key]);
-});

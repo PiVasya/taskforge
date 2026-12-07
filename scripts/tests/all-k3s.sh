@@ -1,47 +1,38 @@
 #!/usr/bin/env bash
-# Full CI-equivalent disposable K3s CORE source and YSQL gate, not a live K3s install.
+# Full source + disposable integration suite. No existing K3s deployment is used.
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
-
-bash scripts/tests/fast-k3s.sh
-bash scripts/tests/frontend.sh
-
-if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-  echo 'ERROR: a working Docker daemon is required for the disposable YugabyteDB gate.' >&2
-  exit 2
-fi
-
-# Use only a dedicated disposable CI container, never the existing K3s DB/PVC.
-export ASPNETCORE_ENVIRONMENT=Development
-export Cluster__MultiNode=true
-export Database__RequireYugabyte=true
-export Database__MigrationJobOnly=true
-export Database__MigrateOnStartup=true
-export Database__EnsureCreated=false
-export Seed__InitialCatalog=false
-export Jwt__Key='taskforge-k3s-local-smoke-test-key-never-for-production'
-export Jwt__SigningKey="$Jwt__Key"
-export Jwt__Issuer=TaskForgeK3sLab
-export Jwt__Audience=TaskForgeK3sLab
-export InternalApi__Key='taskforge-k3s-smoke-test-internal-key-never-for-production'
-
-cleanup_ci_db() {
-  local rc=$?
-  trap - EXIT
-  if ! bash scripts/ci/yugabyte-smoke.sh cleanup; then
-    printf 'ERROR: could not safely clean up owned lab database container.\n' >&2
-    exit 1
+failures=()
+run_suite() {
+  local name="$1"
+  shift
+  printf '\n========== FULL: %s ==========\n' "$name"
+  # Child scripts keep their own errexit; independent gates still execute after a failure.
+  if "$@"; then
+    printf 'PASS: %s\n' "$name"
+  else
+    local result=$?
+    failures+=("$name (exit $result)")
+    printf 'FAIL/BLOCKED: %s (exit %d)\n' "$name" "$result" >&2
   fi
-  exit "$rc"
 }
-# Install cleanup only after a successful start: a refused pre-existing
-# disposable container must not be deleted by our error-handling trap.
-bash scripts/ci/yugabyte-smoke.sh start
-trap cleanup_ci_db EXIT
-bash scripts/ci/yugabyte-smoke.sh create
-bash scripts/ci/yugabyte-smoke.sh migrate
-bash scripts/ci/yugabyte-smoke.sh verify
+run_suite 'Repository, all .NET APIs/workers, migrations, frontend models, SQL' bash scripts/tests/fast-k3s.sh --tooling
+run_suite 'React interactions and production bundle' bash scripts/tests/frontend.sh --after-fast
+run_suite 'Runner/analyzer and plugin behavior' bash scripts/tests/sandbox.sh
+run_suite 'Content/media contracts' npm --prefix apps/web run check:content
+run_suite 'Task graph repair behavior' python3 -m unittest discover -s tools/task-graph/tests -v
+run_suite 'Minecraft model geometry' python3 -m unittest discover -s tools/minecraft-mob-renderer -p 'test_*.py' -v
+run_suite 'Real Redis atomic sessions and interactive leases' bash scripts/tests/redis.sh
+run_suite 'Real Nginx routing and streaming' env TF_GATEWAY_TEST_DOCKER=1 python3 scripts/ci/test-local-gateway.py
+run_suite 'Real SeaweedFS S3 access and persistence (disposable GitHub Actions runner required)' bash scripts/ci/seaweedfs-smoke.sh
+run_suite 'Real PostgreSQL/MySQL/RabbitMQ execution' bash scripts/sql/test-engines.sh
+run_suite 'Real YugabyteDB migrations and advisory locks' bash scripts/tests/integration-k3s.sh
 
-printf '\nPASS: full local core K3s source, frontend and disposable YugabyteDB smoke gates.\n'
-printf 'Live K3s deploy, end-to-end assignment submission and optional services are still separate.\n'
+if (( ${#failures[@]} )); then
+  printf '\nFULL SUITE INCOMPLETE: %d failed or blocked gate(s)\n' "${#failures[@]}" >&2
+  printf '  %s\n' "${failures[@]}" >&2
+  exit 1
+fi
+echo 'PASS: all source and disposable integration gates.'
+echo 'Live K3s end-to-end submissions, failover and backup/restore drills remain separate.'

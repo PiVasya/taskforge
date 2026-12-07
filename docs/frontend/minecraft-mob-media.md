@@ -49,7 +49,7 @@ checks the real WebP container; React tests cover stable URLs and error handling
 
 ```sh
 cd apps/web
-node --test scripts/updates-tests/*.test.mjs
+npm run check:content
 CI=true npm test -- --watchAll=false --runInBand --runTestsByPath src/components/ChangelogShowcase.test.jsx
 ```
 

@@ -15,7 +15,7 @@ def check():
     assert set(branches) == {'cluster-v2','k3s-*','k3s/**'}, f'Unexpected push targets: {branches}'
     assert 'develop' not in branches and 'main' not in branches
     job_guards = re.findall(r'^    if: (.+)$', text, flags=re.M)
-    assert len(job_guards) == 6, f'Expected six guarded jobs, found {len(job_guards)}'
+    assert len(job_guards) == 7, f'Expected seven guarded jobs, found {len(job_guards)}'
     for guard in job_guards:
         assert "github.ref == 'refs/heads/cluster-v2'" in guard, guard
         assert "startsWith(github.ref, 'refs/heads/k3s-')" in guard, guard
@@ -38,28 +38,37 @@ def check():
     ]:
         assert (ROOT/name).is_file(), f'Missing K3s/YSQL source: {name}'
     # The GitHub graph is an explicit release gate, not a collection of independent builds.
-    release_gate = 'needs: [changes, k3s-manifests, dotnet-build, frontend, yugabyte-migrations]'
-    assert release_gate in text, 'Image publication must depend on source, APIs, React and YSQL gates'
+    release_gate = 'needs: [changes, k3s-manifests, dotnet-build, frontend, runtime-tests, yugabyte-migrations]'
+    assert release_gate in text, 'Image publication must depend on source, APIs, React, SQL/runners and YSQL gates'
     for stage in ('start', 'create', 'migrate', 'verify', 'diagnose', 'cleanup'):
         assert f'bash scripts/ci/yugabyte-smoke.sh {stage}' in text, f'Missing YSQL stage: {stage}'
     assert 'name: Upload YugabyteDB diagnostics' in text
     assert 'name: Destroy disposable database\n        if: always()' in text
     assert 'name: Capture database diagnostics on failure\n        if: failure()' in text
-    assert 'python3 scripts/ci/test-yugabyte-smoke.py' in text
-    assert text.count('runs-on: ubuntu-24.04') == 6, 'All CI runners must use a pinned Ubuntu image'
+    assert text.count('runs-on: ubuntu-24.04') == 7, 'All CI runners must use a pinned Ubuntu image'
     assert 'actions/checkout@v4' not in text and 'actions/setup-dotnet@v4' not in text
     assert 'ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/' in text
     assert 'git diff --name-only "$baseline" "$GITHUB_SHA"' in text, 'Image selection must use last successful workflow run'
     assert 'git cat-file -e "$baseline:scripts/ci/k3s-image-impact.py"' in text, 'First complete image release must bootstrap all images once'
-    assert 'python3 scripts/ci/test-k3s-image-impact.py' in text, 'Changed-image regression tests must run in CI'
-    assert 'python3 scripts/ci/test-k3s-docker-context.py' in text, 'Every .NET Docker context must be regression-tested'
+    assert 'bash scripts/tests/repository-k3s.sh' in text, 'Shared repository gate is missing'
+    assert 'bash scripts/tests/repository-k3s.sh --tooling' in text, 'Tooling changes must exercise the safety regression suite'
+    assert 'tooling_changed: ${{ steps.impact.outputs.tooling_changed }}' in text
+    assert 'needs.changes.outputs.tooling_changed' in text
+    gate = (ROOT / 'scripts/tests/repository-k3s.sh').read_text(encoding='utf-8')
+    for check_name in ('test-yugabyte-smoke', 'test-k3s-image-impact', 'test-k3s-docker-context',
+                       'test-fedora-installer', 'test-retire-language-workloads'):
+        assert check_name in gate, f'Missing tooling safety regression: {check_name}'
     assert 'python3 scripts/ci/check-ef-migrations.py --targets all' in text, 'All DbContext migrations must be covered'
     assert 'dotnet_matrix: ${{ steps.impact.outputs.dotnet_matrix }}' in text, 'Affected .NET jobs must follow the image matrix'
     assert 'matrix: ${{ fromJson(needs.changes.outputs.matrix) }}' in text, 'Build only affected OCI images'
     assert "needs.changes.outputs.count != '0'" in text, 'No image changes must skip Docker builds'
     assert '${{ matrix.name }}:${{ steps.owner.outputs.branch_tag }}' in text, 'Unchanged images need stable branch tags'
     assert 'docker-build-smoke:' not in text, 'Do not build every changed image twice'
-    print('PASS: branch triggers, six CI jobs, incremental GHCR release, YSQL lifecycle and failure artifacts')
+    assert 'npm run test:ui:coverage' in text, 'React interactions must run before release'
+    assert 'bash scripts/check-sql-go.sh' in text and 'bash scripts/tests/sandbox.sh' in text
+    assert 'bash scripts/sql/test-engines.sh' in text, 'Real SQL/RabbitMQ integration must gate release'
+    assert 'scripts/tests/require-executed-tests.py' in text, 'Required YSQL integration must not silently skip'
+    print('PASS: branch triggers, seven CI jobs, incremental release, runtime/YSQL gates and reports')
 
 if __name__ == '__main__':
     try: check()

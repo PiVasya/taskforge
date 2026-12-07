@@ -6,12 +6,16 @@
   "scripts": {
     "prestart": "node scripts/check-architecture.js && node scripts/copy-monaco.js",
     "start": "react-scripts start",
-    "prebuild": "node --test scripts/bgfx-tests/*.test.mjs && node --test scripts/auth-tests/*.test.mjs && node --test scripts/quiz-tests/*.test.mjs && node --test scripts/image-package-tests/*.test.mjs && node scripts/check-architecture.js && node --test scripts/cluster-tests/*.test.mjs && node --test scripts/updates-tests/*.test.mjs && node scripts/copy-monaco.js",
+    "prebuild": "node scripts/check-architecture.js && node scripts/copy-monaco.js",
     "build": "react-scripts build --profile",
     "test": "react-scripts test --env=jsdom",
     "eject": "react-scripts eject",
     "test:cluster": "node --test scripts/cluster-tests/*.test.mjs",
-    "test:auth": "node --test scripts/auth-tests/*.test.mjs"
+    "test:auth": "node --test scripts/auth-tests/*.test.mjs",
+    "test:behavior": "node --test scripts/*-tests/*.test.mjs",
+    "check:content": "node --test scripts/content-checks/*.test.mjs",
+    "test:ui": "react-scripts test --env=jsdom --watchAll=false --runInBand",
+    "test:ui:coverage": "npm run test:ui -- --coverage --coverageDirectory=coverage/ui"
   },
   "dependencies": {
     "@floating-ui/dom": "^1.7.4",
@@ -48,6 +52,9 @@
     "recharts": "^2.15.3"
   },
   "devDependencies": {
+    "@testing-library/jest-dom": "6.9.1",
+    "@testing-library/react": "16.3.3",
+    "@testing-library/user-event": "14.6.14",
     "autoprefixer": "^10.4.21",
     "eslint": "^8.57.1",
     "eslint-plugin-react-hooks": "^4.6.0",
@@ -64,6 +71,25 @@
       "last 1 chrome version",
       "last 1 firefox version",
       "last 1 safari version"
+    ]
+  },
+  "jest": {
+    "transformIgnorePatterns": [
+      "[/\\\\]node_modules[/\\\\](?!axios[/\\\\]).+\\.(js|jsx|mjs|cjs|ts|tsx)$",
+      "^.+\\.module\\.(css|sass|scss)$"
+    ],
+    "collectCoverageFrom": [
+      "src/**/*.{js,jsx,mjs}",
+      "!src/**/*.test.*",
+      "!src/**/__tests__/**",
+      "!src/test-support/**",
+      "!src/setupTests.js"
+    ],
+    "coverageReporters": [
+      "text-summary",
+      "json-summary",
+      "lcov",
+      "cobertura"
     ]
   }
 }

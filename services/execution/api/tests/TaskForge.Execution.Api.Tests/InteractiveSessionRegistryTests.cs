@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using TaskForge.Execution.Api.Services.Interactive;
+using TaskForge.Testing;
 using Xunit;
 
 namespace TaskForge.Execution.Api.Tests;
@@ -68,16 +69,62 @@ public sealed class InteractiveSessionRegistryTests
     }
 }
 
-// The main CI exercises the in-memory and fail-closed paths. To run the optional
-// real-Redis cross-replica test, set TASKFORGE_TEST_REDIS to a disposable Redis 7+
-// endpoint; no Docker or special test names are required.
+// The Redis gate runs against a disposable store. Without its endpoint xUnit
+// reports a skip rather than recording an unexecuted integration as a pass.
 public sealed class InteractiveSessionRedisIntegrationTests
 {
-    [Fact]
+    [RedisFact]
+    [Trait("Category", "Redis")]
+    public async Task CompetingReplicasCannotExceedTheUserLimitOrConsumeATicketTwice()
+    {
+        var connection = RedisFactAttribute.ConnectionString();
+        using var redis1 = await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(connection);
+        using var redis2 = await StackExchange.Redis.ConnectionMultiplexer.ConnectAsync(connection);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Cluster:MultiNode"] = "true",
+            ["InteractiveSessions:Store"] = "redis"
+        }).Build();
+        var replicas = new[] { new InteractiveSessionRegistry(config, redis1), new InteractiveSessionRegistry(config, redis2) };
+        var user = Guid.NewGuid();
+        using var doc = JsonDocument.Parse("{}");
+        var createStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var creations = replicas.Select(async replica =>
+        {
+            await createStart.Task;
+            return replica.TryCreate(user, false, "csharp", "csharp-runner", "Console.WriteLine(42);",
+                80, 24, 120_000, 256, doc.RootElement);
+        }).ToArray();
+        createStart.SetResult();
+        try
+        {
+            var results = await Task.WhenAll(creations);
+            var winner = Assert.Single(results, result => result.HasValue)
+                ?? throw new Xunit.Sdk.XunitException("One replica must create the user's session.");
+            var activateStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var activations = replicas.Select(async replica =>
+            {
+                await activateStart.Task;
+                return replica.TryActivate(winner.Payload.Id, winner.Ticket, out _, user);
+            }).ToArray();
+            activateStart.SetResult();
+
+            Assert.Single(await Task.WhenAll(activations), accepted => accepted);
+        }
+        finally
+        {
+            // Also clean up successful creations if another replica failed or a
+            // regression allowed two winners; never flush unrelated test keys.
+            foreach (var creation in creations.Where(task => task.IsCompletedSuccessfully))
+                if (await creation is { } result) replicas[0].Release(result.Payload.Id);
+        }
+    }
+
+    [RedisFact]
+    [Trait("Category", "Redis")]
     public void TicketsAndPerUserLimitsAreSharedAcrossInstances()
     {
-        var connection = Environment.GetEnvironmentVariable("TASKFORGE_TEST_REDIS");
-        if (string.IsNullOrWhiteSpace(connection)) return;
+        var connection = RedisFactAttribute.ConnectionString();
 
         using var multiplexer = StackExchange.Redis.ConnectionMultiplexer.Connect(connection);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -105,7 +152,16 @@ public sealed class InteractiveSessionRedisIntegrationTests
         {
             api1.Release(original.Value.Payload.Id);
         }
-        Assert.NotNull(api2.TryCreate(user, false, "csharp", "csharp-runner", "Console.WriteLine(1);",
-            80, 24, 120_000, 256, doc.RootElement));
+        var replacement = api2.TryCreate(user, false, "csharp", "csharp-runner", "Console.WriteLine(1);",
+            80, 24, 120_000, 256, doc.RootElement);
+        Assert.NotNull(replacement);
+        try
+        {
+            Assert.True(api1.TryActivate(replacement.Value.Payload.Id, replacement.Value.Ticket, out _, user));
+        }
+        finally
+        {
+            api2.Release(replacement.Value.Payload.Id);
+        }
     }
 }

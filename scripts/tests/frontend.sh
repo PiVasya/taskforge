@@ -2,6 +2,11 @@
 set -Eeuo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT/apps/web"
+case "${1:-}" in
+  ''|--after-fast) ;;
+  *) echo "Usage: $0 [--after-fast]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then echo "Usage: $0 [--after-fast]" >&2; exit 2; fi
 
 for tool in node npm; do
   if ! command -v "$tool" >/dev/null 2>&1; then
@@ -21,26 +26,17 @@ else
   done
 fi
 
-printf '\n========== FRONTEND ARCHITECTURE ==========\n'
-node scripts/check-architecture.js
-
-printf '\n========== FRONTEND MODEL TESTS ==========\n'
-node --test scripts/auth-tests/*.test.mjs
-node --test scripts/sql-tests/*.test.mjs
-node --test scripts/quiz-tests/*.test.mjs
-node --test scripts/image-package-tests/*.test.mjs
-node --test scripts/agent-tests/*.test.mjs
-node --test scripts/shortcuts-tests/*.test.mjs
-node --test scripts/ai-account-tests/*.test.mjs
-node --test scripts/admin-solutions-tests/*.test.mjs
-node --test scripts/leaderboard-tests/*.test.mjs
-node --test scripts/landing-tests/*.test.mjs
-node --test scripts/frontend-diagnostics-tests/*.test.mjs
-node --test scripts/course-map-tests/*.test.mjs
-node --test scripts/cluster-tests/*.test.mjs
+if [[ "${1:-}" != '--after-fast' ]]; then
+  printf '\n========== FRONTEND BEHAVIOR ==========\n'
+  npm run test:behavior
+fi
 
 printf '\n========== FRONTEND JEST TESTS ==========\n'
-CI=true npm test -- --watchAll=false --runInBand
+if [[ "${TASKFORGE_COVERAGE:-0}" == 1 ]]; then
+  CI=true npm run test:ui:coverage
+else
+  CI=true npm run test:ui
+fi
 
 printf '\n========== FRONTEND PRODUCTION BUILD ==========\n'
 CI=true npm run build

@@ -107,7 +107,6 @@ Model regression suite:
 
 ```bash
 node --test apps/web/scripts/sql-tests/*.test.mjs \
-  apps/web/scripts/agent-tests/*.test.mjs \
   apps/web/scripts/admin-solutions-tests/*.test.mjs \
   apps/web/scripts/landing-tests/*.test.mjs \
   apps/web/scripts/frontend-diagnostics-tests/*.test.mjs \

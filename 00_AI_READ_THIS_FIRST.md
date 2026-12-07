@@ -87,10 +87,17 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
 - Behavior tests must exercise production implementation, not grep specific
   method names. Structural checks are allowed for ownership, Docker, workflow
   and migration boundaries; they are not evidence of runtime correctness.
-- `scripts/tests/repository.sh` checks source/CI architecture and mocks;
-  `scripts/tests/fast.sh` adds .NET, frontend and Go;
-  `scripts/tests/all.sh` adds disposable YugabyteDB. A successful mock test
-  does **not** prove real YSQL or K3s end-to-end behavior.
+- `scripts/tests/repository.sh` checks source/CI architecture and generated manifests;
+  `--tooling` adds regression tests for deployment and migration utilities.
+  `scripts/tests/fast.sh` adds actual EF model drift, all .NET services, frontend models and Go;
+  `scripts/tests/all.sh` adds React interactions/build, runner/analyzer tests and
+  disposable Redis, YugabyteDB, SQL-provider, Nginx and S3 integrations. The S3
+  smoke retains its disposable GitHub Actions runner restriction; a local full
+  run reports that gate as blocked. Missing
+  infrastructure is not a successful test; optional integrations explicitly skip,
+  and required integration gates reject empty/skipped runs. A successful mock test
+  does **not** prove real YSQL or K3s end-to-end behavior. Coverage is diagnostic,
+  not a substitute for assertions or an arbitrary global release percentage.
 - Keep source security checks and real integration tests where applicable.
   The `core` K3s profile does not deploy language runner containers; their
   sandbox security must be verified separately before enabling them. The `all-api`

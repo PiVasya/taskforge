@@ -40,6 +40,27 @@ class AllDotnetDockerContextTests(unittest.TestCase):
                 self.assertIn(Path('services') / Path(path).parts[1] / 'api' /
                               next((ROOT / path).parent.glob('*.csproj')).name, copied)
 
+    def test_local_build_outputs_do_not_become_container_source_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for relative in (
+                'service/Program.cs',
+                'service/Domain/Account.cs',
+                'service/obj/Generated.cs',
+                'service/bin/Debug/Generated.cs',
+                'service/node_modules/package/Generated.cs',
+            ):
+                file = root / relative
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text('// fixture\n', encoding='utf-8')
+            dockerfile = root / 'Dockerfile'
+            dockerfile.write_text(
+                'FROM dotnet-sdk\nWORKDIR /src\nCOPY service service\n'
+                'RUN dotnet publish service/Example.csproj\n', encoding='utf-8')
+            self.assertEqual(checker.published_sources(dockerfile, root), {
+                Path('service/Program.cs'), Path('service/Domain/Account.cs'),
+            })
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

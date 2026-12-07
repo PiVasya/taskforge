@@ -7,6 +7,7 @@ using TaskForge.Identity.Api.Domain;
 using TaskForge.Identity.Api.Services.Access;
 using TaskForge.Identity.Api.Services.Common;
 using TaskForge.Identity.Api.Services.Security;
+using TaskForge.Testing;
 using Xunit;
 
 namespace TaskForge.Identity.Api.Tests;
@@ -48,15 +49,11 @@ public sealed class AuthSessionRegistryTests
         Assert.Equal(503, await AccessAsync(services, creds.Access));
     }
 
-    [Fact]
+    [RedisFact]
+    [Trait("Category", "Redis")]
     public async Task RedisRotationAndRevocationAreAtomicAndApplyAcrossRequests()
     {
-        var connection = Environment.GetEnvironmentVariable("TASKFORGE_TEST_REDIS");
-        if (string.IsNullOrWhiteSpace(connection))
-        {
-            Assert.False(Environment.GetEnvironmentVariable("CI") == "true", "CI must supply disposable Redis");
-            return;
-        }
+        var connection = RedisFactAttribute.ConnectionString();
         using var redis = await ConnectionMultiplexer.ConnectAsync(connection);
         var db = redis.GetDatabase();
         var cfg = Config();

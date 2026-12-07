@@ -89,6 +89,7 @@ public static class TaskForgeRequestSecurity
                 return;
             }
 
+            bool accountBlocked;
             try
             {
                 if (!await HasActiveSessionAsync(context, principal))
@@ -96,6 +97,8 @@ public static class TaskForgeRequestSecurity
                     await WriteProblem(context, StatusCodes.Status401Unauthorized, "Сессия отозвана или истекла. Войдите заново.", "AUTH_REQUIRED");
                     return;
                 }
+                var accountId = UserIdFromPrincipal(principal);
+                accountBlocked = accountId.HasValue && await IsAccountBlockedAsync(context, accountId.Value);
             }
             catch (Exception ex) when (ex is StackExchange.Redis.RedisException or InvalidOperationException)
             {
@@ -127,8 +130,7 @@ public static class TaskForgeRequestSecurity
                 return;
             }
 
-            var accountId = UserIdFromPrincipal(principal);
-            if (accountId.HasValue && await IsAccountBlockedAsync(context, accountId.Value))
+            if (accountBlocked)
             {
                 await WriteProblem(context, StatusCodes.Status423Locked,
                     "Аккаунт заблокирован или больше недоступен.",
@@ -327,28 +329,13 @@ public static class TaskForgeRequestSecurity
         return Guid.TryParse(raw, out var id) ? id : null;
     }
 
-    private static async Task<bool> IsAccountBlockedAsync(HttpContext context, Guid userId)
+    private static Task<bool> IsAccountBlockedAsync(HttpContext context, Guid userId)
     {
-        try
-        {
-            var redis = context.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>();
-            if (redis != null)
-            {
-                return await redis.GetDatabase().KeyExistsAsync($"tf:auth:blocked:{userId:N}");
-            }
-
-            // Development fallback when Redis is intentionally disabled. In production the
-            // raw Redis key is shared by every service and invalidates already issued JWTs.
-            var cache = context.RequestServices.GetService<Microsoft.Extensions.Caching.Distributed.IDistributedCache>();
-            if (cache == null) return false;
-            var value = await cache.GetAsync($"tf:auth:blocked:{userId:N}", context.RequestAborted);
-            return value is { Length: > 0 };
-        }
-        catch
-        {
-            // Authorization remains available during a cache outage; login/refresh still checks the identity database.
-            return false;
-        }
+        // Account status is part of authentication, just like the positive session
+        // registry. An unavailable store must never authorize an existing token.
+        var redis = context.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>()
+            ?? throw new InvalidOperationException("Account status requires Redis.");
+        return redis.GetDatabase().KeyExistsAsync($"tf:auth:blocked:{userId:N}");
     }
 
     private static bool IsInternalRequest(HttpContext context, IConfiguration config)

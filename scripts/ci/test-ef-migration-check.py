@@ -17,10 +17,8 @@ spec.loader.exec_module(module)
 
 targets = module.load_targets()
 assert len(targets) == 11, len(targets)
-assert targets[0].alias == "identity"
-assert targets[0].context == "IdentityDbContext"
-assert targets[-1].alias == "observability"
-assert targets[-1].context == "ObservabilityDbContext"
+assert {t.alias: t.context for t in targets}["identity"] == "IdentityDbContext"
+assert {t.alias: t.context for t in targets}["observability"] == "ObservabilityDbContext"
 assert len({target.alias for target in targets}) == len(targets)
 assert len({target.context for target in targets}) == len(targets)
 
@@ -44,19 +42,11 @@ negative = [
 for sample in negative:
     assert not module.pending_from_output(sample), sample
 
-source = MODULE_PATH.read_text(encoding="utf-8")
-assert "migrations has-pending-model-changes" in source
-assert "migrations add" not in source
-assert "database update" not in source
-assert 'GENERATOR = ROOT / "scripts/generate-migrations.sh"' in source
-
-print("ef migration drift checker invariants ok")
+print('EF target selection and drift output checks passed')
 
 # Regression: an incomplete ModelSnapshot must never be treated as a reason
 # to scaffold an identical table migration (incident 2026-10-24).
 import tempfile
-import textwrap
-import importlib.util
 
 history_path = ROOT / "scripts/ci/check-ef-migration-history.py"
 history_spec = importlib.util.spec_from_file_location("tf_ef_history_check", history_path)
@@ -98,7 +88,3 @@ migrationBuilder.CreateTable(name: "RatingAcceptedActivities");
     assert not history.inspect_migrations(folder)
 
 print("ef migration history guard regression tests ok")
-
-for generator_name in ("generate-migrations.sh",):
-    generator_source = (ROOT / "scripts" / generator_name).read_text()
-    assert generator_source.count("check-ef-migration-history.py") == 2, generator_name

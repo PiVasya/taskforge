@@ -12,7 +12,17 @@ printf 'Go: '; go version
 pkg-config --modversion libpq libmariadb sqlite3
 [ -z "$(gofmt -l cmd internal)" ] || { echo 'Go files require gofmt.' >&2; exit 1; }
 go vet ./...
-SQL_RUN_LOAD_TESTS=1 go test -race -count=1 -v ./...
+coverage_args=()
+if [[ "${TASKFORGE_COVERAGE:-0}" == 1 ]]; then
+  results="$ROOT/artifacts/coverage/go/sql-worker"
+  mkdir -p "$results"
+  coverage_args=(-covermode=atomic -coverprofile="$results/coverage.out")
+fi
+SQL_RUN_LOAD_TESTS=1 go test -race -count=1 -v "${coverage_args[@]}" ./...
+if [[ "${TASKFORGE_COVERAGE:-0}" == 1 ]]; then
+  go tool cover -func="$results/coverage.out" > "$results/summary.txt"
+  go tool cover -html="$results/coverage.out" -o "$results/index.html"
+fi
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 go build -trimpath -buildvcs=false -ldflags='-s -w' -o "$TMP/sql-worker" ./cmd/sql-worker
 "$TMP/sql-worker" version

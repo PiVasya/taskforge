@@ -8,6 +8,7 @@ It intentionally rejects unfamiliar Docker COPY syntax instead of silently skipp
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 import shlex
 import sys
@@ -16,14 +17,14 @@ from xml.etree import ElementTree as ET
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def load_images():
+def load_images(root: Path = ROOT):
     script = ROOT / 'scripts/ci/k3s-image-impact.py'
     spec = importlib.util.spec_from_file_location('taskforge_k3s_image_impact', script)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    module.validate(ROOT)
+    module.validate(root)
     return module.IMAGES
 
 
@@ -65,18 +66,22 @@ def published_sources(dockerfile: Path, context: Path) -> set[Path]:
                 destination = destination / source.name
             copies.add(destination)
         else:
-            for file in source.rglob('*'):
-                if file.is_file() and not {'bin', 'obj', '.git', 'node_modules'} & set(file.parts):
+            for directory, children, files in os.walk(source):
+                children[:] = [name for name in children if name not in {
+                    'bin', 'obj', '.git', 'node_modules', 'TestResults', 'coverage',
+                }]
+                for name in files:
+                    file = Path(directory) / name
                     copies.add(destination / file.relative_to(source))
     if not found_publish or workdir != '/src':
         raise AssertionError(f'Unexpected .NET build stage in {dockerfile}: publish={found_publish}, WORKDIR={workdir}')
     return copies
 
 
-def project_specs(images):
+def project_specs(images, root: Path = ROOT):
     result = []
     for image in images:
-        dockerfile = ROOT / image.file
+        dockerfile = root / image.file
         if 'RUN dotnet publish ' not in dockerfile.read_text(encoding='utf-8'):
             continue
         csprojs = sorted(dockerfile.parent.glob('*.csproj'))
@@ -87,8 +92,8 @@ def project_specs(images):
 
 
 def check(root: Path = ROOT):
-    images = load_images()
-    specs = project_specs(images)
+    images = load_images(root)
+    specs = project_specs(images, root)
     if len(specs) != 16:
         raise AssertionError(f'Missing .NET coverage: only {len(specs)} / {len(images)} images inspected')
     for image, proj_path in specs:
