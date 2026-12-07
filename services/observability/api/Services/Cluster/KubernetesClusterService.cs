@@ -1,0 +1,255 @@
+using System.IO.Compression;
+using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+
+namespace TaskForge.Observability.Api.Services.Cluster;
+
+// Read-only Kubernetes API client. No host mounts, exec, secret listing, Docker
+// socket or user-supplied URLs. The projected service account is scoped to the lab.
+internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger)
+{
+    internal const string ClientName = "taskforge-kubernetes-readonly";
+    internal const string CredentialDirectory = "/var/run/secrets/taskforge-kube-api";
+    internal const string AppNamespace = "taskforge-k3s-lab";
+    internal const string DbNamespace = "taskforge-k3s-lab-db";
+    private static readonly string[] Namespaces = [AppNamespace, DbNamespace];
+    internal const int PerLogBytes = 2 * 1024 * 1024;
+    internal const int TotalLogBytes = 256 * 1024 * 1024;
+    private readonly SemaphoreSlim _archiveGate = new(1, 1);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    internal static HttpClientHandler CreateHandler() => new()
+    {
+        AllowAutoRedirect = false,
+        UseProxy = false,
+        ServerCertificateCustomValidationCallback = (_, certificate, peerChain, errors) =>
+        {
+            // Honor hostname validation, replacing only the trust roots with the
+            // actual Kubernetes CA. Never accept any certificate unconditionally.
+            if (certificate == null || (errors & (SslPolicyErrors.RemoteCertificateNameMismatch | SslPolicyErrors.RemoteCertificateNotAvailable)) != 0)
+                return false;
+            using var chain = new X509Chain();
+            var roots = new X509Certificate2Collection();
+            try
+            {
+                roots.ImportFromPemFile(Path.Combine(CredentialDirectory, "ca.crt"));
+                chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+                chain.ChainPolicy.CustomTrustStore.AddRange(roots);
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                chain.ChainPolicy.DisableCertificateDownloads = true;
+                if (peerChain != null)
+                    foreach (var element in peerChain.ChainElements.Cast<X509ChainElement>().Skip(1))
+                        chain.ChainPolicy.ExtraStore.Add(element.Certificate);
+                return chain.Build(certificate);
+            }
+            finally { foreach (var root in roots) root.Dispose(); }
+        }
+    };
+
+    internal sealed record Container(string Name, string Image, bool Ready, int Restarts, string State, string? Reason, bool Init);
+    internal sealed record Pod(string Namespace, string Name, string? NodeName, string Phase, bool Ready, string? OwnerKind, string? OwnerName,
+        string? CreatedAt, string? DeletionTimestamp, Container[] Containers);
+    internal sealed record Node(string Id, bool Ready, string? KubeletVersion, string? OsImage, string? Architecture, string? CpuCapacity,
+        string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings);
+    internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available);
+    internal sealed record Event(string Namespace, string? Type, string? Reason, string? Object, string? Message, string? At, int Count);
+    internal sealed record Snapshot(string Mode, DateTimeOffset GeneratedAt, Node[] Nodes, Pod[] Pods, Workload[] Workloads, Event[] Events);
+    internal sealed record LogResult(string Path, string Status, int Bytes, bool MayBeTruncated);
+
+    internal async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct)
+    {
+        var nodeTask = ListAsync("api/v1/nodes", ct);
+        var podsTask = ReadNamespacesAsync("api/v1", "pods", ct);
+        var deploymentTask = ReadNamespacesAsync("apis/apps/v1", "deployments", ct);
+        var statefulTask = ReadNamespacesAsync("apis/apps/v1", "statefulsets", ct);
+        var eventTask = ReadNamespacesAsync("api/v1", "events", ct);
+        await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, eventTask);
+        return new Snapshot("kubernetes", DateTimeOffset.UtcNow,
+            (await nodeTask).Select(ParseNode).OrderBy(n => n.Id).ToArray(),
+            (await podsTask).Select(ParsePod).OrderBy(p => p.Namespace).ThenBy(p => p.Name).ToArray(),
+            (await deploymentTask).Select(x => ParseWorkload(x, "Deployment"))
+                .Concat((await statefulTask).Select(x => ParseWorkload(x, "StatefulSet")))
+                .OrderBy(x => x.Namespace).ThenBy(x => x.Name).ToArray(),
+            (await eventTask).Select(ParseEvent).OrderByDescending(x => x.At, StringComparer.Ordinal).Take(100).ToArray());
+    }
+
+    private async Task<JsonElement[]> ReadNamespacesAsync(string prefix, string resource, CancellationToken ct)
+    {
+        var pages = await Task.WhenAll(Namespaces.Select(ns => ListAsync($"{prefix}/namespaces/{ns}/{resource}", ct)));
+        return pages.SelectMany(x => x).ToArray();
+    }
+
+    private async Task<JsonElement[]> ListAsync(string path, CancellationToken ct)
+    {
+        var items = new List<JsonElement>();
+        string? next = null;
+        do
+        {
+            using var client = clients.CreateClient(ClientName);
+            using var request = await RequestAsync(path + "?limit=500" + (next == null ? "" : "&continue=" + Uri.EscapeDataString(next)), ct);
+            using var response = await client.SendAsync(request, ct);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+            items.AddRange(Items(document.RootElement, "items").Select(x => x.Clone()));
+            next = Text(Field(document.RootElement, "metadata"), "continue");
+            if (items.Count > 10_000) throw new InvalidOperationException("Kubernetes inventory exceeds the lab limit.");
+        } while (!string.IsNullOrEmpty(next));
+        return items.ToArray();
+    }
+
+    private static async Task<HttpRequestMessage> RequestAsync(string path, CancellationToken ct)
+    {
+        var token = (await File.ReadAllTextAsync(Path.Combine(CredentialDirectory, "token"), ct)).Trim();
+        if (token.Length == 0) throw new InvalidOperationException("Kubernetes service account token is empty.");
+        var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return request;
+    }
+
+    internal async Task<IResult> DownloadLogsAsync(CancellationToken ct)
+    {
+        if (!await _archiveGate.WaitAsync(0, ct))
+            return Results.Conflict(new { code = "KUBERNETES_LOG_EXPORT_BUSY", message = "Архив логов уже собирается." });
+        FileStream? output = null;
+        try
+        {
+            var snapshot = await ReadSnapshotAsync(ct);
+            var path = Path.Combine(Path.GetTempPath(), $"taskforge-k3s-{Guid.NewGuid():N}.zip");
+            var fileOptions = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None, BufferSize = 65536,
+                Options = FileOptions.Asynchronous | FileOptions.DeleteOnClose
+            };
+            if (!OperatingSystem.IsWindows()) fileOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            output = new FileStream(path, fileOptions);
+            var manifest = new List<LogResult>();
+            int remaining = TotalLogBytes;
+            using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                await WriteJsonAsync(zip, "snapshot.json", snapshot, ct);
+                foreach (var pod in snapshot.Pods)
+                    foreach (var container in pod.Containers)
+                        foreach (var previous in container.Restarts > 0 ? new[] { false, true } : new[] { false })
+                        {
+                            var name = $"logs/{Safe(pod.Namespace)}/{Safe(pod.Name)}/{Safe(container.Name)}{(previous ? ".previous" : "")}.log";
+                            if (remaining <= 0)
+                            {
+                                manifest.Add(new LogResult(name, "archive-byte-limit", 0, true));
+                                continue;
+                            }
+                            var result = await AddLogAsync(zip, pod, container, previous, name, Math.Min(remaining, PerLogBytes), ct);
+                            remaining -= result.Bytes;
+                            manifest.Add(result);
+                        }
+                await WriteJsonAsync(zip, "manifest.json", new
+                {
+                    snapshot.GeneratedAt, namespaces = Namespaces, perLogByteLimit = PerLogBytes, totalLogByteLimit = TotalLogBytes,
+                    note = "Current and available previous container stdout/stderr. Includes init containers. No deleted pods, older rotations, host logs, secrets or exec. Each file is bounded; consult status and mayBeTruncated. Kubernetes may already have rotated logs.",
+                    logs = manifest
+                }, ct);
+            }
+            output.Position = 0;
+            var resultFile = Results.File(output, "application/zip", $"taskforge-k3s-logs-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}.zip");
+            output = null; // File result owns and disposes the stream after response.
+            return resultFile;
+        }
+        finally
+        {
+            if (output != null) await output.DisposeAsync();
+            _archiveGate.Release();
+        }
+    }
+
+    private async Task<LogResult> AddLogAsync(ZipArchive zip, Pod pod, Container container, bool previous, string name, int limit, CancellationToken ct)
+    {
+        var bytes = 0;
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(TimeSpan.FromSeconds(15));
+            using var client = clients.CreateClient(ClientName);
+            using var request = await RequestAsync($"api/v1/namespaces/{Uri.EscapeDataString(pod.Namespace)}/pods/{Uri.EscapeDataString(pod.Name)}/log?container={Uri.EscapeDataString(container.Name)}&timestamps=true&limitBytes={limit}&previous={previous.ToString().ToLowerInvariant()}", deadline.Token);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (!response.IsSuccessStatusCode) return new LogResult(name, $"http-{(int)response.StatusCode}", 0, false);
+            await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
+            await using var target = zip.CreateEntry(name, CompressionLevel.Fastest).Open();
+            var buffer = new byte[65536];
+            while (bytes < limit)
+            {
+                var read = await input.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, limit - bytes)), deadline.Token);
+                if (read == 0) break;
+                await target.WriteAsync(buffer.AsMemory(0, read), deadline.Token);
+                bytes += read;
+            }
+            return new LogResult(name, "ok", bytes, bytes >= limit);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or IOException or OperationCanceledException))
+        {
+            logger.LogWarning("Kubernetes log unavailable for {Namespace}/{Pod}/{Container}: {Type}", pod.Namespace, pod.Name, container.Name, ex.GetType().Name);
+            return new LogResult(name, "read-failed", bytes, true);
+        }
+    }
+
+    private static async Task WriteJsonAsync<T>(ZipArchive zip, string name, T value, CancellationToken ct)
+    {
+        await using var stream = zip.CreateEntry(name, CompressionLevel.Fastest).Open();
+        await JsonSerializer.SerializeAsync(stream, value, JsonOptions, ct);
+    }
+    private static string Safe(string name) => string.Concat(name.Select(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' ? c : '_'));
+    private static JsonElement Field(JsonElement x, string name) => x.ValueKind == JsonValueKind.Object && x.TryGetProperty(name, out var value) ? value : default;
+    private static string? Text(JsonElement x, string name) => Field(x, name) is { ValueKind: JsonValueKind.String } y ? y.GetString() : null;
+    private static int Int(JsonElement x, string name, int fallback = 0) => Field(x, name) is { ValueKind: JsonValueKind.Number } y && y.TryGetInt32(out var n) ? n : fallback;
+    private static bool Bool(JsonElement x, string name) => Field(x, name).ValueKind == JsonValueKind.True;
+    private static JsonElement[] Items(JsonElement x, string name) => Field(x, name) is { ValueKind: JsonValueKind.Array } y ? y.EnumerateArray().ToArray() : [];
+    private static bool Condition(JsonElement status, string type) => Items(status, "conditions").Any(x => Text(x, "type") == type && Text(x, "status") == "True");
+
+    internal static Node ParseNode(JsonElement x)
+    {
+        var meta = Field(x, "metadata"); var status = Field(x, "status"); var info = Field(status, "nodeInfo");
+        var capacity = Field(status, "capacity"); var allocatable = Field(status, "allocatable");
+        return new Node(Text(meta, "name") ?? "unknown", Condition(status, "Ready"), Text(info, "kubeletVersion"), Text(info, "osImage"), Text(info, "architecture"),
+            Text(capacity, "cpu"), Text(capacity, "memory"), Text(allocatable, "cpu"), Text(allocatable, "memory"), Text(meta, "creationTimestamp"),
+            Items(status, "conditions").Where(c => Text(c, "type") != "Ready" && Text(c, "status") == "True")
+                .Select(c => Text(c, "type") ?? "Unknown").ToArray());
+    }
+
+    internal static Pod ParsePod(JsonElement x)
+    {
+        var meta = Field(x, "metadata"); var status = Field(x, "status"); var spec = Field(x, "spec");
+        var owners = Items(meta, "ownerReferences"); var owner = owners.FirstOrDefault(o => Bool(o, "controller"));
+        if (owner.ValueKind == JsonValueKind.Undefined) owner = owners.FirstOrDefault();
+        Container[] Containers(string field, string statuses, bool init)
+        {
+            var byName = Items(status, statuses).Where(c => Text(c, "name") != null).ToDictionary(c => Text(c, "name")!);
+            return Items(spec, field).Select(c =>
+            {
+                var name = Text(c, "name") ?? "unknown";
+                var s = byName.GetValueOrDefault(name);
+                var state = Field(s, "state");
+                var phase = new[] { "running", "waiting", "terminated" }.FirstOrDefault(p => Field(state, p).ValueKind == JsonValueKind.Object) ?? "unknown";
+                var reason = Text(Field(state, phase), "reason");
+                return new Container(name, Text(s, "image") ?? Text(c, "image") ?? "", Bool(s, "ready"), Int(s, "restartCount"), phase, reason, init);
+            }).ToArray();
+        }
+        return new Pod(Text(meta, "namespace") ?? "", Text(meta, "name") ?? "unknown", Text(spec, "nodeName"), Text(status, "phase") ?? "Unknown",
+            Condition(status, "Ready"), Text(owner, "kind"), Text(owner, "name"), Text(meta, "creationTimestamp"), Text(meta, "deletionTimestamp"),
+            Containers("containers", "containerStatuses", false).Concat(Containers("initContainers", "initContainerStatuses", true)).ToArray());
+    }
+
+    internal static Workload ParseWorkload(JsonElement x, string kind)
+    {
+        var meta = Field(x, "metadata"); var spec = Field(x, "spec"); var status = Field(x, "status");
+        return new Workload(Text(meta, "namespace") ?? "", kind, Text(meta, "name") ?? "unknown", Int(spec, "replicas", 1), Int(status, "readyReplicas"),
+            Int(status, "availableReplicas", Int(status, "readyReplicas")));
+    }
+
+    internal static Event ParseEvent(JsonElement x)
+    {
+        var meta = Field(x, "metadata"); var obj = Field(x, "involvedObject");
+        return new Event(Text(meta, "namespace") ?? "", Text(x, "type"), Text(x, "reason"), Text(obj, "name"), Text(x, "message"),
+            Text(x, "lastTimestamp") ?? Text(x, "eventTime") ?? Text(meta, "creationTimestamp"), Int(x, "count", 1));
+    }
+}

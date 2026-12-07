@@ -1,0 +1,117 @@
+/* Compact administrative profile. Reuse shared Card, Button, Field and theme
+   variables; all density overrides are local to this feature. */
+.tf-user-profile {
+  --profile-line: color-mix(in srgb, rgb(var(--text)) 17%, rgb(var(--card)));
+  --profile-muted: color-mix(in srgb, rgb(var(--text)) 72%, rgb(var(--card)));
+  --profile-hover: color-mix(in srgb, rgb(var(--accent)) 9%, rgb(var(--card)));
+  --profile-link: color-mix(in srgb, rgb(var(--accent)) 65%, rgb(var(--text)));
+  display: grid; align-content: start; gap: 14px; min-width: 0;
+  width: 100%; max-width: 1280px; margin-inline: auto; padding: 1px 5px 5px 1px;
+  color: rgb(var(--text)); font-size: .875rem;
+}
+.tf-user-profile :is(button, a, summary, input, select, textarea):focus-visible {
+  outline: 2px solid rgb(var(--accent)); outline-offset: 3px;
+}
+.tf-user-profile :is(button, input, select, textarea):disabled { opacity: .58; cursor: not-allowed; }
+.tf-user-profile :is(.btn-primary,.btn-outline,.btn-ghost) { min-width: 0; min-height: 36px; padding: 6px 11px; gap: 6px; font-size: .875rem; line-height: 1.35; white-space: normal; }
+.tf-user-profile .tf-profile-icon-button { width: 37px; padding: 5px; }
+.tf-user-profile :is(.btn-primary,.btn-outline,.btn-ghost) svg { flex: none; }
+.tf-profile-header { display: grid; gap: 8px; min-width: 0; }
+.tf-profile-back { justify-self: start; display: inline-flex; gap: 6px; align-items: center; color: var(--profile-muted); font-weight: 600; }
+.tf-profile-back:hover, .tf-profile-link:hover { color: rgb(var(--text)); text-decoration: underline; }
+.tf-profile-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; }
+.tf-profile-identity { display: grid; gap: 5px; min-width: 0; }
+.tf-profile-identity h1 { margin: 0; display: flex; align-items: center; gap: 9px; font-size: 1.5rem; line-height: 1.25; overflow-wrap: anywhere; }
+.tf-profile-identity h1 svg { flex: none; }
+.tf-profile-identity-meta, .tf-profile-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; min-width: 0; }
+.tf-profile-identity-meta { color: var(--profile-muted); }
+.tf-profile-id { font-size: .75rem; color: var(--profile-muted); overflow-wrap: anywhere; }
+.tf-profile-unsaved { color: var(--profile-link); font-size: .8125rem; }
+.tf-user-profile .tf-profile-overview { padding: 12px 16px; }
+.tf-profile-summary { margin: 0; display: grid; grid-template-columns: repeat(3,minmax(78px,.65fr)) repeat(2,minmax(145px,1.3fr)); gap: 12px 16px; align-items: center; }
+.tf-profile-summary > div { min-width: 0; }
+.tf-profile-summary > div + div { border-left: 1px solid var(--profile-line); padding-left: 14px; }
+.tf-profile-summary dt, .tf-profile-facts dt { font-size: .75rem; color: var(--profile-muted); line-height: 1.35; }
+.tf-profile-summary dd { margin: 3px 0 0; font-size: 1.35rem; font-weight: 750; line-height: 1.2; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tf-profile-summary dd.tf-profile-rating { color: var(--profile-link); }
+.tf-profile-summary .tf-profile-summary-date dd { font-size: .875rem; line-height: 1.35; }
+.tf-profile-tabs, .tf-profile-subtabs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tf-profile-tabs > button { flex: 0 1 auto; }
+.tf-profile-content { display: grid; gap: 12px; min-width: 0; }
+.tf-user-profile .tf-profile-panel { min-width: 0; padding: 14px 16px; display: grid; align-content: start; gap: 12px; }
+.tf-profile-panel-head, .tf-profile-subhead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
+.tf-profile-panel-head h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 1rem; line-height: 1.35; font-weight: 750; }
+.tf-profile-panel-head h2 svg { flex: none; }
+.tf-profile-columns { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; align-items: start; min-width: 0; }
+.tf-profile-fields { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px 16px; align-items: start; }
+.tf-profile-fields-short { grid-template-columns: minmax(0,.65fr) minmax(0,1.35fr); }
+.tf-user-profile .field { min-width: 0; }
+.tf-user-profile .field > .label { font-size: .8125rem; line-height: 1.3; margin-bottom: 4px; color: var(--profile-muted); }
+.tf-user-profile .field :is(.input,.select,.textarea) { font: inherit; color: rgb(var(--text)); min-height: 36px; padding: 7px 10px; line-height: 1.35; border-radius: 8px; }
+.tf-user-profile .field .select { padding-right: 28px; }
+.tf-user-profile .field .textarea { resize: vertical; }
+.tf-profile-form-stack, .tf-profile-disclosure-body, .tf-profile-query-error { display: grid; gap: 10px; min-width: 0; }
+.tf-profile-disclosure { border-top: 1px solid var(--profile-line); min-width: 0; }
+.tf-profile-disclosure > summary { cursor: pointer; display: flex; align-items: center; gap: 7px; list-style: none; padding: 10px 0 2px; font-weight: 650; }
+.tf-profile-disclosure > summary::-webkit-details-marker { display: none; }
+.tf-profile-disclosure > summary > svg:last-child { margin-left: auto; flex: none; }
+.tf-profile-disclosure[open] > summary > svg:last-child { transform: rotate(180deg); }
+.tf-profile-disclosure-body { padding-top: 10px; }
+.tf-profile-disclosure-body > .btn-outline, .tf-profile-disclosure-body > .btn-primary, .tf-profile-form-stack > .btn-outline { justify-self: start; }
+.tf-profile-muted { color: var(--profile-muted); margin: 0; font-size: .8125rem; line-height: 1.5; overflow-wrap: anywhere; }
+.tf-profile-link { color: var(--profile-link); text-decoration: none; font-weight: 650; overflow-wrap: anywhere; }
+.tf-profile-query-error > button { justify-self: start; }
+.tf-profile-notice { color: var(--profile-muted); border-left: 2px solid rgb(var(--accent)); padding: 4px 9px; }
+.tf-profile-facts { margin: 0; display: grid; gap: 8px; }
+.tf-profile-facts:empty { display: none; }
+.tf-profile-facts > div { display: grid; grid-template-columns: minmax(0,.8fr) minmax(0,1.2fr); gap: 8px; align-items: baseline; }
+.tf-profile-facts dd { font-size: .875rem; font-weight: 650; margin: 0; overflow-wrap: anywhere; }
+.tf-profile-mc-facts { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px 14px; }
+.tf-profile-mc-facts > div { display: block; }
+.tf-profile-mc-facts dd { margin-top: 2px; font-size: 1.1rem; }
+.tf-profile-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding: 9px 0; border-top: 1px solid var(--profile-line); min-width: 0; }
+.tf-profile-row:first-child { border-top: 0; }
+.tf-profile-row-text { min-width: 0; flex: 1 1 180px; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.tf-profile-row-text strong { font-weight: 650; line-height: 1.35; }
+.tf-profile-row-text small { font-size: .75rem; color: var(--profile-muted); line-height: 1.4; }
+.tf-profile-check-row { cursor: pointer; flex-wrap: nowrap; }
+.tf-profile-check-row:hover { background: var(--profile-hover); }
+.tf-profile-check-row input { flex: none; accent-color: rgb(var(--accent)); width: 17px; height: 17px; }
+.tf-profile-list, .tf-profile-check-list { min-width: 0; max-height: 440px; overflow-y: auto; padding: 3px 5px 3px 1px; }
+.tf-profile-subtabs { gap: 5px; }
+.tf-profile-subtab { padding: 6px 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--profile-muted); font-weight: 600; cursor: pointer; }
+.tf-profile-subtab:hover { background: var(--profile-hover); }
+.tf-profile-subtab[aria-pressed='true'] { background: var(--profile-hover); border-color: rgb(var(--accent)); color: rgb(var(--text)); }
+.tf-profile-activity-row time { color: var(--profile-muted); font-size: .8125rem; font-variant-numeric: tabular-nums; }
+.tf-user-profile .tf-profile-danger, .tf-profile-danger-disclosure > summary { color: #b91c1c; }
+html.dark .tf-user-profile .tf-profile-danger, html.dark .tf-profile-danger-disclosure > summary { color: #fca5a5; }
+html.neo-brutal .tf-user-profile :is(.tf-profile-overview,.tf-profile-panel) { box-shadow: var(--neo-shadow-xs) !important; }
+html.neo-brutal .tf-user-profile :is(.btn-primary,.btn-outline,.btn-ghost) { min-height: 36px; box-shadow: 2px 2px 0 rgb(var(--neo-ink)); }
+html.neo-brutal .tf-user-profile .field :is(.input,.select,.textarea) { box-shadow: 2px 2px 0 rgb(var(--neo-ink)); font-weight: 600; }
+html.neo-brutal .tf-user-profile .tf-profile-subtab[aria-pressed='true'] { border: 2px solid rgb(var(--neo-ink)); background: rgb(var(--brand-300)); color: rgb(20 20 22); padding: 5px 9px; box-shadow: 2px 2px 0 rgb(var(--neo-ink)); }
+html.neo-brutal .tf-user-profile .btn-outline.tf-profile-danger { color: #b91c1c !important; }
+html.neo-brutal.dark .tf-user-profile .btn-outline.tf-profile-danger { color: #fca5a5 !important; }
+html.neo-brutal.dark .tf-user-profile .btn-outline.tf-profile-danger:hover { color: #9f1239 !important; }
+@media (max-width: 1120px) {
+  .tf-profile-fields:not(.tf-profile-fields-short) { grid-template-columns: repeat(3,minmax(0,1fr)); }
+}
+@media (max-width: 900px) {
+  .tf-profile-summary { grid-template-columns: repeat(3,minmax(0,1fr)); }
+  .tf-profile-summary > .tf-profile-summary-date { grid-column: span 1; border-left: 0; padding-left: 0; }
+  .tf-profile-columns { grid-template-columns: minmax(0,1fr); }
+  .tf-profile-fields:not(.tf-profile-fields-short) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@media (max-width: 520px) {
+  .tf-user-profile { gap: 11px; }
+  .tf-profile-identity h1 { font-size: 1.25rem; }
+  .tf-user-profile .tf-profile-overview, .tf-user-profile .tf-profile-panel { padding: 11px 12px; }
+  .tf-profile-summary { gap: 10px; }
+  .tf-profile-summary > div + div { padding-left: 9px; }
+  .tf-profile-summary > .tf-profile-summary-date { grid-column: span 3; border-left: 0; border-top: 1px solid var(--profile-line); padding: 8px 0 0; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; justify-content: space-between; }
+  .tf-profile-summary .tf-profile-summary-date dd { margin: 0; }
+  .tf-profile-fields:not(.tf-profile-fields-short), .tf-profile-fields-short { grid-template-columns: minmax(0,1fr); gap: 10px; }
+  .tf-profile-tabs { gap: 7px; }
+  .tf-user-profile :is(.btn-primary,.btn-outline,.btn-ghost), html.neo-brutal .tf-user-profile :is(.btn-primary,.btn-outline,.btn-ghost) { min-height: 40px; }
+  .tf-user-profile .field :is(.input,.select,.textarea) { min-height: 42px; font-size: 1rem; }
+  .tf-profile-actions { gap: 7px; }
+}

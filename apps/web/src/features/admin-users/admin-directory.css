@@ -1,0 +1,146 @@
+/* All selectors belong to the directory feature. Theme tokens are provided by
+   TaskForge, including Neo-Brutal and alternate palette/background settings. */
+.tf-directory {
+  --directory-line: color-mix(in srgb, rgb(var(--text)) 15%, rgb(var(--card)));
+  --directory-muted: color-mix(in srgb, rgb(var(--text)) 70%, rgb(var(--card)));
+  --directory-accent: color-mix(in srgb, rgb(var(--accent)) 70%, rgb(var(--text)));
+  --directory-hover: color-mix(in srgb, rgb(var(--accent)) 9%, rgb(var(--card)));
+  color: rgb(var(--text));
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 1px 3px 4px 1px;
+}
+.tf-directory button, .tf-directory input, .tf-directory select { font: inherit; color: inherit; }
+.tf-directory button { cursor: pointer; }
+.tf-directory button:disabled { cursor: wait; opacity: .6; }
+.tf-directory :is(button, input, select, a):focus-visible {
+  outline: 2px solid rgb(var(--accent)); outline-offset: 3px;
+}
+.tf-directory-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.tf-directory-header h1 { display: flex; align-items: center; gap: 9px; margin: 0; font-size: 1.5rem; font-weight: 700; line-height: 1.3; }
+.tf-directory-actions, .tf-directory-statuses, .tf-directory-tools, .tf-directory-chips {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+}
+.tf-directory-actions { font-size: .8125rem; }
+.tf-directory-pending { color: var(--directory-muted); }
+.tf-directory .tf-directory-action { min-height: 36px; min-width: 0; padding: 6px 11px; font-size: .875rem; gap: 6px; }
+/* Use the normal theme card and keep the whole toolbar compact. */
+.tf-directory .tf-directory-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; min-width: 0; padding: 11px 13px; }
+.tf-directory-toolbar-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 7px 12px; flex: 1 1 42rem; min-width: 0; }
+.tf-directory-statuses { gap: 5px; }
+.tf-directory-tab {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid transparent; background: transparent; padding: 6px 10px;
+  border-radius: 7px; line-height: 1.35; font-size: .875rem !important;
+  color: var(--directory-muted) !important;
+}
+.tf-directory-tab:hover, .tf-directory-tab[aria-pressed='true'] {
+  color: rgb(var(--text)) !important; background: rgb(var(--card)); border-color: var(--directory-line);
+}
+.tf-directory-tab[aria-pressed='true'] { font-weight: 700; background: rgb(var(--brand-600)); color: rgb(var(--accent-foreground)) !important; border-color: transparent; }
+.tf-directory-tab[aria-pressed='true'] .tf-directory-count { color: inherit; opacity: .9; }
+.tf-directory-count { font-size: .75rem; font-weight: 650; color: var(--directory-muted); font-variant-numeric: tabular-nums; }
+.tf-directory-tools { align-items: stretch; flex: 1 1 38rem; min-width: 0; }
+.tf-directory-search, .tf-directory-sort, .tf-directory-control {
+  min-height: 37px; display: flex; align-items: center; gap: 8px;
+  background: rgb(var(--card)); border: 1px solid var(--directory-line); border-radius: 8px;
+}
+.tf-directory-search { flex: 1 1 10rem; min-width: 0; padding: 0 10px; color: var(--directory-muted); }
+.tf-directory-search input { flex: 1; width: 100%; min-width: 0; padding: 7px 0; font-size: .875rem; }
+.tf-directory-search input::-webkit-search-cancel-button { display: none; }
+.tf-directory-search input::placeholder { color: var(--directory-muted); opacity: 1; }
+.tf-directory-search:focus-within, .tf-directory-sort:focus-within { border-color: rgb(var(--accent)); }
+.tf-directory-control { padding: 5px 10px; font-size: .8125rem !important; white-space: nowrap; }
+.tf-directory-control:hover, .tf-directory-control[aria-expanded='true'], .tf-directory-icon:hover { background: var(--directory-hover); }
+.tf-directory .tf-directory-refresh { width: auto; }
+.tf-directory-icon { flex: none; display: inline-flex; justify-content: center; align-items: center; width: 30px; height: 30px; border-radius: 5px; background: transparent; border: 0; }
+.tf-directory-sort { padding: 0 3px 0 9px; gap: 3px; flex: 0 1 14rem; min-width: 0; }
+.tf-directory-sort select { flex: 1; min-width: 0; font-size: .8125rem; padding: 5px 3px; }
+.tf-directory-sort .tf-directory-icon { border-left: 1px solid var(--directory-line); border-radius: 0 5px 5px 0; }
+.tf-directory-search input, .tf-directory-sort select {
+  border: 0 !important; background: transparent !important; box-shadow: none !important; min-height: 0 !important;
+}
+.tf-directory select { appearance: auto; background-image: none; }
+html.dark .tf-directory select { color-scheme: dark; }
+.tf-directory select option { background: rgb(var(--card)); color: rgb(var(--text)); }
+.tf-directory-filters { flex: 1 0 100%; display: flex; align-items: end; flex-wrap: wrap; gap: 10px 14px; padding: 10px 12px; background: rgb(var(--card)); border: 1px solid var(--directory-line); border-radius: 8px; font-size: .8125rem; }
+.tf-directory-chips { flex: 1 0 100%; }
+.tf-directory-filters[hidden] { display: none; }
+.tf-directory-filters > label { display: grid; gap: 3px; flex: 0 1 10rem; min-width: 0; color: var(--directory-muted); }
+.tf-directory-filters select { background: rgb(var(--card)); border: 1px solid var(--directory-line); border-radius: 6px; padding: 6px 8px; min-height: 32px; width: 100%; color: rgb(var(--text)); }
+.tf-directory-filters > .tf-directory-check { display: flex; align-items: center; flex: 0 1 auto; min-height: 32px; }
+.tf-directory-check input { accent-color: rgb(var(--accent)); width: 16px; height: 16px; }
+.tf-directory-text-button { background: transparent; border: 0; border-radius: 5px; padding: 7px 10px; font-size: .8125rem !important; color: var(--directory-accent) !important; font-weight: 650 !important; }
+.tf-directory-text-button:hover { background: var(--directory-hover); }
+.tf-directory-chip { display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--directory-line); background: rgb(var(--card)); padding: 3px 7px; border-radius: 6px; font-size: .75rem !important; }
+.tf-directory-chip:hover { background: var(--directory-hover); }
+.tf-directory-results, .tf-directory-warning { font-size: .8125rem; color: var(--directory-muted); }
+.tf-directory-results { white-space: nowrap; }
+.tf-directory-warning { border-left: 2px solid var(--directory-accent); padding: 3px 8px; }
+.tf-directory-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 355px), 1fr)); gap: 12px; min-width: 0; }
+.tf-directory-user {
+  display: grid; gap: 8px; align-content: start; min-width: 0; padding: 11px 13px;
+  background: rgb(var(--card)); border: 1px solid var(--directory-line); border-radius: 10px;
+  text-decoration: none; color: rgb(var(--text)); cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease;
+}
+.tf-directory-user:hover, .tf-directory-user:focus-within { border-color: var(--directory-accent); background: var(--directory-hover); color: rgb(var(--text)); }
+.tf-directory-user-top { display: grid; gap: 5px; min-width: 0; }
+.tf-directory-identity { min-width: 0; }
+.tf-directory-user-link { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 1rem; line-height: 1.3; font-weight: 700; color: rgb(var(--text)); text-decoration: none; }
+.tf-directory-user-link span, .tf-directory-login { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; min-width: 0; }
+.tf-directory-user-link svg { flex: none; color: var(--directory-muted); }
+.tf-directory-user:hover .tf-directory-user-link, .tf-directory-user:hover .tf-directory-user-link svg { color: var(--directory-accent); }
+.tf-directory-login { margin-top: 3px; font-size: .8125rem; line-height: 1.3; color: var(--directory-muted); }
+.tf-directory-uuid { display: block; margin-top: 3px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .6875rem; line-height: 1.35; color: var(--directory-muted); overflow-wrap: anywhere; user-select: text; }
+.tf-directory-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; font-size: .75rem; line-height: 1.2; }
+.tf-directory-user-status { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+.tf-directory-user-status > span { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.tf-directory-user-status.is-active { color: color-mix(in srgb, #16814b 62%, rgb(var(--text))); }
+.tf-directory-user-status.is-blocked { color: color-mix(in srgb, #b91c1c 60%, rgb(var(--text))); }
+.tf-directory-user-status.is-muted { color: var(--directory-muted); }
+.tf-directory-role { color: var(--directory-muted); border-left: 1px solid var(--directory-line); padding-left: 9px; }
+.tf-directory-details { display: grid; gap: 8px; border-top: 1px solid var(--directory-line); padding-top: 7px; }
+.tf-directory-details dl, .tf-directory-details dt, .tf-directory-details dd { margin: 0; }
+.tf-directory-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: baseline; }
+.tf-directory-metrics > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 7px; }
+.tf-directory-details dt { font-size: .75rem; line-height: 1.35; color: var(--directory-muted); }
+.tf-directory-metrics dd { font-size: 1.0625rem; line-height: 1.25; font-weight: 700; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tf-directory-dates { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.tf-directory-dates dd { font-size: .875rem; line-height: 1.3; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tf-directory-more { display: flex; justify-content: center; align-items: center; min-height: 32px; font-size: .8125rem; color: var(--directory-muted); }
+.tf-directory-loading { display: inline-flex; align-items: center; gap: 7px; }
+.tf-directory-loading svg { animation: tf-directory-spin 1.2s linear infinite; }
+@keyframes tf-directory-spin { to { transform: rotate(360deg); } }
+.tf-directory-empty { text-align: center; padding: 22px 10px; color: var(--directory-muted); font-size: .875rem; }
+/* Keep the selected style recognizable without repeating large shadows on
+   every inner element. These overrides never affect another feature. */
+html.neo-brutal .tf-directory-user { border: 2px solid rgb(var(--neo-ink)); border-radius: var(--neo-radius); box-shadow: var(--neo-shadow-xs); }
+html.neo-brutal .tf-directory-user:hover, html.neo-brutal .tf-directory-user:focus-within { border-color: var(--directory-accent); }
+html.neo-brutal .tf-directory :is(.tf-directory-control, .tf-directory-search, .tf-directory-sort, .tf-directory-filters) { border: 2px solid rgb(var(--neo-ink)); border-radius: .7rem; box-shadow: 2px 2px 0 rgb(var(--neo-ink)); }
+html.neo-brutal .tf-directory :is(.tf-directory-search, .tf-directory-sort):focus-within { border-color: var(--directory-accent); }
+html.neo-brutal .tf-directory .tf-directory-toolbar { box-shadow: var(--neo-shadow-xs) !important; }
+html.neo-brutal .tf-directory-tab[aria-pressed='true'] { border: 2px solid rgb(var(--neo-ink)); background: rgb(var(--brand-300)); color: rgb(20 20 22) !important; box-shadow: 2px 2px 0 rgb(var(--neo-ink)); padding: 5px 9px; }
+html.neo-brutal .tf-directory :is(.tf-directory-search input, .tf-directory-sort select, .tf-directory-filters select) {
+  box-shadow: none !important; min-height: 0 !important; border-radius: 5px !important;
+}
+html.neo-brutal .tf-directory :is(.tf-directory-search input, .tf-directory-sort select) { border: 0 !important; padding: 5px 3px !important; }
+@media (max-width: 520px) {
+  .tf-directory { gap: 10px; }
+  .tf-directory-header h1 { font-size: 1.2rem; }
+  .tf-directory-actions { gap: 5px; }
+  .tf-directory-search { flex-basis: 100%; }
+  .tf-directory-sort { flex: 1; }
+  .tf-directory-user { padding: 10px 11px; }
+  .tf-directory-details { gap: 7px; }
+  .tf-directory-tab { padding: 5px 7px; }
+  html.neo-brutal .tf-directory-tab[aria-pressed='true'] { padding: 4px 6px; }
+  .tf-directory .tf-directory-action { min-height: 40px; }
+  .tf-directory-refresh-label { display: none; }
+  .tf-directory .tf-directory-toolbar { padding: 9px 10px; }
+  .tf-directory-actions { max-width: 100%; }
+  .tf-directory-actions .tf-directory-control { white-space: normal; }
+  .tf-directory-tools > .tf-directory-control { flex-shrink: 0; }
+}
+@media (max-width: 360px) { .tf-directory-dates dd { font-size: .8125rem; } }
+@media (prefers-reduced-motion: reduce) { .tf-directory-loading svg { animation: none; } .tf-directory-user { transition: none; } }

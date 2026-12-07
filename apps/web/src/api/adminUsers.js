@@ -8,6 +8,11 @@ export async function getAdminUsers(params = {}) {
   };
 }
 
+export async function getAdminUsersPage(params = {}, { signal } = {}) {
+  const { data } = await api.get('/api/admin/users/page', { params, signal, timeout: 20000 });
+  return data;
+}
+
 export async function getAdminUser(userId) {
   const { data } = await api.get(`/api/admin/users/${userId}`);
   return data;

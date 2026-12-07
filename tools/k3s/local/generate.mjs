@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { isIP } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import {
   DATABASE_SERVICES,
@@ -198,6 +199,7 @@ const routes=[
  ['^/api/(?:files|private-files)(?:/|$)','files-api'],
  ['^/api/notifications(?:/|$)','notifications-api'],
  ['^/api/(?:activity|system-status)(?:/|$)','observability-api'],
+ ['^/api/admin/cluster/kubernetes/logs/download$','observability-api',{stream:true,unbufferedRequest:true,timeout:'30m'}],
  ['^/api/admin/cluster/diagnostics/[^/]+/[^/]+/download$','observability-api',{stream:true,unbufferedRequest:true,timeout:'30m'}],
  ['^/api/admin/(?:activity|system-status|cluster|analytics)(?:/|$)','observability-api'],
 ];
@@ -292,7 +294,37 @@ server {
  return [base,config,hubs,bucket,fallback,front,'}\n'].join('\n');
 }
 
-export function buildLocalManifests(profile='core'){
+// Only observability may talk to the API server, and only at the exact
+// verified local service/endpoint addresses supplied by run-local.sh.
+export function kubernetesTelemetryResources(apiAccess=null){
+ const account='taskforge-lab-observability';
+ const rbac='rbac.authorization.k8s.io/v1';
+ const subject={kind:'ServiceAccount',name:account,namespace:LOCAL_NAMESPACE};
+ const resources=[{apiVersion:'v1',kind:'ServiceAccount',metadata:{name:account,namespace:LOCAL_NAMESPACE},automountServiceAccountToken:false}];
+ const nodeRole='taskforge-k3s-lab-observability-nodes';
+ resources.push({apiVersion:rbac,kind:'ClusterRole',metadata:{name:nodeRole},rules:[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]},
+  {apiVersion:rbac,kind:'ClusterRoleBinding',metadata:{name:nodeRole},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'ClusterRole',name:nodeRole},subjects:[subject]});
+ for(const namespace of [LOCAL_NAMESPACE,'taskforge-k3s-lab-db']){
+  const name=`${namespace}-observability-read`;
+  resources.push({apiVersion:rbac,kind:'Role',metadata:{name,namespace},rules:[
+   {apiGroups:[''],resources:['pods','events'],verbs:['get','list']},
+   {apiGroups:[''],resources:['pods/log'],verbs:['get']},
+   {apiGroups:['apps'],resources:['deployments','statefulsets'],verbs:['get','list']}
+  ]},{apiVersion:rbac,kind:'RoleBinding',metadata:{name,namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name},subjects:[subject]});
+ }
+ if(apiAccess!==null){
+  if(!Array.isArray(apiAccess)||apiAccess.length<1||apiAccess.length>10)throw new Error('Invalid local API access inventory');
+  const rules=apiAccess.map(({ip,port})=>{
+   const version=isIP(ip);if(!version||!Number.isInteger(port)||port<1||port>65535||ip==='0.0.0.0'||ip==='::')throw new Error('Invalid exact local API address');
+   return {to:[{ipBlock:{cidr:`${ip}/${version===4?32:128}`}}],ports:[{protocol:'TCP',port}]};
+  });
+  resources.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'observability-local-kube-api',namespace:LOCAL_NAMESPACE},
+   spec:{podSelector:{matchLabels:{app:'observability-api'}},policyTypes:['Egress'],egress:rules}});
+ }
+ return resources;
+}
+
+export function buildLocalManifests(profile='core',apiAccess=null){
  if(!['core','all-api'].includes(profile))throw new Error(`Unknown profile ${profile}`);
  const services=profile==='core'?DATABASE_SERVICES.filter(s=>CORE_NAMES.includes(s.name)):DATABASE_SERVICES;
  const opts={namespace:LOCAL_NAMESPACE,replicas:1,release:LOCAL_RELEASE,imagePrefix:LOCAL_IMAGE_PREFIX,imageTag:LOCAL_IMAGE_TAG,imagePullSecret:''};
@@ -306,6 +338,19 @@ export function buildLocalManifests(profile='core'){
     const c=obj.spec.template.spec.containers[0];c.imagePullPolicy='Never';
     c.resources={requests:{cpu:'50m',memory:'128Mi'},limits:{memory:'768Mi'}};
   }
+ }
+ const observability=apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='observability-api');
+ if(observability){
+  const pod=observability.spec.template.spec;
+  pod.serviceAccountName='taskforge-lab-observability';
+  // Explicit projected token only in this container; keep auto-mount disabled
+  // for every workload, including migration Jobs and untrusted execution.
+  pod.volumes=[...(pod.volumes||[]),{name:'kube-api-access',projected:{sources:[
+   {serviceAccountToken:{path:'token',expirationSeconds:3600}},
+   {configMap:{name:'kube-root-ca.crt',items:[{key:'ca.crt',path:'ca.crt'}]}}
+  ]}}];
+  pod.containers[0].volumeMounts=[...(pod.containers[0].volumeMounts||[]),{name:'kube-api-access',mountPath:'/var/run/secrets/taskforge-kube-api',readOnly:true}];
+  pod.containers[0].env.push({name:'KubernetesTelemetry__Enabled',value:'true'});
  }
  const ns={apiVersion:'v1',kind:'Namespace',metadata:{name:LOCAL_NAMESPACE,labels:{'taskforge.io/use':'k3s-isolated-lab'}}};
  const isolation={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',
@@ -337,7 +382,8 @@ export function buildLocalManifests(profile='core'){
  const sqlPolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-isolation'},spec:{podSelector:sqlSelector,policyTypes:['Ingress','Egress'],ingress:[],egress:[{to:[{podSelector:sqlApiSelector}],ports:[{protocol:'TCP',port:8080}]},{to:[{podSelector:sqlRabbitSelector}],ports:[{protocol:'TCP',port:5672}]},isolation.spec.egress[2]]}};
  const sqlApiIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-api-ingress'},spec:{podSelector:sqlApiSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:8080}]}]}};
  const sqlRabbitIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-rabbit-ingress'},spec:{podSelector:sqlRabbitSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:5672}]}]}};
- const infra=[ns,isolation,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api')}),
+ const infra=[ns,isolation,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api'),AdminDirectory__MinecraftEnabled:String(profile==='all-api')}),
+  ...(observability?kubernetesTelemetryResources(apiAccess):[]),
   pvc('redis','2Gi'),pvc('rabbitmq','2Gi'),pvc('seaweedfs','5Gi'),
   dep('redis','redis:7.4-alpine',6379,{mount:'/data',memory:'256Mi',command:['sh','-ec'],args:['exec redis-server --appendonly yes --appendfsync always --requirepass "$REDIS_PASSWORD"'],env:[envSecret('REDIS_PASSWORD','REDIS_PASSWORD')]}),
   svc('redis',6379),
@@ -373,8 +419,8 @@ export function buildLocalManifests(profile='core'){
  return{profile,infra,jobs,apps,web,dbNames:services.map(s=>s.database)};
 }
 
-export function writeLocalFiles(dir,profile='core'){
- const files=buildLocalManifests(profile);
+export function writeLocalFiles(dir,profile='core',apiAccess=null){
+ const files=buildLocalManifests(profile,apiAccess);
  if(fs.existsSync(dir)&&fs.readdirSync(dir).length)throw new Error('Refusing to overwrite nonempty output directory: '+dir);
  fs.mkdirSync(dir,{recursive:true});
  for(const [name,value] of Object.entries({'01-infra.json.yaml':files.infra,'02-migrations.json.yaml':files.jobs,'03-apis.json.yaml':files.apps,'04-web.json.yaml':files.web}))
@@ -384,8 +430,8 @@ export function writeLocalFiles(dir,profile='core'){
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
-  const args=process.argv.slice(2);if(args.length!==2||!['core','all-api'].includes(args[0]))throw new Error('Usage: node generate.mjs core|all-api OUTPUT_EMPTY_DIR');
-  const f=writeLocalFiles(path.resolve(args[1]),args[0]);
+  const args=process.argv.slice(2);if(![2,3].includes(args.length)||!['core','all-api'].includes(args[0])||(args.length===3&&args[0]!=='all-api'))throw new Error('Usage: node generate.mjs core|all-api OUTPUT_EMPTY_DIR [VERIFIED_LOCAL_API_JSON]');
+  const f=writeLocalFiles(path.resolve(args[1]),args[0],args[2]?JSON.parse(args[2]):null);
   console.log(`LOCAL K3S: ${f.profile}; ${f.jobs.length} DB migration Jobs, ${f.apps.filter(x=>x.kind==='Deployment').length} application/worker/runtime Deployments, real front + gateway, Redis/RabbitMQ/SeaweedFS.`);
  }catch(e){console.error('ERROR:',e.message);process.exitCode=2;}
 }

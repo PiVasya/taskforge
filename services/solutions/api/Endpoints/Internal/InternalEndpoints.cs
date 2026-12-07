@@ -9,6 +9,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
 using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Domain;
+using TaskForge.Solutions.Api.Services.Results;
+using HttpResults = Microsoft.AspNetCore.Http.Results;
 using TaskForge.Realtime;
 
 using TaskForge.Solutions.Api.Contracts;
@@ -26,6 +28,24 @@ internal static partial class SolutionsApiEndpoints
 {
     private static WebApplication MapInternalEndpoints(WebApplication app)
     {
+        // Compact rating projection for the admin directory. Ordinary pages pass
+        // only their IDs; a global sort requests only numeric keys, never users or solutions.
+        app.MapPost("/api/internal/admin-directory/ratings", async (AdminDirectoryRatingRequest request, SolutionsDbContext db, CancellationToken ct) =>
+        {
+            if (request.All == (request.UserIds != null) || request.UserIds is { Length: > 100 })
+                return HttpResults.BadRequest(new { code = "INVALID_RATING_DIRECTORY_REQUEST" });
+            if (!await LeaderboardReadModelService.IsReadyAsync(db, ct))
+                return HttpResults.Ok(new { ready = false, items = Array.Empty<object>() });
+            var q = db.UserRatings.AsNoTracking();
+            if (!request.All)
+            {
+                var ids = request.UserIds!;
+                q = q.Where(x => ids.Contains(x.UserId));
+            }
+            var rows = await q.Select(x => new { x.UserId, x.TotalScore, x.SolvedCount }).ToListAsync(ct);
+            return HttpResults.Ok(new { ready = true, items = rows });
+        });
+
         app.MapGet("/api/internal/solutions/code-verdict-reconciliation/ready", () =>
             Microsoft.AspNetCore.Http.Results.Ok(new { supported = true }));
 
@@ -560,3 +580,5 @@ internal static partial class SolutionsApiEndpoints
     }
 
 }
+
+internal sealed record AdminDirectoryRatingRequest(Guid[]? UserIds, bool All);

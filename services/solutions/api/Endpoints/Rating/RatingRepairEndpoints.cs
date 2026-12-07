@@ -48,6 +48,21 @@ internal static partial class SolutionsApiEndpoints
             });
         });
 
+        // A user detail page must not scan the entire leaderboard or directory.
+        app.MapGet("/api/admin/rating/users/{userId:guid}/summary", async (
+            Guid userId, SolutionsDbContext db, CancellationToken ct) =>
+        {
+            if (!await LeaderboardReadModelService.IsReadyAsync(db, ct))
+                return Microsoft.AspNetCore.Http.Results.Ok(new { ready = false });
+            var rating = await db.UserRatings.AsNoTracking().Where(x => x.UserId == userId)
+                .Select(x => new { x.TotalScore, x.SolvedCount, x.AttemptsCount }).SingleOrDefaultAsync(ct);
+            return Microsoft.AspNetCore.Http.Results.Ok(new
+            {
+                ready = true, score = rating?.TotalScore ?? 0, solvedCount = rating?.SolvedCount ?? 0,
+                totalAttempts = rating?.AttemptsCount ?? 0
+            });
+        });
+
         // Read-only per-user source audit; historical solutions are retained, but
         // deleted tasks/courses are never a source of rating points.
         app.MapGet("/api/admin/rating/users/{userId:guid}/audit", async (

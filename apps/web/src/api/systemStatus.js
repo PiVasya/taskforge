@@ -79,3 +79,7 @@ export async function downloadStoredClusterDiagnostics(archiveId, options = {}) 
     options,
   );
 }
+
+export async function downloadKubernetesLogs(options = {}) {
+  return downloadArchive('/api/admin/cluster/kubernetes/logs/download', 'taskforge-k3s-logs.zip', options);
+}

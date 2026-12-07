@@ -83,6 +83,11 @@ test('Gateway prioritizes assignment/solution types, routes auth, course, live W
   assert.match(block[1],/proxy_cache off;/);
   assert.match(block[1],/proxy_set_header Connection "";/);
  }
+ const download=s.match(/location ~\* \^\/api\/admin\/cluster\/kubernetes\/logs\/download\$ \{([^}]*)\}/);
+ assert.ok(download,'Missing Kubernetes archive route');
+ assert.match(download[1],/observability-api/);
+ assert.match(download[1],/proxy_buffering off;/);
+ assert.match(download[1],/proxy_read_timeout 30m;/);
  assert.match(s,/location \^~ \/taskforge-k3s-lab-files\//);
  assert.match(s,/seaweedfs\.taskforge-k3s-lab\.svc\.cluster\.local:8333/);
  assert.match(s,/proxy_set_header Host \$tf_public_host/);

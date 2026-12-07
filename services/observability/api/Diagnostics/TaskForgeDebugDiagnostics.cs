@@ -196,6 +196,7 @@ internal static class TaskForgeDebugDiagnostics
         // Diagnostics downloads can be hundreds of MB. They are already logged by
         // metadata in ClusterDiagnosticsControl and must remain true streaming.
         if (p.Contains("/api/admin/cluster/diagnostics/") && p.EndsWith("/download", StringComparison.Ordinal)) return false;
+        if (p == "/api/admin/cluster" || p == "/api/admin/system-status" || p.StartsWith("/api/admin/cluster/kubernetes/", StringComparison.Ordinal)) return false;
         var ct = (contentType ?? string.Empty).ToLowerInvariant();
         if (ct.Contains("multipart") || ct.Contains("octet-stream")) return false;
         return true;
@@ -387,7 +388,9 @@ internal sealed class TaskForgeDebugHttpMessageHandlerBuilderFilter : IHttpMessa
         return builder =>
         {
             next(builder);
-            if (TaskForgeDebugDiagnostics.Enabled)
+            // Kubernetes responses can contain private logs and raw Pod specs.
+            // Never buffer, print or inspect these bodies in debug diagnostics.
+            if (TaskForgeDebugDiagnostics.Enabled && builder.Name != TaskForge.Observability.Api.Services.Cluster.KubernetesClusterService.ClientName)
             {
                 builder.AdditionalHandlers.Add(_services.GetRequiredService<TaskForgeDebugHttpHandler>());
             }

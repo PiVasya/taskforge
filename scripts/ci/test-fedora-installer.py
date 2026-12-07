@@ -421,6 +421,10 @@ printf 'verify-storage\t%s\t\n' "$1" >> "$MOCK_CALLS"
 printf '%s\t' "$@" >> "$MOCK_CALLS"
 printf '\n' >> "$MOCK_CALLS"
 case " $* " in
+  *' get service/kubernetes endpoints/kubernetes '*)
+    printf '%s\n' '{"items":[{"kind":"Service","metadata":{"name":"kubernetes"},"spec":{"type":"ClusterIP","clusterIP":"10.43.0.1","ports":[{"name":"https","port":443}]}},{"kind":"Endpoints","metadata":{"name":"kubernetes"},"subsets":[{"addresses":[{"ip":"192.168.10.2"}],"ports":[{"name":"https","port":6443}]}]}]}' ;;
+  *' get nodes -o json '*)
+    printf '%s\n' '{"items":[{"status":{"addresses":[{"type":"InternalIP","address":"192.168.10.2"}]}}]}' ;;
   *' get job '*) exit 1 ;;
   *' rollout status deployment/support-api '*) [[ "$MOCK_FAIL" != rollout ]] || exit 7 ;;
   *' get namespace/taskforge-k3s-lab '*)

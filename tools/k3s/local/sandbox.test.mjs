@@ -32,7 +32,12 @@ test('each workload has no cluster-public Service or remote address in its confi
   assert.deepEqual([...namespaces],['taskforge-k3s-lab']);
   for(const r of resources){
    if(r.kind==='Namespace')continue;
-   assert.equal(r.metadata.namespace,LOCAL_NAMESPACE);
+   if(['ClusterRole','ClusterRoleBinding'].includes(r.kind)){
+    assert.equal(r.metadata.name,'taskforge-k3s-lab-observability-nodes');
+    assert.equal(r.metadata.namespace,undefined);
+   }else if(['Role','RoleBinding'].includes(r.kind)&&r.metadata.name==='taskforge-k3s-lab-db-observability-read'){
+    assert.equal(r.metadata.namespace,'taskforge-k3s-lab-db');
+   }else assert.equal(r.metadata.namespace,LOCAL_NAMESPACE);
    if(r.kind==='Service')assert.equal(r.spec.type??'ClusterIP','ClusterIP');
   }
   const config=m.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config').data;
@@ -128,4 +133,34 @@ test('all-api runtime has signed execution, scoped secrets and separate additive
  assert.deepEqual(pol('sqlite-worker-isolation').egress.flatMap(x=>x.ports.map(y=>y.port)),[8080,5672,53,53]);
  assert.ok(get('execution-worker'));
  assert.ok(!core.apps.some(x=>x.metadata.name==='execution-worker'));
+});
+
+test('Only observability has a projected API token and exact read-only RBAC for the lab',()=>{
+ const m=buildLocalManifests('all-api',[{ip:'10.43.0.1',port:443},{ip:'192.168.10.2',port:6443}]);
+ const resources=[...m.infra,...m.apps,...m.jobs,...m.web];
+ const subjects=[{kind:'ServiceAccount',name:'taskforge-lab-observability',namespace:LOCAL_NAMESPACE}];
+ const roles=resources.filter(x=>x.kind==='Role'||x.kind==='ClusterRole');
+ assert.equal(roles.length,3);
+ for(const role of roles){
+  if(role.kind==='ClusterRole') assert.deepEqual(role.rules,[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]);
+  else assert.deepEqual(role.rules,[{apiGroups:[''],resources:['pods','events'],verbs:['get','list']},{apiGroups:[''],resources:['pods/log'],verbs:['get']},{apiGroups:['apps'],resources:['deployments','statefulsets'],verbs:['get','list']}]);
+ }
+ for(const r of resources.filter(x=>x.kind.endsWith('RoleBinding'))) assert.deepEqual(r.subjects,subjects);
+ for(const w of resources.filter(x=>['Job','Deployment'].includes(x.kind))){
+  const pod=w.spec.template.spec;
+  assert.equal(pod.automountServiceAccountToken,false);
+  const tokens=(pod.volumes||[]).flatMap(v=>v.projected?.sources||[]).filter(s=>s.serviceAccountToken);
+  if(w.kind==='Deployment'&&w.metadata.name==='observability-api'){
+   assert.equal(pod.serviceAccountName,'taskforge-lab-observability');
+   assert.equal(tokens.length,1);
+   assert.equal(pod.containers[0].volumeMounts.find(x=>x.name==='kube-api-access').readOnly,true);
+   assert.ok(pod.containers[0].env.some(x=>x.name==='KubernetesTelemetry__Enabled'&&x.value==='true'));
+  }else assert.equal(tokens.length,0,w.metadata.name);
+ }
+ const policy=resources.find(x=>x.metadata.name==='observability-local-kube-api');
+ assert.deepEqual(policy.spec.podSelector,{matchLabels:{app:'observability-api'}});
+ assert.deepEqual(policy.spec.egress,[{to:[{ipBlock:{cidr:'10.43.0.1/32'}}],ports:[{protocol:'TCP',port:443}]},{to:[{ipBlock:{cidr:'192.168.10.2/32'}}],ports:[{protocol:'TCP',port:6443}]}]);
+ assert.throws(()=>buildLocalManifests('all-api',[{ip:'0.0.0.0',port:443}]));
+ assert.throws(()=>buildLocalManifests('all-api',[{ip:'10.43.0.0/16',port:443}]));
+ assert.ok(!buildLocalManifests('core').infra.some(x=>x.kind.endsWith('Role')||x.kind.endsWith('RoleBinding')));
 });

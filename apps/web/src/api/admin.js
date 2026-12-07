@@ -31,6 +31,11 @@ export async function getAdminRatingRebuildStatus() {
   return data;
 }
 
+export async function getAdminUserRatingSummary(userId) {
+  const { data } = await api.get(`/api/admin/rating/users/${userId}/summary`);
+  return data;
+}
+
 export async function getAdminRatingAudit(userId) {
   const { data } = await api.get(`/api/admin/rating/users/${userId}/audit`);
   return data;

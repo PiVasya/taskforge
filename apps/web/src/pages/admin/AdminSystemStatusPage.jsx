@@ -8,6 +8,7 @@ import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import ClusterResourceCharts from '../../features/cluster/ClusterResourceCharts';
 import ClusterMap from '../../features/cluster/ClusterMap';
+import KubernetesClusterPanel from '../../features/cluster/KubernetesClusterPanel';
 import ClusterNodeDetails from '../../features/cluster/ClusterNodeDetails';
 import PrimarySwitchDialog from '../../features/cluster/PrimarySwitchDialog';
 import ClusterDiagnosticsDialog from '../../features/cluster/ClusterDiagnosticsDialog';
@@ -95,6 +96,7 @@ function SwitchProgress({ pending, activeId, nodes, onDismiss, onRefresh, refres
 export default function AdminSystemStatusPage() {
   const notify = useNotify();
   const [data, setData] = useState(null);
+  const [kubernetesMode, setKubernetesMode] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [selectedId, setSelectedId] = useState(null);
@@ -121,6 +123,7 @@ export default function AdminSystemStatusPage() {
       if (!Array.isArray(snapshot?.nodes)) throw new Error('Некорректный ответ телеметрии');
       if (!controller.signal.aborted) {
         setData(snapshot);
+        setKubernetesMode(snapshot.mode === 'kubernetes');
         setClock(Date.now());
         setError('');
         setSelectedId(current => snapshot.nodes.some(n => n.id === current)
@@ -129,6 +132,7 @@ export default function AdminSystemStatusPage() {
       }
     } catch (e) {
       if (!controller.signal.aborted) {
+        if (e?.response?.data?.mode === 'kubernetes') setKubernetesMode(true);
         setError('Не удалось обновить состояние. Показан последний полученный снимок.');
         if (!silent) handleApiError(e, notifyRef.current, 'Не удалось получить состояние кластера');
       }
@@ -157,13 +161,13 @@ export default function AdminSystemStatusPage() {
   // During a switchover the public origin itself moves. Keep the last good
   // snapshot on transient 521/502 and sample faster until the new origin is ready.
   useEffect(() => {
-    if (!pendingSwitch) return undefined;
+    if (!pendingSwitch || kubernetesMode) return undefined;
     const timer = setInterval(() => {
       setClock(Date.now());
       if (document.visibilityState !== 'hidden') load(true);
     }, 2000);
     return () => clearInterval(timer);
-  }, [pendingSwitch, load]);
+  }, [pendingSwitch, load, kubernetesMode]);
 
   const nodes = useMemo(() => array(data?.nodes).map(node => {
     const timestamp = Date.parse(node.telemetryAt || data?.generatedAt || '');
@@ -191,13 +195,13 @@ export default function AdminSystemStatusPage() {
   const containerIssues = data?.summary?.containersIssues ?? containerFallback.issues;
 
   useEffect(() => {
-    if (!pendingSwitch || !data) return;
+    if (!pendingSwitch || !data || kubernetesMode) return;
     if (!primarySwitchComplete(nodes, activeId, pendingSwitch.target)) return;
     const completed = pendingSwitch;
     setPendingSwitch(null);
     savePendingSwitch(null);
     notifyRef.current.success(`Primary ${completed.from || '—'} → ${completed.target}: приложения, Cloudflare и HTTPS готовы.`, 8000);
-  }, [pendingSwitch, data, nodes, activeId]);
+  }, [pendingSwitch, data, nodes, activeId, kubernetesMode]);
 
   const openPrimarySwitch = useCallback((target = null) => {
     setSwitchFailure(null);
@@ -261,6 +265,10 @@ export default function AdminSystemStatusPage() {
   const switchDisabled = !data || !!pendingSwitch || data?.summary?.primaryConflict || !activeFresh || active?.trafficReady !== true;
   const logCleanupReady = nodes.some(node => logCleanupEligibility(node).ready);
 
+  if (kubernetesMode || data?.mode === 'kubernetes') {
+    return <KubernetesClusterPanel data={data?.mode === 'kubernetes' ? data : null} loading={loading} error={error} auto={auto}
+      onAuto={() => setAuto(v => !v)} onRefresh={() => load()} />;
+  }
   return <div className="tf-cluster">
     <div className="tf-cluster-page-head">
       <div>

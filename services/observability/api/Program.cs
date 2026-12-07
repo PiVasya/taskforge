@@ -47,8 +47,20 @@ builder.Services.AddSingleton<IAmazonS3>(sp =>
     });
 });
 builder.Services.AddSingleton<ClusterDiagnosticsArchiveStore>();
-builder.Services.AddSingleton<ClusterTelemetryService>();
-builder.Services.AddHostedService<ClusterTelemetryService>(sp => sp.GetRequiredService<ClusterTelemetryService>());
+if (builder.Configuration.GetValue("KubernetesTelemetry:Enabled", false))
+{
+    builder.Services.AddHttpClient(KubernetesClusterService.ClientName, client =>
+    {
+        client.BaseAddress = new Uri("https://kubernetes.default.svc/");
+        client.Timeout = TimeSpan.FromSeconds(20);
+    }).ConfigurePrimaryHttpMessageHandler(KubernetesClusterService.CreateHandler);
+    builder.Services.AddSingleton<KubernetesClusterService>();
+}
+else
+{
+    builder.Services.AddSingleton<ClusterTelemetryService>();
+    builder.Services.AddHostedService<ClusterTelemetryService>(sp => sp.GetRequiredService<ClusterTelemetryService>());
+}
 builder.Services.AddDbContext<ObservabilityDbContext>(options =>
 {
     options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));

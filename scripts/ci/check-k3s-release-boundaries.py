@@ -39,8 +39,28 @@ def inspect_profile(profile: str) -> None:
             if kind == 'Namespace':
                 require(name == LAB_NAMESPACE, f'{profile}: unexpected namespace {name}')
                 continue
-            require(metadata.get('namespace') == LAB_NAMESPACE,
-                    f'{profile}: {name} escapes isolated namespace')
+            if kind in ('ClusterRole', 'ClusterRoleBinding'):
+                require(profile == 'all-api' and name == 'taskforge-k3s-lab-observability-nodes'
+                        and not metadata.get('namespace'), f'{profile}: unexpected cluster-scoped RBAC')
+            elif kind in ('Role', 'RoleBinding') and name == DB_NAMESPACE + '-observability-read':
+                require(profile == 'all-api' and metadata.get('namespace') == DB_NAMESPACE,
+                        f'{profile}: unexpected DB RBAC')
+            else:
+                require(metadata.get('namespace') == LAB_NAMESPACE,
+                        f'{profile}: {name} escapes isolated namespace')
+            if kind in ('ClusterRole', 'Role'):
+                expected_rules = ([{'apiGroups': [''], 'resources': ['nodes'], 'verbs': ['get', 'list']}]
+                    if kind == 'ClusterRole' else [
+                    {'apiGroups': [''], 'resources': ['pods', 'events'], 'verbs': ['get', 'list']},
+                    {'apiGroups': [''], 'resources': ['pods/log'], 'verbs': ['get']},
+                    {'apiGroups': ['apps'], 'resources': ['deployments', 'statefulsets'], 'verbs': ['get', 'list']}])
+                require(profile == 'all-api' and item['rules'] == expected_rules,
+                        f'{profile}: unexpected RBAC permissions on {name}')
+            if kind in ('ClusterRoleBinding', 'RoleBinding'):
+                require(profile == 'all-api' and item['subjects'] == [{'kind': 'ServiceAccount',
+                        'name': 'taskforge-lab-observability', 'namespace': LAB_NAMESPACE}]
+                        and item['roleRef'] == {'apiGroup': 'rbac.authorization.k8s.io',
+                        'kind': kind.removesuffix('Binding'), 'name': name}, f'{profile}: unexpected RBAC binding {name}')
             if kind == 'Service':
                 require(item['spec'].get('type', 'ClusterIP') == 'ClusterIP',
                         f'{profile}: public service {name}')
@@ -52,6 +72,11 @@ def inspect_profile(profile: str) -> None:
                 require(not pod.get('hostNetwork') and not pod.get('hostPID') and
                         not pod.get('hostIPC'), f'{profile}: host namespace exposure {name}')
                 require(not pod.get('hostPath'), f'{profile}: hostPath on {name}')
+                require(pod.get('automountServiceAccountToken') is False, f'{profile}: automatic API token on {name}')
+                tokens = [source for v in pod.get('volumes', []) for source in v.get('projected', {}).get('sources', [])
+                          if 'serviceAccountToken' in source]
+                require(len(tokens) == (1 if kind == 'Deployment' and name == 'observability-api' else 0),
+                        f'{profile}: unexpected projected service account token on {name}')
                 for volume in pod.get('volumes', []):
                     require('hostPath' not in volume, f'{profile}: host-mounted volume {name}')
                 for c in pod.get('containers', []):

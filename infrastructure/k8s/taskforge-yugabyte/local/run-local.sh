@@ -19,7 +19,44 @@ python3 "$SOURCE/scripts/ci/check-database-table-ownership.py" || {
 THIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RENDER="$(mktemp -d)"
 trap 'rm -rf "$RENDER"' EXIT
-node "$SOURCE/tools/k3s/local/generate.mjs" "$PROFILE" "$RENDER"
+if [[ "$PROFILE" == all-api ]]; then
+  # The guard above proves this is the dedicated single-node loopback cluster.
+  # Permit only the real Kubernetes service IP and local node API endpoint(s),
+  # since CNIs differ on whether policy is evaluated before or after DNAT.
+  api_objects="$(kubectl -n default get service/kubernetes endpoints/kubernetes -o json)"
+  api_nodes="$(kubectl get nodes -o json)"
+  api_access="$(python3 - "$api_objects" "$api_nodes" <<'PYKUBE'
+import ipaddress,json,sys
+objects=json.loads(sys.argv[1])['items']
+nodes=json.loads(sys.argv[2])['items']
+if len(nodes)!=1: sys.exit('BLOCKED: Kubernetes telemetry requires the guarded single-node lab')
+local={x['address'] for x in nodes[0]['status']['addresses'] if x['type']=='InternalIP'}
+service=next(x for x in objects if x['kind']=='Service' and x['metadata']['name']=='kubernetes')
+endpoints=next(x for x in objects if x['kind']=='Endpoints' and x['metadata']['name']=='kubernetes')
+if service['spec'].get('type','ClusterIP')!='ClusterIP': sys.exit('BLOCKED: unexpected Kubernetes API service type')
+ports=[p['port'] for p in service['spec']['ports'] if p.get('name')=='https']
+if ports!=[443]: sys.exit('BLOCKED: unexpected Kubernetes API service port')
+access=set()
+for ip in service['spec'].get('clusterIPs') or [service['spec']['clusterIP']]:
+    addr=ipaddress.ip_address(ip)
+    if addr.is_unspecified: sys.exit('BLOCKED: invalid Kubernetes service IP')
+    access.add((str(addr),443))
+local_endpoints=0
+for subset in endpoints.get('subsets',[]):
+    for address in subset.get('addresses',[]):
+        ip=address['ip']; addr=ipaddress.ip_address(ip)
+        if ip not in local and not addr.is_loopback: sys.exit('BLOCKED: Kubernetes API endpoint is not the local node')
+        for port in subset.get('ports',[]):
+            if port.get('name')=='https' and port.get('protocol','TCP')=='TCP':
+                access.add((str(addr),port['port'])); local_endpoints+=1
+if not local_endpoints: sys.exit('BLOCKED: Kubernetes API has no verified local HTTPS endpoint')
+print(json.dumps([{'ip':ip,'port':port} for ip,port in sorted(access)]))
+PYKUBE
+)"
+  node "$SOURCE/tools/k3s/local/generate.mjs" "$PROFILE" "$RENDER" "$api_access"
+else
+  node "$SOURCE/tools/k3s/local/generate.mjs" "$PROFILE" "$RENDER"
+fi
 # Never silently apply manifests from stale directories.
 "$THIS/install-db.sh"
 "$THIS/create-databases.sh"

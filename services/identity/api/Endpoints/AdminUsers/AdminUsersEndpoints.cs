@@ -25,6 +25,14 @@ internal static partial class IdentityApiEndpoints
 {
     private static WebApplication MapAdminUsersEndpoints(WebApplication app)
     {
+        // A separate paged directory preserves the existing lightweight lookup contracts.
+        app.MapGet("/api/admin/users/page", (IdentityDbContext db, IConfiguration cfg, IHttpClientFactory clients,
+            ILoggerFactory logs, string? query, string? role, string? accountType, string? status,
+            bool linkedOnly = false, string? sortBy = "createdAt", string? sortDir = "desc", int skip = 0, int take = 50,
+            CancellationToken ct = default) =>
+            TaskForge.Identity.Api.Services.AdminDirectory.AdminDirectoryService.LoadAsync(db, cfg, clients,
+                logs.CreateLogger("AdminDirectory"), query, role, accountType, status, linkedOnly, sortBy, sortDir, skip, take, ct));
+
         app.MapGet("/api/admin/solution-users", async (IdentityDbContext db, string? q, int take = 50) =>
         {
             var rows = await SearchUsersAsync(db, q, null, false, "login", "asc", System.Math.Clamp(take, 1, 200));
