@@ -27,9 +27,16 @@ internal static partial class IdentityApiEndpoints
     {
         app.MapGet("/health/live", () => Microsoft.AspNetCore.Http.Results.Ok(new { status = "ok", service = "taskforge-identity-api" }));
 
-        app.MapGet("/health/ready", async (IdentityDbContext db) =>
+        app.MapGet("/health/ready", async (IdentityDbContext db, HttpContext http) =>
         {
-            var canConnect = await db.Database.CanConnectAsync();
+            var canConnect = await db.Database.CanConnectAsync(http.RequestAborted);
+            var redis = http.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>();
+            if (canConnect && redis is not null)
+            {
+                try { await redis.GetDatabase().PingAsync().WaitAsync(TimeSpan.FromSeconds(2), http.RequestAborted); }
+                catch (Exception ex) when (ex is StackExchange.Redis.RedisException or TimeoutException or InvalidOperationException) { canConnect = false; }
+            }
+            else canConnect = false;
             return canConnect ? Microsoft.AspNetCore.Http.Results.Ok(new { status = "ready", service = "taskforge-identity-api" }) : Microsoft.AspNetCore.Http.Results.StatusCode(503);
         });
 

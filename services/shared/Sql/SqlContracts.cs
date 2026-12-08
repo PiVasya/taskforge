@@ -24,7 +24,7 @@ public static class SqlWire
         ?? throw new ArgumentException("A JSON document is required.");
     public static bool IsSqlKind(string? kind) => kind is "sql-check" or "sql-preview" or "sql-materialize";
     public static bool IsHash(string? text) => text is { Length: 64 } && text.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
-    public static bool IsTerminal(string? status) => status is not null && status is not ("queued" or "running");
+    public static bool IsTerminal(string? status) => status is not null && status is not ("queued" or "dispatched" or "running");
 }
 
 public sealed record SqlLimits(int TimeoutMs = 5000, int MaxRows = 1000, int PreviewRows = 200,
@@ -111,13 +111,12 @@ public sealed class SqlJobPayload
 
 public sealed record SqlCreateJob(string Kind, string DeduplicationKey, Guid? SubmissionId,
     Guid? UserId, SqlJobPayload Payload);
-public sealed record SqlClaim(string WorkerId, string[] Kinds, string[] Targets);
+public sealed record SqlClaim(string WorkerId, int Generation, string Target);
 public sealed record SqlLease(string WorkerId, Guid LeaseToken);
 public sealed record SqlComplete(string WorkerId, Guid LeaseToken, string Verdict, bool Passed,
     long DurationMs, JsonElement Result);
 public sealed record SqlJobView(Guid Id, Guid? SubmissionId, Guid? UserId, string Kind, string Status,
     Guid? LeaseToken, DateTimeOffset? LeaseExpiresAt, SqlJobPayload Payload, JsonElement? Result = null, DateTimeOffset? CreatedAt = null);
-public sealed record SqlCapabilities(string WorkerId, string[] Targets, int Concurrency = 2);
 public sealed record SqlAttemptInput(Guid AssignmentId, Guid EngineProfileId, string Sql, Guid RequestId);
 
 public static class SqlHttp

@@ -40,9 +40,9 @@ def inspect_profile(profile: str) -> None:
                 require(name == LAB_NAMESPACE, f'{profile}: unexpected namespace {name}')
                 continue
             if kind in ('ClusterRole', 'ClusterRoleBinding'):
-                require(profile == 'all-api' and name == 'taskforge-k3s-lab-observability-nodes'
+                require(profile == 'all-api' and name in ('taskforge-k3s-lab-observability-nodes', 'taskforge-k3s-lab-node-agent-nodes')
                         and not metadata.get('namespace'), f'{profile}: unexpected cluster-scoped RBAC')
-            elif kind in ('Role', 'RoleBinding') and name == DB_NAMESPACE + '-observability-read':
+            elif kind in ('Role', 'RoleBinding') and name in (DB_NAMESPACE + '-observability-read', DB_NAMESPACE + '-node-agent-read'):
                 require(profile == 'all-api' and metadata.get('namespace') == DB_NAMESPACE,
                         f'{profile}: unexpected DB RBAC')
             else:
@@ -54,11 +54,19 @@ def inspect_profile(profile: str) -> None:
                     {'apiGroups': [''], 'resources': ['pods', 'events'], 'verbs': ['get', 'list']},
                     {'apiGroups': [''], 'resources': ['pods/log'], 'verbs': ['get']},
                     {'apiGroups': ['apps'], 'resources': ['deployments', 'statefulsets'], 'verbs': ['get', 'list']}])
+                if name == LAB_NAMESPACE + '-node-agent-control':
+                    read = {'apiGroups': ['apps'], 'resources': ['deployments', 'statefulsets'], 'verbs': ['get', 'list']}
+                    compute = sorted(['execution-worker', 'sql-worker', 'code-analyzer', 'image-analyzer',
+                                      'cpp-runner', 'csharp-runner', 'java-runner', 'python-runner', 'pascal-runner', 'javascript-runner'])
+                    expected_rules = [read] + [{'apiGroups': ['apps'], 'resources': [r], 'resourceNames': compute, 'verbs': ['patch']}
+                                               for r in ('deployments/scale', 'deployments')]
+                elif name == DB_NAMESPACE + '-node-agent-read':
+                    expected_rules = [{'apiGroups': ['apps'], 'resources': ['deployments', 'statefulsets'], 'verbs': ['get', 'list']}]
                 require(profile == 'all-api' and item['rules'] == expected_rules,
                         f'{profile}: unexpected RBAC permissions on {name}')
             if kind in ('ClusterRoleBinding', 'RoleBinding'):
                 require(profile == 'all-api' and item['subjects'] == [{'kind': 'ServiceAccount',
-                        'name': 'taskforge-lab-observability', 'namespace': LAB_NAMESPACE}]
+                        'name': 'taskforge-lab-node-agent' if '-node-agent-' in name else 'taskforge-lab-observability', 'namespace': LAB_NAMESPACE}]
                         and item['roleRef'] == {'apiGroup': 'rbac.authorization.k8s.io',
                         'kind': kind.removesuffix('Binding'), 'name': name}, f'{profile}: unexpected RBAC binding {name}')
             if kind == 'Service':
@@ -66,8 +74,15 @@ def inspect_profile(profile: str) -> None:
                         f'{profile}: public service {name}')
                 require(not item['spec'].get('externalIPs'), f'{profile}: external service IP {name}')
             if kind == 'Deployment':
-                require(item['spec']['replicas'] == 1, f'{profile}: unexpected replication {name}')
-            if kind in ('Job', 'Deployment'):
+                # Parallel terminals use separate one-job Pods, never a larger
+                # semaphore inside the shared user process namespace.
+                interactive = {'cpp-runner', 'csharp-runner', 'java-runner', 'python-runner', 'pascal-runner'}
+                expected_replicas = 2 if profile == 'all-api' and name in interactive else 1
+                require(item['spec']['replicas'] == expected_replicas, f'{profile}: unexpected replication {name}')
+            if kind == 'DaemonSet':
+                require(profile == 'all-api' and name == 'taskforge-node-agent', f'{profile}: unexpected DaemonSet {name}')
+                require(item['spec']['updateStrategy']['rollingUpdate'] == {'maxUnavailable': 1, 'maxSurge': 0}, 'Node Agent surge forbidden')
+            if kind in ('Job', 'Deployment', 'DaemonSet'):
                 pod = item['spec']['template']['spec']
                 require(not pod.get('hostNetwork') and not pod.get('hostPID') and
                         not pod.get('hostIPC'), f'{profile}: host namespace exposure {name}')
@@ -75,7 +90,7 @@ def inspect_profile(profile: str) -> None:
                 require(pod.get('automountServiceAccountToken') is False, f'{profile}: automatic API token on {name}')
                 tokens = [source for v in pod.get('volumes', []) for source in v.get('projected', {}).get('sources', [])
                           if 'serviceAccountToken' in source]
-                require(len(tokens) == (1 if kind == 'Deployment' and name == 'observability-api' else 0),
+                require(len(tokens) == (1 if (kind, name) in (('Deployment', 'observability-api'), ('DaemonSet', 'taskforge-node-agent')) else 0),
                         f'{profile}: unexpected projected service account token on {name}')
                 for volume in pod.get('volumes', []):
                     require('hostPath' not in volume, f'{profile}: host-mounted volume {name}')
@@ -87,7 +102,7 @@ def inspect_profile(profile: str) -> None:
                     if name == 'local-gateway':
                         require(c['image'] == GATEWAY_IMAGE,
                                 f'{profile}: unreviewed gateway version {c["image"]}')
-                    if name.endswith('-api') or name.startswith('migrate-') or name in ('front', 'rating-worker'):
+                    if name.endswith('-api') or name.startswith('migrate-') or name in ('front', 'rating-worker', 'taskforge-node-agent'):
                         require(c['image'].startswith(LAB_REGISTRY),
                                 f'{profile}: production image in {name}')
         policy = next((r for r in resources if r['kind'] == 'NetworkPolicy'), None)

@@ -146,17 +146,14 @@ func (c *InternalClient) Register(ctx context.Context, registration Registration
 	}
 	return registered, nil
 }
-func (c *InternalClient) Capabilities(ctx context.Context, worker string, targets []string, concurrency int) error {
-	if targets == nil {
-		targets = []string{}
+func (c *InternalClient) Claim(ctx context.Context, worker, id string, generation int, target string) (*Job, error) {
+	if !uuidRE.MatchString(id) || generation < 0 || !hashRE.MatchString(target) {
+		return nil, nil
 	}
-	return c.request(ctx, "execution", "POST", "/api/internal/execution/sql-capabilities", map[string]any{"workerId": worker, "targets": targets, "concurrency": concurrency}, nil, 8*time.Second)
-}
-func (c *InternalClient) Claim(ctx context.Context, worker string, targets []string) (*Job, error) {
 	var result struct {
 		Job *Job `json:"job"`
 	}
-	e := c.request(ctx, "execution", "POST", "/api/internal/execution/sql-jobs/claim-next", map[string]any{"workerId": worker, "kinds": []string{"sql-check", "sql-preview", "sql-materialize"}, "targets": targets}, &result, 8*time.Second)
+	e := c.request(ctx, "execution", "POST", "/api/internal/execution/sql-jobs/"+id+"/claim", map[string]any{"workerId": worker, "generation": generation, "target": target}, &result, 8*time.Second)
 	if e != nil {
 		return nil, e
 	}
@@ -164,7 +161,7 @@ func (c *InternalClient) Claim(ctx context.Context, worker string, targets []str
 		return nil, nil
 	}
 	j := result.Job
-	if !uuidRE.MatchString(j.ID) || j.LeaseToken == nil || !uuidRE.MatchString(*j.LeaseToken) || j.LeaseExpiresAt == nil || j.LeaseExpiresAt.Before(time.Now().Add(5*time.Second)) || j.Status != "running" || !contains(targets, j.Payload.Profile.Fingerprint) || !contains([]string{"sql-check", "sql-preview", "sql-materialize"}, j.Kind) {
+	if !uuidRE.MatchString(j.ID) || j.LeaseToken == nil || !uuidRE.MatchString(*j.LeaseToken) || j.LeaseExpiresAt == nil || j.LeaseExpiresAt.Before(time.Now().Add(5*time.Second)) || j.Status != "running" || j.ID != id || j.Payload.Profile.Fingerprint != target || !contains([]string{"sql-check", "sql-preview", "sql-materialize"}, j.Kind) {
 		return nil, Unavailable("The durable SQL queue returned an incompatible or expired lease.")
 	}
 	return j, nil

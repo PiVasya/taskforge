@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"taskforge/sqlworker/internal/compute"
 	"taskforge/sqlworker/internal/native"
-	"taskforge/sqlworker/internal/wakeup"
 	"time"
 )
 
@@ -17,7 +17,7 @@ type Config struct {
 	WorkerID, Cache, TasksURL, ExecutionURL, InternalKey string
 	Concurrency, HealthPort                              int
 	Pool                                                 PoolOptions
-	Broker                                               wakeup.Config
+	Broker                                               compute.Config
 	Engines                                              []ServerConfig
 	Debug, RequireAllEngines                             bool
 }
@@ -80,7 +80,7 @@ func LoadConfig() (c Config, err error) {
 	}
 	c.Pool.IdleReady = time.Duration(ready) * time.Second
 	c.Pool.IdleGolden = time.Duration(golden) * time.Second
-	c.Broker = wakeup.Config{Host: env("RABBITMQ_HOST", "rabbitmq"), Port: env("RABBITMQ_PORT", "5672"), VHost: env("RABBITMQ_VHOST", "/"), User: os.Getenv("RABBITMQ_USER"), Password: os.Getenv("RABBITMQ_PASSWORD")}
+	c.Broker = compute.Config{Host: env("RABBITMQ_HOSTS", env("RABBITMQ_HOST", "rabbitmq")), Port: env("RABBITMQ_PORT", "5672"), VHost: env("RABBITMQ_VHOST", "/"), User: os.Getenv("RABBITMQ_USER"), Password: os.Getenv("RABBITMQ_PASSWORD")}
 	c.Debug = env("TASKFORGE_DEBUG_LOGS", "1") == "1"
 	c.RequireAllEngines = env("SQL_REQUIRE_ALL_ENGINES", "0") == "1"
 	for _, engine := range []struct{ name, prefix, port, user string }{{"postgresql", "SQL_POSTGRES_", "5432", "postgres"}, {"mysql", "SQL_MYSQL_", "3306", "root"}} {

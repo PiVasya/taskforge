@@ -27,6 +27,27 @@ internal static class IdentityApiCommonService
     {
         var limiter = http.RequestServices.GetRequiredService<IdentityAuthRateLimiter>();
         var decision = await limiter.CheckAsync(http, bucket, identity, http.RequestAborted);
+        return RateLimitResult(http, decision);
+    }
+
+    internal static Task<IdentityRateLimitDecision> CheckAuthNetworkAsync(HttpContext http, string bucket)
+        => http.RequestServices.GetRequiredService<IdentityAuthRateLimiter>().CheckNetworkAsync(http, bucket, http.RequestAborted);
+
+    internal static Task<IdentityRateLimitDecision> CheckAuthAccountAsync(HttpContext http, string bucket, Guid userId)
+        => http.RequestServices.GetRequiredService<IdentityAuthRateLimiter>().CheckAccountAsync(bucket, userId, http.RequestAborted);
+
+    internal static IResult? RateLimitResult(HttpContext http, IdentityRateLimitDecision decision)
+    {
+        http.Response.Headers.CacheControl = "no-store";
+        if (decision.Unavailable)
+        {
+            http.Response.Headers.RetryAfter = decision.RetryAfterSeconds.ToString();
+            return Microsoft.AspNetCore.Http.Results.Json(new
+            {
+                message = "Проверка безопасности временно недоступна. Повторите попытку позже.",
+                code = "AUTH_RATE_LIMIT_UNAVAILABLE"
+            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         http.Response.Headers["X-RateLimit-Limit"] = decision.Limit.ToString();
         http.Response.Headers["X-RateLimit-Remaining"] = decision.Remaining.ToString();
         if (decision.Allowed) return null;

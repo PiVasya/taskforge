@@ -267,6 +267,10 @@ class EntrypointTests(unittest.TestCase):
         p = subprocess.run(['bash', str(LOCAL/'install-fedora.sh'), '--help'], capture_output=True, text=True, timeout=5)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('--prepare-only', p.stdout)
+        self.assertIn('--images local|ghcr', p.stdout)
+        p = subprocess.run(['bash', str(LOCAL/'install-fedora.sh'), '--images', 'latest'], capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('Choose --images local or ghcr', p.stderr)
         p = subprocess.run(['bash', str(LOCAL/'install-fedora.sh'), '--profile', 'prod'], capture_output=True, text=True, timeout=5)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('Choose core or all-api', p.stderr)
@@ -338,7 +342,7 @@ if [[ "$MOCK_FAIL" == 1 ]]; then false; fi
                     subprocess.run(['flock', '-n', str(lock), 'true'], check=True, timeout=5)
 
     def test_scripts_executable_and_syntax(self):
-        for path in (LOCAL/'install-fedora.sh', LOCAL/'build-images.sh', LOCAL/'run-local.sh'):
+        for path in (LOCAL/'install-fedora.sh', LOCAL/'build-images.sh', LOCAL/'pull-release-images.sh', LOCAL/'run-local.sh'):
             self.assertTrue(path.stat().st_mode & 0o111, str(path))
             subprocess.run(['bash','-n',str(path)],check=True,timeout=5)
 
@@ -406,6 +410,8 @@ class DeploymentTests(unittest.TestCase):
                 shutil.copy2(LOCAL/name, scripts/name)
             for name in ('guard-local-context','install-db','create-databases','smoke-write','init-secrets'):
                 f=scripts/(name+'.sh'); f.write_text('#!/bin/sh\nexit 0\n'); f.chmod(0o755)
+            # The CRI/storage boundary has its own focused behavior tests.
+            (scripts/'check-image-cache.py').write_text("import os, sys\nwith open(os.environ['MOCK_CALLS'], 'a') as f: f.write('check-image-cache\\n')\nsys.exit(os.environ['MOCK_FAIL'] == 'image-cache')\n")
             # Key provisioning and the live runtime smoke test have dedicated tests.
             (scripts/'init-execution-keys.py').write_text('pass\n')
             (scripts/'prepare-sql-runtime.py').write_text("import json\nprint(json.dumps({'postgres':'docker.io/library/postgres@sha256:'+'1'*64,'mysql':'docker.io/library/mysql@sha256:'+'2'*64}))\n")
@@ -428,6 +434,7 @@ case " $* " in
     printf '%s\n' '{"items":[{"status":{"addresses":[{"type":"InternalIP","address":"192.168.10.2"}]}}]}' ;;
   *' get job '*) exit 1 ;;
   *' rollout status deployment/support-api '*) [[ "$MOCK_FAIL" != rollout ]] || exit 7 ;;
+  *' rollout status daemonset/taskforge-node-agent '*) [[ "$MOCK_FAIL" != agent ]] || exit 7 ;;
   *' get namespace/taskforge-k3s-lab '*)
     [[ "$MOCK_FAIL" != retirement ]] || exit 8
     printf '%s\n' '{"metadata":{"labels":{"taskforge.io/use":"k3s-isolated-lab"}}}' ;;
@@ -460,20 +467,29 @@ exit 0
                 if profile=='all-api':
                     for name in ('ai-api','support-api','minecraft-api','files-api','notifications-api','observability-api'):
                         self.assertIn('deployment/'+name,expected)
-                failures=('', 'rollout', 'storage', 'runtime', 'retirement') if profile=='all-api' else ('',)
+                failures=('', 'rollout', 'agent', 'storage', 'runtime', 'retirement', 'image-cache') if profile=='all-api' else ('',)
                 for failure in failures:
                     with self.subTest(profile=profile,failure=failure or 'none'):
                         calls.unlink(missing_ok=True)
                         p=subprocess.run(['bash',str(scripts/'run-local.sh'),str(ROOT),profile],env=dict(env,MOCK_FAIL=failure),text=True,capture_output=True,timeout=60)
                         self.assertEqual(p.returncode==0,not failure,p.stdout+p.stderr)
                         commands=[line.rstrip('\t').split('\t') for line in calls.read_text().splitlines()]
+                        if failure == 'image-cache':
+                            self.assertIn(['check-image-cache'], commands)
+                            self.assertFalse(any('apply' in x or 'delete' in x or 'restart' in x for x in commands))
+                            continue
                         restarted=[x[-1] for x in commands if 'rollout' in x and 'restart' in x]
-                        self.assertCountEqual(restarted,expected)
-                        statuses=[(i,next(y for y in x if y.startswith('deployment/'))) for i,x in enumerate(commands) if 'rollout' in x and 'status' in x]
+                        agent_expected=profile=='all-api' and failure!='rollout'
+                        self.assertCountEqual(restarted,expected+(['daemonset/taskforge-node-agent'] if agent_expected else []))
+                        statuses=[(i,next(y for y in x if y.startswith(('deployment/','daemonset/')))) for i,x in enumerate(commands) if 'rollout' in x and 'status' in x]
                         checked=[name for _,name in statuses if name in expected]
                         gateway=[i for i,x in enumerate(commands) if x==['verify-storage','gateway']]
                         retirement=[i for i,x in enumerate(commands) if 'get' in x and 'namespace/taskforge-k3s-lab' in x]
-                        if failure=='rollout':
+                        self.assertEqual('daemonset/taskforge-node-agent' in [name for _,name in statuses],agent_expected)
+                        if failure=='agent':
+                            self.assertCountEqual(checked,expected)
+                            self.assertFalse(gateway or retirement)
+                        elif failure=='rollout':
                             self.assertIn('deployment/support-api',checked)
                             self.assertFalse(gateway or retirement)
                         else:
@@ -486,9 +502,9 @@ exit 0
                                 self.assertEqual(len(retirement),1)
                                 self.assertGreater(retirement[0],gateway[0])
                         runtime=[x for x in commands if x==['verify-code-runtime']]
-                        self.assertEqual(bool(runtime),profile=='all-api' and failure not in ('rollout','storage'))
+                        self.assertEqual(bool(runtime),profile=='all-api' and failure not in ('rollout','agent','storage'))
                         scales=[x for x in commands if 'scale' in x]
-                        self.assertEqual(bool(scales),profile=='all-api' and failure in ('rollout','storage','runtime'))
+                        self.assertEqual(bool(scales),profile=='all-api' and failure in ('rollout','agent','storage','runtime'))
                         if scales:
                             self.assertIn('taskforge.io/local-runtime=true',scales[0])
                             self.assertIn('--replicas=0',scales[0])

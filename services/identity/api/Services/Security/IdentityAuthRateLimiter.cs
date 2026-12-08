@@ -1,107 +1,99 @@
-using System.Collections.Concurrent;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using StackExchange.Redis;
 
 namespace TaskForge.Identity.Api.Services.Security;
 
-public sealed record IdentityRateLimitDecision(bool Allowed, int Limit, int Remaining, int RetryAfterSeconds);
+public sealed record IdentityRateLimitDecision(bool Allowed, int Limit, int Remaining, int RetryAfterSeconds, bool Unavailable = false);
 
+// A single authoritative counter store for every API replica, including the
+// local lab. Never allow password checks against a process-local fallback.
 public sealed class IdentityAuthRateLimiter(IServiceProvider services, ILogger<IdentityAuthRateLimiter> logger)
 {
     private const string IncrementScript = """
-        local count = redis.call('INCR', KEYS[1])
-        if count == 1 then
-          redis.call('EXPIRE', KEYS[1], ARGV[1])
+        local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+        local limit = tonumber(ARGV[1])
+        if count < limit then
+          count = redis.call('INCR', KEYS[1])
+        else
+          count = limit + 1
         end
         local ttl = redis.call('TTL', KEYS[1])
+        if ttl < 0 then
+          redis.call('EXPIRE', KEYS[1], ARGV[2])
+          ttl = tonumber(ARGV[2])
+        end
         return { count, ttl }
         """;
 
-    private sealed record LocalCounter(long Window, int Count);
-
     private readonly IConnectionMultiplexer? _redis = services.GetService<IConnectionMultiplexer>();
-    private readonly ILogger<IdentityAuthRateLimiter> _logger = logger;
-    private readonly ConcurrentDictionary<string, LocalCounter> _local = new(StringComparer.Ordinal);
 
-    public async Task<IdentityRateLimitDecision> CheckAsync(
-        HttpContext http,
-        string bucket,
-        string? identity,
-        CancellationToken cancellationToken)
+    // Called before database lookup, token validation, or expensive password
+    // hashing. The gateway replaces X-TaskForge-Client-IP; Identity is private
+    // and only trusted workloads may connect to it. Never trust arbitrary
+    // X-Forwarded-For or X-Real-IP supplied by a caller.
+    public async Task<IdentityRateLimitDecision> CheckNetworkAsync(HttpContext http, string bucket, CancellationToken ct)
     {
         var (limit, window) = ResolveRule(bucket);
         var network = Hash(ResolveNetworkAddress(http));
-        var normalizedIdentity = NormalizeIdentity(identity);
-        var identityKey = Hash(normalizedIdentity);
-        var ownerKey = $"tf:identity:rl:{bucket}:owner:{network}:{identityKey}";
-        var networkKey = $"tf:identity:rl:{bucket}:network:{network}";
-
-        var owner = await IncrementAsync(ownerKey, limit, window, cancellationToken);
-        if (!owner.Allowed) return owner;
-
-        var networkRule = ResolveNetworkRule(bucket, limit, window);
-        var networkDecision = await IncrementAsync(networkKey, networkRule.Limit, networkRule.Window, cancellationToken);
-        if (!networkDecision.Allowed) return networkDecision;
-
-        var secondaryRule = ResolveSecondaryNetworkRule(bucket);
-        if (secondaryRule is not null)
-        {
-            var secondaryKey = $"tf:identity:rl:{bucket}:network:{secondaryRule.Value.Suffix}:{network}";
-            var secondaryDecision = await IncrementAsync(
-                secondaryKey,
-                secondaryRule.Value.Limit,
-                secondaryRule.Value.Window,
-                cancellationToken);
-            if (!secondaryDecision.Allowed) return secondaryDecision;
-        }
-
-        return owner;
+        var rule = bucket == "register" ? (20, TimeSpan.FromHours(1)) : (checked(limit * 10), window);
+        var result = await IncrementAsync($"tf:identity:rl:v2:{bucket}:network:{network}", rule.Item1, rule.Item2, ct);
+        if (!result.Allowed || bucket != "register") return result;
+        return await IncrementAsync($"tf:identity:rl:v2:{bucket}:network:daily:{network}", 80, TimeSpan.FromDays(1), ct);
     }
 
-    private async Task<IdentityRateLimitDecision> IncrementAsync(string key, int limit, TimeSpan window, CancellationToken cancellationToken)
+    // An account ID, not an IP+login pair, is the canonical identity for a
+    // resolved user. Different IPs, aliases and replicas spend the same budget.
+    public Task<IdentityRateLimitDecision> CheckAccountAsync(string bucket, Guid userId, CancellationToken ct)
+        => CheckTargetAsync(bucket, "account", userId.ToString("N"), ct);
+
+    public Task<IdentityRateLimitDecision> CheckAccountWindowAsync(string bucket, Guid userId, int limit, TimeSpan window, CancellationToken ct)
+        => IncrementAsync($"tf:identity:rl:v2:{bucket}:account:{Hash(userId.ToString("N"))}", limit, window, ct);
+
+    public Task<IdentityRateLimitDecision> CheckChallengeAsync(string bucket, string challenge, int limit, TimeSpan window, CancellationToken ct)
+        => IncrementAsync($"tf:identity:rl:v2:{bucket}:challenge:{Hash(challenge)}", limit, window, ct);
+
+    private Task<IdentityRateLimitDecision> CheckTargetAsync(string bucket, string scope, string identity, CancellationToken ct)
     {
-        if (_redis is not null)
+        var (limit, window) = ResolveRule(bucket);
+        return IncrementAsync($"tf:identity:rl:v2:{bucket}:{scope}:{Hash(NormalizeIdentity(identity))}", limit, window, ct);
+    }
+
+    public Task<IdentityRateLimitDecision> CheckIdentityAsync(string bucket, string identity, CancellationToken ct)
+        => CheckTargetAsync(bucket, "identity", identity, ct);
+
+    public async Task<IdentityRateLimitDecision> CheckAsync(HttpContext http, string bucket, string? identity, CancellationToken cancellationToken)
+    {
+        var network = await CheckNetworkAsync(http, bucket, cancellationToken);
+        if (!network.Allowed || string.IsNullOrWhiteSpace(identity)) return network;
+        return await CheckIdentityAsync(bucket, identity, cancellationToken);
+    }
+
+    private async Task<IdentityRateLimitDecision> IncrementAsync(string key, int limit, TimeSpan window, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (_redis is null) return new(false, limit, 0, 5, true);
+        try
         {
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var db = _redis.GetDatabase();
-                var windowSeconds = System.Math.Max(1, (int)window.TotalSeconds);
-                var result = await db.ScriptEvaluateAsync(
-                    IncrementScript,
-                    new RedisKey[] { key },
-                    new RedisValue[] { windowSeconds });
-                var values = (RedisResult[]?)result;
-                if (values is null || values.Length < 2)
-                {
-                    throw new InvalidOperationException("Redis rate limiter script returned an invalid result.");
-                }
-
-                var count = (long)values[0];
-                var ttlSeconds = (long)values[1];
-                var retryAfter = System.Math.Max(1, ttlSeconds > 0 ? (int)ttlSeconds : windowSeconds);
-                return new IdentityRateLimitDecision(count <= limit, limit, System.Math.Max(0, limit - (int)count), count <= limit ? 0 : retryAfter);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogWarning("Redis auth rate limiter failed; identity-api is using its process-local safety fallback.");
-            }
+            var seconds = System.Math.Max(1, (int)System.Math.Ceiling(window.TotalSeconds));
+            var result = await _redis.GetDatabase().ScriptEvaluateAsync(IncrementScript,
+                new RedisKey[] { key }, new RedisValue[] { limit, seconds }).WaitAsync(ct);
+            var values = (RedisResult[]?)result;
+            if (values is null || values.Length != 2)
+                throw new InvalidOperationException("Invalid rate limiter response.");
+            var count = (long)values[0];
+            var ttl = (long)values[1];
+            if (count < 1 || count > limit + 1L || ttl < 0)
+                throw new InvalidOperationException("Invalid rate limiter counter.");
+            return new(count <= limit, limit, (int)System.Math.Max(0, limit - count), count <= limit ? 0 : (int)System.Math.Max(1, ttl));
         }
-
-        var seconds = System.Math.Max(1, (int)window.TotalSeconds);
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var windowId = now / seconds;
-        var localKey = $"{key}:{windowId}";
-        var counter = _local.AddOrUpdate(localKey, _ => new LocalCounter(windowId, 1), (_, old) => new LocalCounter(windowId, old.Count + 1));
-        if (_local.Count > 20000)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            foreach (var stale in _local.Where(x => x.Value.Window < windowId - 2).Take(2000)) _local.TryRemove(stale.Key, out _);
+            logger.LogWarning("Auth rate limiter unavailable: {ErrorType}", ex.GetType().Name);
+            return new(false, limit, 0, 5, true);
         }
-
-        var retry = System.Math.Max(1, seconds - (int)(now % seconds));
-        return new IdentityRateLimitDecision(counter.Count <= limit, limit, System.Math.Max(0, limit - counter.Count), counter.Count <= limit ? 0 : retry);
     }
 
     private static (int Limit, TimeSpan Window) ResolveRule(string bucket) => bucket switch
@@ -116,42 +108,29 @@ public sealed class IdentityAuthRateLimiter(IServiceProvider services, ILogger<I
         _ => (60, TimeSpan.FromMinutes(1))
     };
 
-    private static (int Limit, TimeSpan Window) ResolveNetworkRule(string bucket, int ownerLimit, TimeSpan ownerWindow)
-        => bucket switch
-        {
-            "register" => (20, TimeSpan.FromHours(1)),
-            _ => (checked(ownerLimit * 10), ownerWindow)
-        };
-
-    private static (int Limit, TimeSpan Window, string Suffix)? ResolveSecondaryNetworkRule(string bucket)
-        => bucket switch
-        {
-            "register" => (80, TimeSpan.FromDays(1), "daily"),
-            _ => null
-        };
-
-    private static string ResolveNetworkAddress(HttpContext http)
+    internal static string ResolveNetworkAddress(HttpContext http)
     {
-        foreach (var value in new[]
-                 {
-                     http.Request.Headers["X-TaskForge-Client-IP"].FirstOrDefault(),
-                     http.Request.Headers["X-Real-IP"].FirstOrDefault(),
-                     http.Connection.RemoteIpAddress?.ToString()
-                 })
+        var header = http.Request.Headers["X-TaskForge-Client-IP"];
+        var address = header.Count == 1 && IPAddress.TryParse(header[0], out var forwarded)
+            ? forwarded : http.Connection.RemoteIpAddress;
+        if (address is null) return "unknown";
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        if (address.AddressFamily == AddressFamily.InterNetworkV6)
         {
-            if (IPAddress.TryParse(value, out var address)) return address.MapToIPv6().ToString();
+            // IPv6 privacy addresses may change freely inside a /64.
+            var bytes = address.GetAddressBytes();
+            Array.Clear(bytes, 8, 8);
+            return new IPAddress(bytes).ToString() + "/64";
         }
-        return "unknown";
+        return address.ToString();
     }
 
-
-    private static string NormalizeIdentity(string? value)
+    private static string NormalizeIdentity(string value)
     {
-        if (string.IsNullOrWhiteSpace(value)) return "none";
         var normalized = value.Trim().ToLowerInvariant();
         return normalized[..System.Math.Min(normalized.Length, 320)];
     }
 
     private static string Hash(string value)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant()[..24];
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
 }

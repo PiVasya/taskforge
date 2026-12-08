@@ -5,16 +5,21 @@ umask 077
 THIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$THIS/../../../.." && pwd)"
 PROFILE=all-api
+IMAGE_SOURCE=local
+# Never inherit a published-image map from a previous shell invocation.
+unset TASKFORGE_LOCAL_RELEASE_IMAGES
 PREPARE=0
 SERVE=1
 K3S_VERSION='v1.36.6+k3s1'
 STAGE=arguments
 fail(){ printf 'BLOCKED [%s]: %s\n' "$STAGE" "$*" >&2; exit 2; }
 usage(){ cat <<'EOF'
-Usage: bash infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh [--profile core|all-api] [--prepare-only] [--no-serve]
+Usage: bash infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh [--profile core|all-api] [--images local|ghcr] [--prepare-only] [--no-serve]
 Run as your normal Fedora user with sudo access, NOT sudo bash.
 Default: prepare host, build source images, deploy all-api, check site, then
 keep loopback port-forward in foreground. Ctrl-C stops only port-forward.
+--images local   build current checkout (default, includes uncommitted changes)
+--images ghcr    pull compatible images from successful cluster branch CI
 --prepare-only  install/check host and Kubernetes network, no app build/deploy
 --no-serve      finish after site smoke check; no persistent port-forward
 This is the isolated, single-node RF1 lab, not a production installer.
@@ -24,6 +29,7 @@ while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --profile) (($# >= 2)) || fail 'Missing profile'; PROFILE="$2"; shift ;;
+    --images) (($# >= 2)) || fail 'Missing image source'; IMAGE_SOURCE="$2"; shift ;;
     --prepare-only) PREPARE=1 ;;
     --no-serve) SERVE=0 ;;
     *) fail "Unknown argument: $1" ;;
@@ -31,6 +37,7 @@ while (($#)); do
   shift
 done
 [[ "$PROFILE" == core || "$PROFILE" == all-api ]] || fail 'Choose core or all-api'
+[[ "$IMAGE_SOURCE" == local || "$IMAGE_SOURCE" == ghcr ]] || fail 'Choose --images local or ghcr'
 (( EUID != 0 )) || fail 'Run as your normal user; installer invokes sudo only for host operations.'
 [[ -f "$ROOT/00_AI_READ_THIS_FIRST.md" ]] || fail 'Missing TaskForge source checkout'
 [[ -r /etc/os-release ]] || fail 'Cannot identify operating system'
@@ -70,7 +77,7 @@ step(){ STAGE="$1"; printf '\n========== %s ==========\n' "$STAGE"; }
 cd "$ROOT"
 
 step 'Host audit and packages'
-printf 'Fedora %s; profile=%s; source=%s\n' "${VERSION_ID:-unknown}" "$PROFILE" "$ROOT"
+printf 'Fedora %s; profile=%s; images=%s; source=%s\n' "${VERSION_ID:-unknown}" "$PROFILE" "$IMAGE_SOURCE" "$ROOT"
 free -h || true
 df -h "$ROOT" /var/lib /tmp
 ram_kib=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
@@ -96,6 +103,12 @@ node -e 'if (+process.versions.node.split(".")[0] < 22) process.exit(1)' || fail
 helm version --short
 if (( ! PREPARE )); then
   python3 "$ROOT/scripts/ci/check-database-table-ownership.py" || fail 'EF model ownership check failed; review source migrations first'
+fi
+
+if (( ! PREPARE )) && [[ "$IMAGE_SOURCE" == ghcr ]]; then
+  step 'Resolve published images from successful GitHub Actions'
+  TASKFORGE_LOCAL_RELEASE_IMAGES="$(python3 "$THIS/resolve-release-images.py" "$PROFILE")"
+  export TASKFORGE_LOCAL_RELEASE_IMAGES
 fi
 
 step 'Docker audit (local socket only)'
@@ -128,15 +141,17 @@ else
   DOCKER=("$DOCKER_BIN" --host unix:///var/run/docker.sock)
 fi
 export TASKFORGE_LOCAL_DOCKER_HOST=unix:///var/run/docker.sock
-if ! "${DOCKER[@]}" buildx version >/dev/null 2>&1; then
-  # Don't mix distro plugins with a third-party Docker CE installation.
-  if rpm -q moby-engine >/dev/null 2>&1; then
-    sudo dnf install -y docker-buildx
-  else
-    fail 'Existing Docker distribution needs its matching Buildx plugin'
+if [[ "$IMAGE_SOURCE" == local ]]; then
+  if ! "${DOCKER[@]}" buildx version >/dev/null 2>&1; then
+    # Don't mix distro plugins with a third-party Docker CE installation.
+    if rpm -q moby-engine >/dev/null 2>&1; then
+      sudo dnf install -y docker-buildx
+    else
+      fail 'Existing Docker distribution needs its matching Buildx plugin'
+    fi
   fi
+  "${DOCKER[@]}" buildx version
 fi
-"${DOCKER[@]}" buildx version
 printf 'Existing Compose containers (retained):\n'
 "${DOCKER[@]}" ps -a --filter label=com.docker.compose.project --format '{{.Names}} | {{.Label "com.docker.compose.project"}} | {{.Status}}'
 python3 "$THIS/fedora-preflight.py" docker-networks
@@ -272,10 +287,17 @@ if ((PREPARE)); then echo 'SUCCESS: Fedora host and K3s network prepared; no Tas
 
 step 'Protect existing credentials'
 bash "$THIS/init-secrets.sh" --check-only
+step 'Check kubelet image filesystem before preparing images'
+python3 "$THIS/check-image-cache.py" --storage
 step 'Preflight infrastructure images (K3s containerd)'
 bash "$THIS/preflight-images.sh" "$ROOT" "$PROFILE"
-step 'Build exact checkout images (Docker cache)'
-bash "$THIS/build-images.sh" "$ROOT" "$PROFILE"
+if [[ "$IMAGE_SOURCE" == local ]]; then
+  step 'Build exact checkout images (Docker cache)'
+  bash "$THIS/build-images.sh" "$ROOT" "$PROFILE"
+else
+  step 'Pull published application images (K3s cache)'
+  bash "$THIS/pull-release-images.sh" "$ROOT" "$PROFILE"
+fi
 step 'Deploy YugabyteDB and TaskForge'
 bash "$THIS/run-local.sh" "$ROOT" "$PROFILE"
 

@@ -22,9 +22,8 @@ for project in \
   tools/csharp-runner-policy-check/TaskForge.CSharpRunner.PolicyCheck.csproj \
   tools/browser-url-policy-check/TaskForge.Browser.UrlPolicyCheck.csproj \
   tools/browser-session-access-check/TaskForge.Browser.SessionAccessCheck.csproj \
-  tools/sql-domain-check/TaskForge.Sql.DomainCheck.csproj \
-  tools/cluster-telemetry-check/ClusterTelemetryCheck.csproj; do
+  tools/sql-domain-check/TaskForge.Sql.DomainCheck.csproj; do
   dotnet run --project "$project" -c Release
 done
 bash plugins/minecraft/minecraft-plugin-folia/CustomMobTweaksPlugin/scripts/test-combat-rules.sh
-echo 'PASS: runner/analyzer, access/SQL policies, telemetry and plugin behavior.'
+echo 'PASS: runner/analyzer, access/SQL policies and plugin behavior.'

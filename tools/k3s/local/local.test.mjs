@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {render, DATABASE_SERVICES, BACKGROUND_DB_CONSUMERS, EXTRA_DATABASES} from '../manifest.mjs';
-import {CORE_NAMES,OPTIONAL_NAMES,buildLocalManifests,gatewayConfig,writeLocalFiles,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG,GATEWAY_IMAGE,GATEWAY_VERSION} from './generate.mjs';
+import {CORE_NAMES,OPTIONAL_NAMES,buildLocalManifests,localImageNames,gatewayConfig,writeLocalFiles,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG,GATEWAY_IMAGE,GATEWAY_VERSION} from './generate.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
 const patchLab=path.resolve(root,'../../../payload/infrastructure/k8s/taskforge-yugabyte/local');
@@ -156,11 +156,11 @@ test('SeaweedFS uses dedicated volume, scoped credentials, private S3 and indepe
   const svc=m.infra.find(x=>x.kind==='Service'&&x.metadata.name==='seaweedfs');
   assert.deepEqual(svc.spec.ports.map(x=>x.port),[8333]);
   const ingress=m.infra.find(x=>x.metadata.name==='seaweedfs-s3-only');
-  assert.deepEqual(ingress.spec.ingress,[{from:[{podSelector:{matchExpressions:[{key:'taskforge.io/execution-isolated',operator:'DoesNotExist'}]}}],ports:[{protocol:'TCP',port:8333}]}]);
+  assert.deepEqual(ingress.spec.ingress,[{from:[{podSelector:{matchExpressions:[{key:'taskforge.io/execution-isolated',operator:'DoesNotExist'},{key:'taskforge.io/node-control',operator:'DoesNotExist'}]}}],ports:[{protocol:'TCP',port:8333}]}]);
   const config=m.infra.find(x=>x.metadata.name==='taskforge-app-config').data;
   assert.equal(config.S3__Endpoint,'http://seaweedfs:8333');
   assert.equal(config.S3__PublicEndpoint,'http://127.0.0.1:18080');
-  assert.equal(config.ClusterTelemetry__AgentUrls,'');
+  assert.ok(!Object.keys(config).some(key=>key.startsWith('ClusterTelemetry__')));
  }
 });
 
@@ -182,4 +182,32 @@ test('Retired language project absent from local and distributed service invento
  assert.match(gatewayConfig(),/test-assignments/);
  assert.match(gatewayConfig(),/math-assignments/);
  assert.match(gatewayConfig(),/support-api/);
+});
+
+test('Published-image mode pins every application and migration/init container without changing security or storage',()=>{
+ for(const profile of ['core','all-api']){
+  const local=buildLocalManifests(profile);
+  const names=localImageNames(profile);
+  assert.equal(names.length,profile==='core'?7:24);
+  const map=Object.fromEntries(names.map((name,i)=>[name,i.toString(16).padStart(40,'0')]));
+  const published=buildLocalManifests(profile,null,undefined,map);
+  assert.deepEqual(published.infra,local.infra);
+  for(const key of ['jobs','apps','web']){
+   const expected=structuredClone(local[key]);
+   for(const resource of expected.filter(x=>['Job','Deployment','DaemonSet'].includes(x.kind))){
+    const pod=resource.spec.template.spec;
+    for(const c of [...pod.containers,...(pod.initContainers||[])]){
+     if(!c.image.startsWith(LOCAL_IMAGE_PREFIX+'/'))continue;
+     const name=c.image.split('/').at(-1).split(':')[0];
+     c.image=`${LOCAL_IMAGE_PREFIX}/${name}:${map[name]}`;
+     assert.equal(c.imagePullPolicy,'Never');
+    }
+   }
+   assert.deepEqual(published[key],expected);
+  }
+  assert.throws(()=>buildLocalManifests(profile,null,undefined,{}),/inventory/);
+  assert.throws(()=>buildLocalManifests(profile,null,undefined,{...map,extra:'a'.repeat(40)}),/inventory/);
+  assert.throws(()=>buildLocalManifests(profile,null,undefined,{...map,front:'cluster-v2'}),/Invalid published image SHA/);
+  assert.deepEqual(buildLocalManifests(profile),local,'switching back must not retain GHCR references');
+ }
 });

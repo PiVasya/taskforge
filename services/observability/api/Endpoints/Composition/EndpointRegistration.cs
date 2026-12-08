@@ -20,6 +20,7 @@ internal static partial class ObservabilityApiEndpoints
         MapAccountIntelligenceInternalEndpoints(app);
         MapAccountLifecycleInternalEndpoints(app);
         MapSystemStatusEndpoints(app);
+        MapClusterControlEndpoints(app);
         MapAnalyticsEndpoints(app);
 
         return app;

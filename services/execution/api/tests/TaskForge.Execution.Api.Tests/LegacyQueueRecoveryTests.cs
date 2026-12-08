@@ -15,6 +15,8 @@ public sealed class LegacyQueueRecoveryTests
     [InlineData("running", 3, 3, 8, "Fail")]
     [InlineData("running", 2, 3, 1, "None")]
     [InlineData("queued", 0, 3, 31, "Fail")]
+    [InlineData("dispatched", 0, 3, 31, "Fail")]
+    [InlineData("dispatched", 1, 3, 1, "None")]
     [InlineData("queued", 3, 3, 1, "Fail")]
     [InlineData("queued", 1, 3, 1, "None")]
     public void ExpirationOnlyRequeuesLiveAttemptsWithinBudget(

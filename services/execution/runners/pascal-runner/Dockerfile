@@ -2,17 +2,21 @@ FROM golang:1.23-bookworm AS build
 WORKDIR /src
 COPY go.mod ./
 COPY *.go ./
-COPY security/sandbox_guard.c ./
-COPY security/sandbox_preload.c ./
+COPY security ./security
 RUN mkdir -p /out \
   && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/runner . \
+  && CGO_ENABLED=0 GOOS=linux go test -c -o /out/runner-tests . \
+  && CGO_ENABLED=0 GOOS=linux go test -run '^TestPascalImageSandboxWakeupAndNetworkBoundary$' . \
   && gcc -c -fPIC -O2 -Wall -Wextra -Werror -fvisibility=hidden -fno-stack-protector -fno-builtin \
-      -o /out/taskforge_pascal_sandbox_guard.o sandbox_guard.c \
+      -o /out/taskforge_pascal_sandbox_guard.o security/sandbox_guard.c \
   && gcc -shared -fPIC -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
       -Wl,-z,relro,-z,now,-z,noexecstack \
-      -o /out/libtaskforge_sandbox.so sandbox_preload.c
+      -o /out/libtaskforge_sandbox.so security/sandbox_preload.c
 
-FROM debian:bookworm-slim
+# Mono 6.8 uses TCP loopback for the WinForms X11 wakeup channel. Mono 6.12
+# uses a pipe, removing that conflict with the AF_UNIX-only image sandbox.
+# Keep the native build on bookworm: its older glibc ABI also runs on trixie.
+FROM debian:trixie-slim
 ARG PABCNETC_URL=https://pascalabc.net/downloads/PABCNETC.zip
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -20,7 +24,8 @@ RUN apt-get update \
     fpc binutils util-linux \
     mono-complete libgdiplus \
     xvfb xauth xdotool x11-utils openbox imagemagick \
-    fonts-dejavu-core libgtk2.0-0 \
+    fonts-dejavu-core libgtk2.0-0t64 \
+  && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libmono-system-windows-forms4.0-cil)" ge 6.12 \
   && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /opt/pabcnetc \
@@ -77,6 +82,25 @@ ENV RUNNER_KIND=pascal \
     MONO_REGISTRY_PATH=/tmp/mono-registry \
     PABCNETC=/opt/pabcnetc/pabcnetc.exe
 EXPOSE 8080 9090
+# Recent console compiler archives may omit Lng entirely. Without a language
+# descriptor PascalABC.NET throws before parsing any program on Mono.
+RUN if [ ! -d /opt/pabcnetc/Lng ]; then \
+      mkdir -p /opt/pabcnetc/Lng/English \
+      && printf 'English\nen\n1033\ndefault\n' > /opt/pabcnetc/Lng/English/.LanguageName; \
+    fi
+ENV LANG=C.UTF-8
+# Graphics are an optional capability for now. Enable this gate explicitly with
+# --build-arg TASKFORGE_GRAPHICS_SMOKE=1 to compile AND render under the production
+# seccomp preload and runtime UID, then probe managed/native network denial.
+ARG TASKFORGE_GRAPHICS_SMOKE=0
+COPY --from=build /out/runner-tests /tmp/taskforge-pascal-tests
+RUN if [ "$TASKFORGE_GRAPHICS_SMOKE" = "1" ]; then \
+      TASKFORGE_REQUIRE_GRAPHABC=1 setpriv --reuid=65534 --regid=65534 --clear-groups \
+        /tmp/taskforge-pascal-tests -test.run '^TestGraphABCImageSandboxRuntime$' -test.v; \
+    elif [ "$TASKFORGE_GRAPHICS_SMOKE" != "0" ]; then \
+      echo "TASKFORGE_GRAPHICS_SMOKE must be 0 or 1" >&2; exit 1; \
+    fi \
+  && rm -f /tmp/taskforge-pascal-tests
 USER 65534:65534
 ARG TASKFORGE_DEBUG_LOGS=1
 ENV TASKFORGE_DEBUG_LOGS=${TASKFORGE_DEBUG_LOGS}

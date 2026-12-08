@@ -50,6 +50,8 @@ if [[ "$tooling" == true ]]; then
     test-k3s-yugabyte-replication \
     test-fedora-installer \
     test-local-runtime \
+    test-local-release-images \
+    test-local-image-cache \
     test-retire-language-workloads \
     test-s3-storage; do
     python3 "scripts/ci/$check.py"

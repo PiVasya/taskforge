@@ -29,8 +29,9 @@ A shared dataset does not make two assignments share expected answers.
 
 Execution owns durable jobs, capability-aware SQL claims, exact-profile routing,
 worker leases, requeue and completion delivery. The existing code claim/reaper and
-completion paths explicitly exclude SQL jobs. RabbitMQ fanout is only a wakeup;
-fallback polling and durable jobs remain authoritative. Completion ACK retry does
+completion paths explicitly exclude SQL jobs. RabbitMQ delivers durable job IDs
+to competing consumers subscribed to the exact runtime fingerprint. No worker
+registration or idle claim polling is used. See `docs/operations/distributed-compute-and-node-agent.md`. Completion ACK retry does
 not rerun successful student SQL. Terminal graded delivery is retried durably.
 
 Solutions uses the existing SolutionSubmission, access, quota, rating-dirty and

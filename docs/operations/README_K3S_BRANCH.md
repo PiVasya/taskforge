@@ -8,7 +8,7 @@
 - K3s на одном Linux ПК / VM, один YugabyteDB YSQL universe (один master, один tserver, RF=1, постоянные PVC). **RF=1 не обеспечивает отказоустойчивость** и не создаёт три копии данных.
 - Локальный профиль `core`: фронтенд, gateway, 5 API (`identity`, `education`, `tasks`, `solutions`, `execution`), `rating-worker`, Redis, RabbitMQ и SeaweedFS 4.56 (S3).
 - Отдельные пространства имён `taskforge-k3s-lab` и `taskforge-k3s-lab-db`; базы `taskforge_k3s_*`; секреты создаются локально; доступ к сайту через `127.0.0.1:18080`.
-- Новый CI `.github/workflows/k3s-sandbox-ci.yml`: проверка Kubernetes и Docker-контекстов, .NET 10 build и тесты, все фронтенд-тесты, выбор затронутых OCI-образов из 26, EF-миграции на временной YugabyteDB и отдельные GHCR-образы `taskforge-k3s-lab` с SHA-тегами. **Никакого автоматического деплоя на VPS или в production.**
+- Новый CI `.github/workflows/k3s-sandbox-ci.yml`: проверка Kubernetes и Docker-контекстов, .NET 10 build и тесты, все фронтенд-тесты, выбор затронутых OCI-образов из 27, EF-миграции на временной YugabyteDB и отдельные GHCR-образы `taskforge-k3s-lab` с SHA-тегами. **Никакого автоматического деплоя на VPS или в production.**
 - В исходниках сохранён необязательный функционал других микросервисов, но в режиме `core` он **не развёрнут**. Компиляторные runner'ы и SQL-песочницы тоже не поднимаются.
 - Отдельный проект подготовки по русскому языку (каталог, части A/B, учебные Telegram-боты), LLM-агент и прежние `deploy/prod`, `deploy/dev`, `deploy/cluster`, `scripts/prod`, `develop-*` workflows удалены из **этого дерева**. Обычные тестовые и математические задания остались.
 
@@ -60,7 +60,11 @@ bash infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh
 Пароль sudo может понадобиться для системных операций. `Ctrl+C` прекращает
 port-forward, не удаляет стенд. `--prepare-only` готовит хост и проверяет сеть,
 не развёртывая TaskForge; `--no-serve` завершает команду после HTTP smoke check;
-`--profile core` выбирает сокращённый профиль. Детали и ограничения:
+`--profile core` выбирает сокращённый профиль. `--images local` (по умолчанию)
+собирает текущий checkout; `--images ghcr` скачивает готовые SHA-теги успешных
+релизов с проверкой совместимости входов сборки (без локальной компиляции).
+Оба режима используют один и тот же существующий локальный стенд.
+Детали и ограничения:
 [`START_LOCAL_RU.md`](../../infrastructure/k8s/taskforge-yugabyte/local/START_LOCAL_RU.md).
 
 **Не используй этот установщик для production.** Другие Docker Compose, K3s, БД, S3, ключи и домены не используются и не изменяются.

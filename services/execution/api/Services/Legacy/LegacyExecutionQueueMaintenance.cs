@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Execution.Api.Data;
 using TaskForge.Execution.Api.Domain;
+using TaskForge.Execution.Api.Services.Compute;
 
 namespace TaskForge.Execution.Api.Services.Legacy;
 
@@ -13,6 +14,7 @@ internal sealed class LegacyExecutionQueueMaintenance(
     IServiceScopeFactory scopes,
     IHttpClientFactory httpClients,
     IConfiguration cfg,
+    ComputeDispatchSignal dispatch,
     ILogger<LegacyExecutionQueueMaintenance> logger) : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -21,18 +23,25 @@ internal sealed class LegacyExecutionQueueMaintenance(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        logger.LogInformation("[TFQUEUE] WATCHDOG_START api={ApiInstance} maxAttempts={MaxAttempts} runningTimeoutMinutes={RunningTimeoutMinutes} queuedTimeoutMinutes={QueuedTimeoutMinutes} deliveryTimeoutSeconds={DeliveryTimeoutSeconds} snapshotIntervalSeconds={SnapshotIntervalSeconds}",
+        logger.LogInformation("[TFQUEUE] WATCHDOG_START api={ApiInstance} maxAttempts={MaxAttempts} leaseSeconds={LeaseSeconds} legacyRunningTimeoutMinutes={RunningTimeoutMinutes} queuedTimeoutMinutes={QueuedTimeoutMinutes} deliveryTimeoutSeconds={DeliveryTimeoutSeconds} snapshotIntervalSeconds={SnapshotIntervalSeconds}",
             CodeQueueTrace.ApiInstance, Math.Clamp(cfg.GetValue("ExecutionQueue:MaxAttempts", 3), 1, 10),
+            CodeExecutionLease.DurationSeconds(cfg),
             Math.Clamp(cfg.GetValue("ExecutionQueue:RunningTimeoutMinutes", 5), 1, 60),
             Math.Clamp(cfg.GetValue("ExecutionQueue:QueuedTimeoutMinutes", 30), 5, 1440),
             Math.Clamp(cfg.GetValue("ExecutionQueue:DeliveryTimeoutSeconds", 5), 2, 30),
             Math.Clamp(cfg.GetValue("ExecutionQueue:DiagnosticsIntervalSeconds", 60), 15, 300));
+        // Slow Solutions delivery must not stretch the lease recovery interval
+        // by a whole batch of HTTP timeouts.
+        await Task.WhenAll(RecoverLoopAsync(stoppingToken), DeliverLoopAsync(stoppingToken));
+    }
+
+    private async Task RecoverLoopAsync(CancellationToken stoppingToken)
+    {
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 await ExpireJobsAsync(stoppingToken);
-                await DeliverResultsAsync(stoppingToken);
                 if (DateTimeOffset.UtcNow >= _nextSnapshot)
                 {
                     _nextSnapshot = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(cfg.GetValue("ExecutionQueue:DiagnosticsIntervalSeconds", 60), 15, 300));
@@ -42,7 +51,7 @@ internal sealed class LegacyExecutionQueueMaintenance(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
-                logger.LogWarning("Legacy execution queue recovery failed; will retry.");
+                logger.LogWarning("Legacy execution queue recovery failed; will retry: {ErrorType}", ex.GetType().Name);
             }
 
             try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
@@ -50,11 +59,26 @@ internal sealed class LegacyExecutionQueueMaintenance(
         }
     }
 
+    private async Task DeliverLoopAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try { await DeliverResultsAsync(stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                logger.LogWarning("Legacy result delivery failed; will retry: {ErrorType}", ex.GetType().Name);
+            }
+            try { await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+        }
+    }
+
     private async Task ExpireJobsAsync(CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
-        var now = DateTimeOffset.UtcNow;
+        var now = await CodeExecutionLease.DatabaseNow(db, ct);
         var maxAttempts = Math.Clamp(cfg.GetValue("ExecutionQueue:MaxAttempts", 3), 1, 10);
         var runningTimeout = TimeSpan.FromMinutes(Math.Clamp(cfg.GetValue("ExecutionQueue:RunningTimeoutMinutes", 5), 1, 60));
         var queuedTimeout = TimeSpan.FromMinutes(Math.Clamp(cfg.GetValue("ExecutionQueue:QueuedTimeoutMinutes", 30), 5, 1440));
@@ -64,9 +88,10 @@ internal sealed class LegacyExecutionQueueMaintenance(
         var candidates = await db.ExecutionJobs.AsNoTracking()
             .Where(x => x.Kind == ExecutionJobKinds.Legacy && x.CompletedAt == null &&
                 ((x.Status == "running" &&
-                    ((x.StartedAt != null && x.StartedAt < runningBefore) ||
-                     (x.StartedAt == null && x.CreatedAt < runningBefore))) ||
-                 (x.Status == "queued" && (x.AttemptCount >= maxAttempts || x.CreatedAt < queuedBefore))))
+                    ((x.LeaseExpiresAt != null && x.LeaseExpiresAt <= now) ||
+                     (x.LeaseExpiresAt == null && ((x.StartedAt != null && x.StartedAt <= runningBefore) ||
+                      (x.StartedAt == null && x.CreatedAt <= runningBefore))))) ||
+                 ((x.Status == "queued" || x.Status == "dispatched") && (x.AttemptCount >= maxAttempts || x.CreatedAt < queuedBefore))))
             .OrderBy(x => x.CreatedAt)
             .Select(x => x.Id)
             .Take(64)
@@ -81,7 +106,8 @@ internal sealed class LegacyExecutionQueueMaintenance(
                 .SingleOrDefaultAsync(ct);
             if (job is null) { await transaction.RollbackAsync(ct); continue; }
 
-            var action = LegacyQueuePolicy.Expiration(job, DateTimeOffset.UtcNow, maxAttempts, runningTimeout, queuedTimeout);
+            var decisionTime = await CodeExecutionLease.DatabaseNow(db, ct);
+            var action = LegacyQueuePolicy.Expiration(job, decisionTime, maxAttempts, runningTimeout, queuedTimeout);
             var originalStatus = job.Status;
             var originalStart = job.StartedAt;
             if (action != LegacyExpirationAction.None)
@@ -94,8 +120,10 @@ internal sealed class LegacyExecutionQueueMaintenance(
             {
                 job.Status = "queued";
                 job.StartedAt = null;
+                CodeExecutionLease.Clear(job);
                 await db.SaveChangesAsync(ct);
                 await transaction.CommitAsync(ct);
+                dispatch.Signal();
                 logger.LogWarning("[TFQUEUE] WATCHDOG_REQUEUED api={ApiInstance} job={JobId} submission={SubmissionId} previousAttempt={Attempt} maxAttempts={MaxAttempts} previousHeartbeatAt={PreviousHeartbeatAt:O}",
                     CodeQueueTrace.ApiInstance, job.Id, job.SubmissionId, job.AttemptCount, maxAttempts, originalStart);
             }
@@ -124,12 +152,12 @@ internal sealed class LegacyExecutionQueueMaintenance(
                         }, JsonOptions)
                     });
                 }
-                job.CompletedAt = DateTimeOffset.UtcNow;
+                job.CompletedAt = decisionTime;
                 await db.SaveChangesAsync(ct);
                 await transaction.CommitAsync(ct);
                 logger.LogWarning("[TFQUEUE] WATCHDOG_EXPIRED api={ApiInstance} job={JobId} submission={SubmissionId} status={Status} attempts={Attempt} cause={Cause} recoveredPersistedResult={RecoveredPersistedResult}",
                     CodeQueueTrace.ApiInstance, job.Id, job.SubmissionId, job.Status, job.AttemptCount,
-                    originalStatus == "queued" ? "queued_timeout_or_attempt_budget" : "running_timeout_or_attempt_budget", existing is not null);
+                    ComputeDispatch.Pending(originalStatus) ? "queued_timeout_or_attempt_budget" : "running_timeout_or_attempt_budget", existing is not null);
             }
             else
             {
@@ -236,13 +264,13 @@ internal sealed class LegacyExecutionQueueMaintenance(
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
-        var now = DateTimeOffset.UtcNow;
+        var now = await CodeExecutionLease.DatabaseNow(db, ct);
         var pending = db.ExecutionJobs.AsNoTracking().Where(x => x.Kind == ExecutionJobKinds.Legacy &&
-            x.CompletedAt == null && (x.Status == "queued" || x.Status == "running"));
+            x.CompletedAt == null && (x.Status == "queued" || x.Status == "dispatched" || x.Status == "running"));
         var groups = await pending.GroupBy(x => new { x.Status, x.AttemptCount })
             .Select(g => new { g.Key.Status, g.Key.AttemptCount, Count = g.Count(), FirstCreated = g.Min(x => x.CreatedAt) })
             .ToArrayAsync(ct);
-        var queued = groups.Where(x => x.Status == "queued").ToArray();
+        var queued = groups.Where(x => ComputeDispatch.Pending(x.Status)).ToArray();
         var running = groups.Where(x => x.Status == "running").ToArray();
         var queuedCount = queued.Sum(x => x.Count);
         var runningCount = running.Sum(x => x.Count);
@@ -250,7 +278,7 @@ internal sealed class LegacyExecutionQueueMaintenance(
         var oldestRunningSeconds = running.Length == 0 ? 0 : CodeQueueTrace.AgeSeconds(now, running.Min(x => x.FirstCreated));
         var maxAttempts = Math.Clamp(cfg.GetValue("ExecutionQueue:MaxAttempts", 3), 1, 10);
         var stuck = queuedCount > 0 && oldestQueuedSeconds >= 60;
-        var oldestQueued = await pending.Where(x => x.Status == "queued").OrderBy(x => x.CreatedAt).Take(4)
+        var oldestQueued = await pending.Where(x => x.Status == "queued" || x.Status == "dispatched").OrderBy(x => x.CreatedAt).Take(4)
             .Select(x => new { x.Id, x.SubmissionId, x.Language, x.Status, x.AttemptCount, x.CreatedAt, x.StartedAt })
             .ToArrayAsync(ct);
         var oldestRunning = await pending.Where(x => x.Status == "running").OrderBy(x => x.StartedAt ?? x.CreatedAt).Take(4)
@@ -259,8 +287,9 @@ internal sealed class LegacyExecutionQueueMaintenance(
         var oldest = oldestQueued.Concat(oldestRunning).OrderBy(x => x.CreatedAt).ToArray();
         var staleBefore = now.AddSeconds(-75);
         var staleHeartbeats = await pending.CountAsync(x => x.Status == "running" &&
-            ((x.StartedAt != null && x.StartedAt < staleBefore) ||
-             (x.StartedAt == null && x.CreatedAt < staleBefore)), ct);
+            ((x.LeaseExpiresAt != null && x.LeaseExpiresAt <= now) ||
+             (x.LeaseExpiresAt == null && ((x.StartedAt != null && x.StartedAt < staleBefore) ||
+              (x.StartedAt == null && x.CreatedAt < staleBefore)))), ct);
         var pendingDeliveries = await db.ExecutionJobs.AsNoTracking().CountAsync(x => x.Kind == ExecutionJobKinds.Legacy &&
             x.CompletedAt != null && x.Status != "delivered", ct);
         var breakdown = string.Join(",", groups.OrderBy(x => x.Status).ThenBy(x => x.AttemptCount)

@@ -45,8 +45,8 @@ class Inventory(unittest.TestCase):
     def test_images_and_sources(self):
         p=subprocess.run([sys.executable,'scripts/ci/k3s-image-impact.py','--all'],input='',cwd=ROOT,text=True,check=True,capture_output=True)
         images={r['name'] for r in json.loads(p.stdout)['include']}
-        self.assertEqual(len(images),26)
-        self.assertTrue({'tasks-api','solutions-api','education-api','support-bot','rating-worker','code-analyzer','cpp-runner','front'} <= images)
+        self.assertEqual(len(images),27)
+        self.assertTrue({'tasks-api','solutions-api','education-api','support-bot','rating-worker','code-analyzer','cpp-runner','node-agent','front'} <= images)
         self.assertFalse({'content-api','telegram-quiz-bot'} & images)
         for path in ('apps/web-ct','services/tasks/quiz-api','services/content/api','services/bots/telegram-quiz-bot'):
             self.assertFalse((ROOT/path).exists(),path)

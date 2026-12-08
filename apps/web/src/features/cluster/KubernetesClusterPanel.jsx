@@ -4,6 +4,7 @@ import { downloadKubernetesLogs } from '../../api/systemStatus';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import { Empty, Tag, Metric } from './ClusterShared';
+import ClusterTopologyPanel from './ClusterTopologyPanel';
 import { bytes, dateTime } from './clusterModel';
 
 const APP_NS = 'taskforge-k3s-lab';
@@ -91,6 +92,7 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
       </div>
     </div>
     {error && <div role="alert" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{error}</div>}
+    <ClusterTopologyPanel auto={auto} />
     {!data ? <section className="tf-cluster-panel"><Empty>{loading ? 'Получаем состояние Kubernetes…' : 'Kubernetes API недоступен. Проверьте observability-api, RBAC и сеть.'}</Empty></section> : <>
       <div className="tf-cluster-callout"><Server size={17} />Локальный K3s. Резервного сервера нет; RF1 не обеспечивает отказоустойчивость. Состояние из Kubernetes API, не из Node Agent.</div>
       <section className="tf-cluster-overview" aria-label="Сводка Kubernetes">

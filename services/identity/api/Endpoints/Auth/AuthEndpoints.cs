@@ -80,6 +80,9 @@ internal static partial class IdentityApiEndpoints
         app.MapPost("/api/auth/login", async (LoginRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg, AiAccessTelemetryClient aiTelemetry) =>
         {
             http.Response.Headers.CacheControl = "no-store";
+            // Reject floods before querying the DB or running PBKDF2. A valid
+            // password (including for an AI account) never bypasses this gate.
+            if (RateLimitResult(http, await CheckAuthNetworkAsync(http, "login")) is { } networkLimited) return networkLimited;
             var identity = (request.Login ?? request.Email ?? string.Empty).Trim();
             var identityIsEmail = identity.Contains('@');
             var email = NormalizeOptionalEmail(request.Email);
@@ -96,17 +99,14 @@ internal static partial class IdentityApiEndpoints
                 user = await db.Users.FirstOrDefaultAsync(x => x.Login == login);
             }
 
-            var passwordValid = user != null && VerifyPassword(request.Password ?? string.Empty, user.PasswordSalt, user.PasswordHash);
-            var unlimitedAiLoginRate = passwordValid
-                && string.Equals(user!.AccountType, "ai", StringComparison.OrdinalIgnoreCase)
-                && cfg.GetValue("AiAccounts:UnlimitedLoginRateLimit", true);
+            var limiter = http.RequestServices.GetRequiredService<IdentityAuthRateLimiter>();
+            var attempt = user is not null
+                ? await limiter.CheckAccountAsync("login", user.Id, http.RequestAborted)
+                : await limiter.CheckIdentityAsync("login", email ?? login, http.RequestAborted);
+            if (RateLimitResult(http, attempt) is { } limited) return limited;
 
-            // Invalid credentials and human accounts retain the normal brute-force limiter.
-            // A caller that already knows the valid password of an AI account does not gain
-            // any extra authorization by logging in repeatedly, so it may refresh its access
-            // token without an artificial cooldown.
-            if (!unlimitedAiLoginRate
-                && await CheckAuthRateLimitAsync(http, "login", request.Login ?? request.Email) is { } limited) return limited;
+            var password = request.Password ?? string.Empty;
+            var passwordValid = password.Length <= 256 && user is not null && VerifyPassword(password, user.PasswordSalt, user.PasswordHash);
 
             if (user is null || !passwordValid)
             {
@@ -139,8 +139,16 @@ internal static partial class IdentityApiEndpoints
             if (NeedsPasswordRehash(user.PasswordHash))
             {
                 var freshSalt = NewSalt();
-                user.PasswordSalt = freshSalt;
-                user.PasswordHash = HashPassword(request.Password ?? string.Empty, freshSalt);
+                var freshHash = HashPassword(password, freshSalt);
+                var rehashed = await db.Users.Where(x => x.Id == user.Id &&
+                        x.PasswordHash == user.PasswordHash && x.PasswordSalt == user.PasswordSalt && x.AccountStatus == "active")
+                    .ExecuteUpdateAsync(setters => setters
+                        .SetProperty(x => x.PasswordSalt, freshSalt)
+                        .SetProperty(x => x.PasswordHash, freshHash), http.RequestAborted);
+                if (rehashed != 1)
+                    return Unauthorized("Пароль уже изменён. Повторите вход с актуальным паролем.", "INVALID_CREDENTIALS");
+                // Leave the tracked password properties untouched: the following
+                // LastLoginAt update must not overwrite a concurrent recovery.
             }
 
             user.LastLoginAt = DateTimeOffset.UtcNow;
@@ -244,15 +252,14 @@ internal static partial class IdentityApiEndpoints
         app.MapPost("/api/auth/refresh", async (HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {
             http.Response.Headers.CacheControl = "no-store";
+            if (RateLimitResult(http, await CheckAuthNetworkAsync(http, "refresh")) is { } networkLimited) return networkLimited;
             var oldRefresh = ReadCookie(http, "tf_rt");
             var principal = ValidateToken(oldRefresh, cfg, validateLifetime: true);
-            var unlimitedAiRefreshRate = principal != null
-                && string.Equals(principal.FindFirstValue("account_type"), "ai", StringComparison.OrdinalIgnoreCase)
-                && cfg.GetValue("AiAccounts:UnlimitedLoginRateLimit", true);
-            if (!unlimitedAiRefreshRate && await CheckAuthRateLimitAsync(http, "refresh") is { } limited) return limited;
             var uid = principal == null ? null : TryGetUserId(principal);
             if (uid == null) return Unauthorized("Сессия истекла. Войдите заново.");
             if (!string.Equals(principal!.FindFirstValue("token_type"), "refresh", StringComparison.OrdinalIgnoreCase)) return Unauthorized("Сессия истекла. Войдите заново.");
+
+            if (RateLimitResult(http, await CheckAuthAccountAsync(http, "refresh", uid.Value)) is { } limited) return limited;
 
             var user = await db.Users.FindAsync(uid.Value);
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");

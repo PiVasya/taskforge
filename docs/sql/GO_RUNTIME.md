@@ -58,9 +58,11 @@ local compatibility.
 
 ## Execution flow
 
-1. C# execution-api retains the durable job. RabbitMQ is a wakeup only.
-2. The coordinator registers exact profiles and claims compatible jobs under a
-   bounded worker slot and lease. Poll fallback is 500 ms; concurrency defaults to 2.
+1. C# execution-api retains the durable job and publishes its ID/generation to
+   the durable RabbitMQ queue for the exact SQL runtime fingerprint.
+2. The coordinator registers immutable runtime profiles in Tasks and subscribes
+   to the matching queues. It claims the delivered job under a bounded worker
+   slot and lease; there is no idle HTTP polling. Concurrency defaults to 2.
 3. The provider leases a READY sandbox or performs at most one foreground create.
 4. The coordinator starts the same executable in child mode for this execution.
    PostgreSQL/MySQL servers are NOT restarted and no attempt container is created.
@@ -128,20 +130,19 @@ connection limits and low concurrency bound exposure but do not eliminate that
 failure domain. Actual PostgreSQL/MySQL hostile-query tests remain a mandatory gate.
 ARM64 filter code exists but was not executed here; Linux/amd64 was exercised.
 
-## Control plane and wakeup
+## Control plane and broker delivery
 
 The existing C# HTTP job/lease APIs remain authoritative. Requests are size-bounded,
 do not follow redirects or use environment proxy credentials, and do not log secret
 response bodies. A separate lease watchdog cancels a child before its claim can
 become unowned; completion transport retry never restarts the query.
 
-The Go wakeup component implements a bounded AMQP 0-9-1 consumer subset using only
-the standard library: PLAIN negotiation, fanout exchange, exclusive auto-delete
-queue, auto-ack delivery, heartbeats and reconnect. It is not a general AMQP client
-and is not a durable job broker. Malformed frames fail the connection. Broker loss
-falls back to durable polling. Unit tests drive a fake TCP broker; a real RabbitMQ
-management/AMQP integration test is included in the Docker gate. No extra RabbitMQ
-container is added to production; the additional Rabbit container is test-only.
+The current transport uses the official RabbitMQ AMQP client and durable quorum
+queues per exact runtime fingerprint, with manual ACK and bounded prefetch. A
+consumer claims only the ID/generation already delivered by the broker. Broker
+loss does not enable HTTP polling. The disposable RabbitMQ integration gate
+checks that a second subscriber receives an unacknowledged job after the first
+connection closes. See `docs/operations/distributed-compute-and-node-agent.md`.
 
 ## Observability
 

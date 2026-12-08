@@ -116,6 +116,7 @@ public sealed class RunnerJobGate
         _semaphore = new SemaphoreSlim(1, 1);
     }
 
+    public bool TryEnter() => _semaphore.Wait(0);
     public Task EnterAsync(CancellationToken cancellationToken) => _semaphore.WaitAsync(cancellationToken);
     public void Exit() => _semaphore.Release();
 }

@@ -109,7 +109,12 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
   wrappers to this root. User-authored `Планы.txt` is not a generated artifact.
 
 For Fedora Workstation, use `infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh`
-as the local host/bootstrap entrypoint. It retains existing Docker and K3s state,
+as the local host/bootstrap entrypoint. `--images local` builds the current
+checkout (default); `--images ghcr` uses only source-compatible SHA tags from
+successful branch CI publishing jobs, reusing unchanged image releases. Never
+silently deploy mutable branch tags, stale source images, or bypass a missing
+release by building in GHCR mode. Both modes use the same local lab and checks.
+It retains existing Docker and K3s state,
 checks live Pod/Service/DNS traffic before YugabyteDB, and only reconciles the
 validated cni0 binding. Do not remove unrelated host firewall or VPN rules.
 

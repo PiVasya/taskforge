@@ -7,10 +7,10 @@ Required flow:
 1. `solutions-api` creates a `SolutionSubmission` with a non-terminal status.
 2. `solutions-api` loads hidden/autograder tests from `tasks-api` through `/api/internal/assignments/{assignmentId}/judge-spec`.
 3. If tests exist, `solutions-api` enqueues a durable execution job through `/api/internal/execution/jobs`.
-4. `execution-worker` claims jobs from `/api/internal/execution/jobs/claim-next`.
+4. Execution publishes a confirmed persistent RabbitMQ message; `execution-worker` subscribes to the shared code queue and claims the delivered job by ID.
 5. `execution-worker` calls `code-analyzer` before the compiler/runner.
 6. If analyzer allows the source, `execution-worker` calls the language runner and completes the execution job.
-7. `execution-worker` publishes the final verdict back to `solutions-api` through `/api/internal/solutions/submissions/{submissionId}/verdict`.
+7. Execution durably reconciles the stored final verdict back to `solutions-api` through `/api/internal/solutions/submissions/{submissionId}/verdict`.
 8. Rating is updated only from terminal verdicts.
 
 Client supplied tests are ignored for scoring. They can be used only for trial/smoke flows outside the normal submit path.
@@ -42,10 +42,10 @@ A partial batch must not become `Rejected` when one testcase failed because the 
 
 ## Verdict finalization and stale replays
 
-The worker publishes the submission verdict before marking the execution job completed. Job completion is retried through `Judge:CompletionAttempts` (`JUDGE_COMPLETION_ATTEMPTS`, default `5`). If completion still fails, the stale-running watchdog may replay the same immutable submission.
+The worker persists the execution result before acknowledging the broker message. Execution reconciles the submission verdict from that durable result. Job completion is retried through `Judge:CompletionAttempts` (`JUDGE_COMPLETION_ATTEMPTS`, default `5`). If completion still fails, the stale-running watchdog may replay the same immutable submission.
 
 `solutions-api` therefore treats terminal verdicts monotonically: an existing deterministic terminal verdict (especially `Accepted`) cannot be downgraded by a later `JudgeUnavailable` from a stale replay. `JudgeUnavailable` itself is weak and may be replaced by a later deterministic verdict after recovery. A runner response that contains only a prefix of the requested tests and marks every returned result as passed is treated as an incomplete infrastructure batch and retried rather than accepted.
 
 ## Queue safety
 
-`execution-api` claims jobs with an atomic status update. Running jobs older than `ExecutionQueue:RunningTimeoutMinutes` can be requeued while `AttemptCount` is below `ExecutionQueue:MaxAttempts`.
+`execution-api` claims the specific delivered job and generation under a row lock. Running jobs older than `ExecutionQueue:RunningTimeoutMinutes` can be requeued while `AttemptCount` is below `ExecutionQueue:MaxAttempts`.

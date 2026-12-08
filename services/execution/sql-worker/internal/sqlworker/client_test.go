@@ -36,7 +36,7 @@ func TestInternalClientRejectsRedirectAndLeaksNoSecret(t *testing.T) {
 		}
 		http.Redirect(w, r, other.URL, http.StatusFound)
 	})
-	e := c.Capabilities(context.Background(), "test", []string{}, 2)
+	_, e := c.Claim(context.Background(), "test", "10000000-0000-4000-8000-000000000001", 0, textHash("x"))
 	if e == nil || hits != 0 || strings.Contains(e.Error(), "secret") {
 		t.Fatal("unsafe redirect or leaked credential", e, hits)
 	}
@@ -45,7 +45,7 @@ func TestInternalClientStrictResponseAndErrorRedaction(t *testing.T) {
 	for _, body := range []string{`{"job":null,"job":null}`, `{"job":null}garbage`, `{"job":null,"unexpected":true}`} {
 		t.Run(body, func(t *testing.T) {
 			c := testClient(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) })
-			if _, e := c.Claim(context.Background(), "test", []string{textHash("x")}); e == nil {
+			if _, e := c.Claim(context.Background(), "test", "10000000-0000-4000-8000-000000000001", 0, textHash("x")); e == nil {
 				t.Fatal("invalid response accepted")
 			}
 		})
@@ -54,7 +54,7 @@ func TestInternalClientStrictResponseAndErrorRedaction(t *testing.T) {
 		w.WriteHeader(500)
 		_, _ = w.Write([]byte("database_password=private-secret"))
 	})
-	if e := c.Capabilities(context.Background(), "test", nil, 2); e == nil || strings.Contains(e.Error(), "secret") {
+	if _, e := c.Claim(context.Background(), "test", "10000000-0000-4000-8000-000000000001", 0, textHash("x")); e == nil || strings.Contains(e.Error(), "secret") {
 		t.Fatal(e)
 	}
 }
@@ -63,7 +63,7 @@ func TestInternalClientRejectsForeignKindProfileAndExpiredLease(t *testing.T) {
 		j := Job{ID: "10000000-0000-4000-8000-000000000001", Kind: "sql-check", Status: "running", LeaseToken: ptr("10000000-0000-4000-8000-000000000002"), LeaseExpiresAt: ptr(time.Now().Add(45 * time.Second)), Payload: fixture(Profile{Fingerprint: textHash("profile")})}
 		change(&j)
 		c := testClient(t, func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(map[string]any{"job": j}) })
-		if _, e := c.Claim(context.Background(), "test", []string{textHash("profile")}); e == nil {
+		if _, e := c.Claim(context.Background(), "test", "10000000-0000-4000-8000-000000000001", 0, textHash("profile")); e == nil {
 			t.Fatal("incompatible job accepted")
 		}
 	}

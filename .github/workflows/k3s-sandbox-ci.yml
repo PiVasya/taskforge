@@ -116,17 +116,17 @@ jobs:
           with open(sys.argv[2], 'a') as output:
               output.write(f'tooling_changed={str(tooling_changed).lower()}\n')
           runtime_prefixes=('services/execution/', 'services/analyzers/code-analyzer/', 'services/shared/',
-              'services/browser/api/', 'services/observability/api/', 'services/tasks/assignment-api/', 'services/solutions/api/',
+              'services/browser/api/', 'services/observability/api/', 'services/tasks/assignment-api/', 'services/solutions/api/', 'services/node-agent/',
               'scripts/security/', 'scripts/sql/', 'scripts/tests/', 'infrastructure/sql/', 'tools/csharp-runner-policy-check/',
               'tools/browser-url-policy-check/', 'tools/browser-session-access-check/', 'tools/sql-domain-check/',
-              'tools/cluster-telemetry-check/', 'plugins/minecraft/minecraft-plugin-folia/CustomMobTweaksPlugin/')
+              'plugins/minecraft/minecraft-plugin-folia/CustomMobTweaksPlugin/')
           runtime_changed=sys.argv[4]=='true' or any(
               p.startswith(runtime_prefixes) or p in ('scripts/check-sql-go.sh', '.github/workflows/k3s-sandbox-ci.yml',
               'global.json', 'Directory.Build.props', 'Directory.Build.targets') for p in paths)
           with open(sys.argv[2], 'a') as output:
               output.write(f'runtime_changed={str(runtime_changed).lower()}\n')
           print(f'Tooling regressions needed: {tooling_changed}')
-          print(f'Selected {count} of 26 images ({dotnet_count} .NET projects)')
+          print(f'Selected {count} of 27 images ({dotnet_count} .NET projects)')
           PYMATRIX
 
   k3s-manifests:
@@ -308,6 +308,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends build-essential libpq-dev libmariadb-dev libsqlite3-dev pkg-config
           rustup toolchain install stable --profile minimal
           rustup default stable
+      - name: Test Node Agent control and DNS planning
+        run: cd services/node-agent && go test -race ./... && go vet ./...
       - name: Test SQL worker races, isolation and bounded load
         run: bash scripts/check-sql-go.sh
       - name: Test all runner modules, analyzer and executable policies

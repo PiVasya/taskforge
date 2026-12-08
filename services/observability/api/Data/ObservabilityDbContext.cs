@@ -7,9 +7,38 @@ public sealed class ObservabilityDbContext(DbContextOptions<ObservabilityDbConte
 {
     public DbSet<ServiceSchemaMarker> SchemaMarkers => Set<ServiceSchemaMarker>();
     public DbSet<PageView> PageViews => Set<PageView>();
+    public DbSet<ClusterControlState> ClusterControlStates => Set<ClusterControlState>();
+    public DbSet<ClusterNodeObservation> ClusterNodeObservations => Set<ClusterNodeObservation>();
+    public DbSet<ClusterControlAudit> ClusterControlAudits => Set<ClusterControlAudit>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<ClusterControlState>(entity =>
+        {
+            entity.ToTable("ClusterControlStates", table => table.HasCheckConstraint("CK_ClusterControlStates_Singleton", "\"Id\" = 1"));
+            entity.HasKey(x => x.Id);
+            entity.Property(x => x.Id).ValueGeneratedNever();
+            entity.Property(x => x.Revision).IsConcurrencyToken();
+            entity.Property(x => x.ControllerNodeId).HasMaxLength(64);
+            entity.Property(x => x.DnsMode).HasMaxLength(16).IsRequired();
+        });
+        modelBuilder.Entity<ClusterNodeObservation>(entity =>
+        {
+            entity.ToTable("ClusterNodeObservations");
+            entity.HasKey(x => x.NodeId);
+            entity.Property(x => x.NodeId).HasMaxLength(64);
+            entity.Property(x => x.Version).IsConcurrencyToken();
+            entity.Property(x => x.Health).HasMaxLength(16).IsRequired();
+        });
+        modelBuilder.Entity<ClusterControlAudit>(entity =>
+        {
+            entity.ToTable("ClusterControlAudits");
+            entity.HasKey(x => x.Id);
+            entity.HasIndex(x => x.Revision).IsUnique();
+            entity.Property(x => x.Action).HasMaxLength(64).IsRequired();
+            entity.Property(x => x.NodeId).HasMaxLength(64);
+        });
+
         modelBuilder.Entity<ServiceSchemaMarker>(entity =>
         {
             entity.ToTable("ServiceSchemaMarkers");

@@ -5,6 +5,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Text.Json.Serialization;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
 
 namespace TaskForge.Execution.Worker;
 
@@ -17,8 +19,6 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
 
     // Unique per process restart; the container hostname disambiguates cluster instances.
     private readonly string _workerInstance = BuildWorkerInstance();
-    private DateTimeOffset _lastIdleReport = DateTimeOffset.MinValue;
-    private int _emptyClaims;
 
     internal static string BuildWorkerInstance()
     {
@@ -38,81 +38,98 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         request.Headers.TryAddWithoutValidation("X-TaskForge-Execution-Attempt", job.AttemptCount.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
+    private const string QueueName = "taskforge.compute.code.v1";
+    private sealed record DispatchMessage(Guid JobId, int Generation);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        logger.LogInformation("[TFQUEUE] WORKER_START worker={Worker} maxAttempts={MaxAttempts} runnerRetries={RunnerRetries} analyzerTimeoutSeconds={AnalyzerTimeoutSeconds} runnerTimeoutSeconds={RunnerTimeoutSeconds} completionRetries={CompletionRetries} verdictRetries={VerdictRetries}",
-            _workerInstance, System.Math.Clamp(configuration.GetValue("ExecutionQueue:MaxAttempts", 3), 1, 10),
-            System.Math.Clamp(configuration.GetValue("Judge:RunnerAttempts", 3), 1, 5),
-            System.Math.Clamp(configuration.GetValue("CodeAnalyzer:TimeoutSeconds", 8), 2, 60),
-            System.Math.Clamp(configuration.GetValue("Judge:TimeoutSeconds", 90), 80, 180),
-            System.Math.Clamp(configuration.GetValue("Judge:CompletionAttempts", 5), 1, 10),
-            System.Math.Clamp(configuration.GetValue("Judge:VerdictPublishAttempts", 5), 1, 10));
-
+        var factory = new ConnectionFactory
+        {
+            HostName = configuration["RabbitMq:Host"] ?? "rabbitmq",
+            Port = configuration.GetValue("RabbitMq:Port", 5672),
+            VirtualHost = configuration["RabbitMq:VirtualHost"] ?? "/",
+            UserName = configuration["RabbitMq:UserName"] ?? "taskforge",
+            Password = configuration["RabbitMq:Password"] ?? throw new InvalidOperationException("RabbitMQ password required"),
+            AutomaticRecoveryEnabled = false,
+            RequestedHeartbeat = TimeSpan.FromSeconds(15),
+            RequestedConnectionTimeout = TimeSpan.FromSeconds(5)
+        };
+        var hosts = (configuration["RabbitMq:Hosts"] ?? factory.HostName).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                var job = await ClaimNextJobAsync(stoppingToken);
-                if (job is null)
+                await using var connection = await factory.CreateConnectionAsync(hosts, cancellationToken: stoppingToken);
+                await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
+                using var session = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                var ended = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                connection.ConnectionShutdownAsync += (_, _) => { ended.TrySetResult(); return Task.CompletedTask; };
+                channel.ChannelShutdownAsync += (_, _) => { ended.TrySetResult(); return Task.CompletedTask; };
+                await channel.QueueDeclareAsync("taskforge.compute.dead.v1", true, false, false,
+                    new Dictionary<string, object?> { ["x-queue-type"] = "quorum", ["x-message-ttl"] = 86400000 }, cancellationToken: session.Token);
+                await channel.QueueDeclareAsync(QueueName, true, false, false, new Dictionary<string, object?>
                 {
-                    _emptyClaims++;
-                    if (DateTimeOffset.UtcNow >= _lastIdleReport.AddSeconds(60))
+                    ["x-queue-type"] = "quorum", ["x-dead-letter-exchange"] = "",
+                    ["x-dead-letter-routing-key"] = "taskforge.compute.dead.v1", ["x-delivery-limit"] = 20
+                }, cancellationToken: session.Token);
+                await channel.BasicQosAsync(0, 1, false, session.Token);
+                var consumer = new AsyncEventingBasicConsumer(channel);
+                consumer.UnregisteredAsync += (_, _) => { ended.TrySetResult(); return Task.CompletedTask; };
+                consumer.ReceivedAsync += async (_, delivery) =>
+                {
+                    var token = session.Token;
+                    DispatchMessage? message;
+                    try { message = JsonSerializer.Deserialize<DispatchMessage>(delivery.Body.Span, JsonOptions); }
+                    catch (JsonException) { message = null; }
+                    if (message is null || message.JobId == Guid.Empty || message.Generation < 0)
                     {
-                        _lastIdleReport = DateTimeOffset.UtcNow;
-                        logger.LogInformation("[TFQUEUE] WORKER_IDLE worker={Worker} emptyClaimsSincePreviousReport={EmptyClaims} pollIntervalSeconds=2",
-                            _workerInstance, _emptyClaims);
-                        _emptyClaims = 0;
+                        await channel.BasicRejectAsync(delivery.DeliveryTag, false, token);
+                        return;
                     }
-                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
-                    continue;
-                }
-
-                _emptyClaims = 0;
-                await ProcessJobAsync(job, stoppingToken);
+                    try
+                    {
+                        var job = await ClaimJobAsync(message, token);
+                        if (job is not null) await ProcessJobAsync(job, token);
+                        // Duplicate/stale messages are safe to acknowledge; the DB owns expiry recovery.
+                        await channel.BasicAckAsync(delivery.DeliveryTag, false, token);
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning("Compute delivery failed: {ErrorType}", ex.GetType().Name);
+                        // Bounded backoff on a failed delivery, never idle polling.
+                        try { await Task.Delay(TimeSpan.FromSeconds(2), token); await channel.BasicRejectAsync(delivery.DeliveryTag, true, token); }
+                        catch (Exception) { ended.TrySetResult(); }
+                    }
+                };
+                await channel.BasicConsumeAsync(QueueName, false, consumer, session.Token);
+                try { await ended.Task.WaitAsync(stoppingToken); }
+                finally { await session.CancelAsync(); }
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (OperationCanceledException)
-            {
-                logger.LogWarning("[TFQUEUE] WORKER_ATTEMPT_CANCELLED worker={Worker}; polling again", _workerInstance);
-            }
-            catch (ExecutionClaimLostException)
-            {
-                logger.LogWarning("[TFQUEUE] WORKER_ATTEMPT_EXPIRED worker={Worker}; polling again", _workerInstance);
-            }
-            catch (Exception ex)
-            {
-                logger.LogError("[TFQUEUE] WORKER_LOOP_FAILED worker={Worker} errorType={ErrorType}", _workerInstance, ex.GetType().Name);
-                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
-            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex) { logger.LogWarning("Compute consumer will reconnect: {ErrorType}", ex.GetType().Name); }
+            await Task.Delay(TimeSpan.FromSeconds(3), stoppingToken);
         }
     }
 
-    private async Task<ExecutionJobDto?> ClaimNextJobAsync(CancellationToken ct)
+    private async Task<ExecutionJobDto?> ClaimJobAsync(DispatchMessage message, CancellationToken ct)
     {
         var client = httpClientFactory.CreateClient();
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ServiceUrl("ExecutionApi", "http://execution-api:8080")}/api/internal/execution/jobs/claim-next");
+        client.Timeout = TimeSpan.FromSeconds(5);
+        var budget = new ExecutionLeaseBudget();
+        var sentAt = budget.Timestamp;
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{ServiceUrl("ExecutionApi", "http://execution-api:8080")}/api/internal/execution/jobs/{message.JobId:D}/claim")
+        { Content = JsonContent.Create(new { generation = message.Generation, workerId = _workerInstance }) };
         AddInternalKey(request);
         AddWorkerHeaders(request);
-        var claimStarted = Stopwatch.GetTimestamp();
         using var response = await client.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode)
-        {
-            logger.LogWarning("[TFQUEUE] CLAIM_HTTP_ERROR worker={Worker} status={StatusCode} elapsedMs={ElapsedMs:F1}",
-                _workerInstance, (int)response.StatusCode, Stopwatch.GetElapsedTime(claimStarted).TotalMilliseconds);
-            return null;
-        }
-
-        var payload = await response.Content.ReadFromJsonAsync<ClaimNextResponse>(JsonOptions, ct);
-        if (payload?.Job is not null)
-        {
-            logger.LogInformation("[TFQUEUE] CLAIM_ACK worker={Worker} job={JobId} submission={SubmissionId} language={Language} attempt={Attempt} queueHttpMs={ClaimHttpMs:F1}",
-                _workerInstance, payload.Job.Id, payload.Job.SubmissionId, payload.Job.Language,
-                payload.Job.AttemptCount, Stopwatch.GetElapsedTime(claimStarted).TotalMilliseconds);
-        }
-        return payload?.Job;
+        response.EnsureSuccessStatusCode();
+        var payload = await response.Content.ReadFromJsonAsync<ClaimResponse>(JsonOptions, ct);
+        if (payload?.Job is not { } job) return null;
+        if (job.LeaseToken == Guid.Empty || !budget.Confirm(sentAt, job.LeaseSeconds))
+            throw new ExecutionClaimLostException();
+        job.Budget = budget;
+        return job;
     }
 
     private async Task ProcessJobAsync(ExecutionJobDto job, CancellationToken ct)
@@ -121,6 +138,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         var started = Stopwatch.StartNew();
         var stage = "prepare";
         var heartbeat = KeepClaimAliveAsync(job, work, ct, () => stage, started);
+        var leaseGuard = StopAtLeaseDeadlineAsync(job, work);
         logger.LogInformation("[TFQUEUE] WORK_START worker={Worker} job={JobId} submission={SubmissionId} assignment={AssignmentId} attempt={Attempt} language={Language}",
             _workerInstance, job.Id, job.SubmissionId, job.AssignmentId, job.AttemptCount, job.Language);
         try
@@ -162,15 +180,12 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                 Score: runnerResult.Score,
                 Passed: runnerResult.Passed,
                 Result: runnerResult.ToSolutionJson(),
-                AttemptCount: job.AttemptCount);
+                AttemptCount: job.AttemptCount,
+                LeaseToken: job.LeaseToken);
 
             // Do not publish a late verdict after the job has been reassigned.
             await RenewClaimAsync(job, work.Token, requireConfirmation: true);
             work.Token.ThrowIfCancellationRequested();
-            stage = "verdict-publish";
-            logger.LogInformation("[TFQUEUE] VERDICT_SEND worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} verdict={Verdict}",
-                _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, runnerResult.Verdict);
-            await PublishVerdictAsync(job, runnerResult, work.Token);
             stage = "job-complete";
             logger.LogInformation("[TFQUEUE] COMPLETE_SEND worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt}",
                 _workerInstance, job.Id, job.SubmissionId, job.AttemptCount);
@@ -200,7 +215,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         finally
         {
             await work.CancelAsync();
-            try { await heartbeat; }
+            try { await Task.WhenAll(heartbeat, leaseGuard); }
             catch (OperationCanceledException) when (work.IsCancellationRequested) { }
             logger.LogInformation("[TFQUEUE] WORK_EXIT worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} lastStage={Stage} elapsedMs={ElapsedMs}",
                 _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, stage, started.ElapsedMilliseconds);
@@ -214,7 +229,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(20), work.Token);
+                await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(job.LeaseSeconds / 3, 5, 20)), work.Token);
                 await RenewClaimAsync(job, work.Token, requireConfirmation: false);
                 logger.LogInformation("[TFQUEUE] WORK_PROGRESS worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} stage={Stage} elapsedSeconds={ElapsedSeconds}",
                     _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, currentStage(), (long)started.Elapsed.TotalSeconds);
@@ -229,51 +244,61 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             }
             catch (Exception ex)
             {
-                // A transient heartbeat error is not proof of lease loss; the
-                // worker must still confirm ownership before publishing.
+                // A failed request never extends the local lease. The separate
+                // monotonic deadline guard cancels work before its last ack expires.
                 logger.LogWarning("[TFQUEUE] HEARTBEAT_EXCEPTION worker={Worker} job={JobId} attempt={Attempt} errorType={ErrorType}",
                     _workerInstance, job.Id, job.AttemptCount, ex.GetType().Name);
             }
         }
     }
 
+    private async Task StopAtLeaseDeadlineAsync(ExecutionJobDto job, CancellationTokenSource work)
+    {
+        while (!work.IsCancellationRequested)
+        {
+            if (!job.Budget.IsAlive)
+            {
+                logger.LogWarning("[TFQUEUE] LEASE_DEADLINE worker={Worker} job={JobId} attempt={Attempt}; cancelling execution",
+                    _workerInstance, job.Id, job.AttemptCount);
+                await work.CancelAsync();
+                return;
+            }
+            try { await Task.Delay(TimeSpan.FromMilliseconds(250), work.Token); }
+            catch (OperationCanceledException) when (work.IsCancellationRequested) { return; }
+        }
+    }
+
     private async Task RenewClaimAsync(ExecutionJobDto job, CancellationToken ct, bool requireConfirmation)
     {
+        if (!job.Budget.IsAlive) throw new ExecutionClaimLostException();
         var client = httpClientFactory.CreateClient();
         client.Timeout = TimeSpan.FromSeconds(5);
         using var request = new HttpRequestMessage(HttpMethod.Post,
             $"{ServiceUrl("ExecutionApi", "http://execution-api:8080")}/api/internal/execution/jobs/{job.Id}/heartbeat")
         {
-            Content = JsonContent.Create(new { attemptCount = job.AttemptCount }, options: JsonOptions)
+            Content = JsonContent.Create(new { attemptCount = job.AttemptCount, leaseToken = job.LeaseToken }, options: JsonOptions)
         };
         AddInternalKey(request);
         AddWorkerHeaders(request, job);
-        var started = Stopwatch.GetTimestamp();
+        var started = job.Budget.Timestamp;
         using var response = await client.SendAsync(request, ct);
-        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+        if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.NotFound)
         {
             logger.LogWarning("[TFQUEUE] HEARTBEAT_CONFLICT worker={Worker} job={JobId} attempt={Attempt} status=409",
                 _workerInstance, job.Id, job.AttemptCount);
             throw new ExecutionClaimLostException();
         }
-        // During rolling updates, the old execution-api does not yet have a
-        // heartbeat route. Its legacy claim timeout still protects the queue.
-        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
-        {
-            if (requireConfirmation)
-                logger.LogWarning("[TFQUEUE] HEARTBEAT_LEGACY_FALLBACK worker={Worker} job={JobId} attempt={Attempt} apiHasNoHeartbeat=true",
-                    _workerInstance, job.Id, job.AttemptCount);
-            return;
-        }
-        if (response.IsSuccessStatusCode)
-            logger.LogDebug("[TFQUEUE] HEARTBEAT_ACK worker={Worker} job={JobId} attempt={Attempt} confirm={Confirm} elapsedMs={ElapsedMs:F1}",
-                _workerInstance, job.Id, job.AttemptCount, requireConfirmation, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         if (!response.IsSuccessStatusCode)
         {
-            if (requireConfirmation) response.EnsureSuccessStatusCode();
             logger.LogWarning("[TFQUEUE] HEARTBEAT_HTTP_ERROR worker={Worker} job={JobId} attempt={Attempt} httpStatus={Status} confirm={Confirm}",
                 _workerInstance, job.Id, job.AttemptCount, (int)response.StatusCode, requireConfirmation);
+            response.EnsureSuccessStatusCode();
         }
+        var renewal = await response.Content.ReadFromJsonAsync<LeaseRenewal>(JsonOptions, ct);
+        if (renewal is not { Ok: true } || !job.Budget.Confirm(started, renewal.LeaseSeconds))
+            throw new ExecutionClaimLostException();
+        logger.LogDebug("[TFQUEUE] HEARTBEAT_ACK worker={Worker} job={JobId} attempt={Attempt} confirm={Confirm}",
+            _workerInstance, job.Id, job.AttemptCount, requireConfirmation);
     }
 
     private sealed class ExecutionClaimLostException : Exception { }
@@ -346,6 +371,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                 RunnerResult.PolicyFailed(clientPolicyPayload, BuildPolicyMessage(clientPolicyPayload)),
                 null);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             var failClosed = configuration.GetValue("CodeAnalyzer:FailClosed", true);
@@ -399,8 +425,8 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                 {
                     var safeText = SanitizeRunnerText(text);
                     logger.LogWarning(
-                        "Runner for job {JobId} returned status {StatusCode} on attempt {Attempt}/{Attempts}: {Body}",
-                        job.Id, (int)response.StatusCode, attempt, attempts, Truncate(safeText, 500));
+                        "Runner for job {JobId} returned status {StatusCode} on attempt {Attempt}/{Attempts}",
+                        job.Id, (int)response.StatusCode, attempt, attempts);
 
                     if (attempt < attempts && IsTransientRunnerStatus(response.StatusCode))
                     {
@@ -545,6 +571,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         for (var attempt = 1; attempt <= attempts; attempt++)
         {
             var client = httpClientFactory.CreateClient();
+            client.Timeout = TimeSpan.FromSeconds(5);
             using var request = new HttpRequestMessage(HttpMethod.Post, $"{ServiceUrl("ExecutionApi", "http://execution-api:8080")}/api/internal/execution/jobs/{jobId}/complete")
             {
                 Content = JsonContent.Create(requestBody, options: JsonOptions)
@@ -563,13 +590,16 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                         Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds);
                     return;
                 }
+                if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.NotFound)
+                    throw new ExecutionClaimLostException();
                 lastStatus = (int)response.StatusCode;
 
                 logger.LogWarning(
                     "Completing execution job {JobId} failed on attempt {Attempt}/{Attempts} with status {StatusCode}",
                     jobId, attempt, attempts, response.StatusCode);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (ExecutionClaimLostException) { throw; }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
             {
                 lastException = ex;
                 logger.LogWarning("Completing execution job {JobId} failed on attempt {Attempt}/{Attempts}.", jobId, attempt, attempts);
@@ -581,50 +611,6 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         throw new InvalidOperationException(
             $"Failed to complete execution job {jobId} after {attempts} attempts. Last HTTP status: {lastStatus}",
             lastException);
-    }
-
-    private async Task PublishVerdictAsync(ExecutionJobDto job, RunnerResult result, CancellationToken ct)
-    {
-        var submissionId = job.SubmissionId;
-        var attempts = System.Math.Clamp(configuration.GetValue("Judge:VerdictPublishAttempts", 5), 1, 10);
-        var payload = new SolutionVerdictRequest(result.Verdict, result.Score, result.Message, result.ToSolutionJson());
-        Exception? lastException = null;
-        int? lastStatus = null;
-
-        for (var attempt = 1; attempt <= attempts; attempt++)
-        {
-            var client = httpClientFactory.CreateClient();
-            using var request = new HttpRequestMessage(HttpMethod.Post, $"{ServiceUrl("SolutionsApi", "http://solutions-api:8080")}/api/internal/solutions/submissions/{submissionId}/verdict")
-            {
-                Content = JsonContent.Create(payload, options: JsonOptions)
-            };
-            AddInternalKey(request);
-            AddWorkerHeaders(request, job);
-
-            try
-            {
-                var sentAt = Stopwatch.GetTimestamp();
-                using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
-                if (response.IsSuccessStatusCode)
-                {
-                    logger.LogInformation("[TFQUEUE] VERDICT_ACK worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} verdict={Verdict} httpStatus={HttpStatus} sendAttempt={SendAttempt} durationMs={DurationMs:F1}",
-                        _workerInstance, job.Id, submissionId, job.AttemptCount, result.Verdict,
-                        (int)response.StatusCode, attempt, Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds);
-                    return;
-                }
-                lastStatus = (int)response.StatusCode;
-                logger.LogWarning("Publishing verdict for submission {SubmissionId} failed on attempt {Attempt}/{Attempts} with status {StatusCode}", submissionId, attempt, attempts, response.StatusCode);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                lastException = ex;
-                logger.LogWarning("Publishing verdict for submission {SubmissionId} failed on attempt {Attempt}/{Attempts}.", submissionId, attempt, attempts);
-            }
-
-            if (attempt < attempts) await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
-        }
-
-        throw new InvalidOperationException($"Failed to publish verdict for submission {submissionId} after {attempts} attempts. Last HTTP status: {lastStatus}", lastException);
     }
 
     private string ServiceUrl(string name, string fallback)

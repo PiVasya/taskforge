@@ -12,6 +12,6 @@ namespace TaskForge.Execution.Api.Services.Mapping;
 
 internal static class ExecutionApiMappingService
 {
-    internal static object ToJobDto(ExecutionJob x) => new { x.Id, x.SubmissionId, x.AssignmentId, x.UserId, x.Language, x.Code, x.Input, x.TestsJson, x.CodeForbiddenCallsJson, x.CodeRequiredCallsJson, x.TimeLimitMs, x.MemoryLimitMb, x.AttemptCount, x.Status, x.CreatedAt, x.StartedAt, x.CompletedAt };
+    internal static object ToJobDto(ExecutionJob x, int leaseSeconds) => new { x.Id, x.SubmissionId, x.AssignmentId, x.UserId, x.Language, x.Code, x.Input, x.TestsJson, x.CodeForbiddenCallsJson, x.CodeRequiredCallsJson, x.TimeLimitMs, x.MemoryLimitMb, x.AttemptCount, x.LeaseToken, x.LeaseExpiresAt, LeaseSeconds = leaseSeconds, Status = TaskForge.Execution.Api.Services.Compute.ComputeDispatch.PublicStatus(x.Status), x.CreatedAt, x.StartedAt, x.CompletedAt };
 
 }

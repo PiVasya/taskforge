@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Local signing key lifecycle (real OpenSSL; mocked Kubernetes only)."""
+"""Signing key lifecycle and fail-closed smoke validation; Kubernetes is mocked."""
 import base64
+from contextlib import redirect_stdout
 import importlib.util
+import io
+import json
 import subprocess
 import tempfile
 import unittest
@@ -79,10 +82,86 @@ class SmokeTests(unittest.TestCase):
                 return [{'type': 'error'}]
             return [{'type': 'output', 'data': 'TF_RUNTIME_OK'}, {'type': 'exit', 'exitCode': 0}]
 
-        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sql_engines'), patch.object(smoke, 'post', side_effect=post), patch.object(smoke, 'interactive', side_effect=interactive):
+        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sql_engines'), patch.object(smoke, 'verify_interactive_pool') as pool, patch.object(smoke, 'post', side_effect=post), patch.object(smoke, 'interactive', side_effect=interactive), redirect_stdout(io.StringIO()):
             smoke.verify()
-        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sql_engines'), patch.object(smoke, 'post', side_effect=lambda s,p,b: post(s,p,b) if p == '/analyze' else (200, {'exitCode': 0})), self.assertRaisesRegex(RuntimeError, 'missing attestation'):
-            smoke.verify()
+            pool.assert_called_once_with()
+        with patch.object(smoke, 'verify_network'), patch.object(smoke, 'verify_sql_engines'), patch.object(smoke, 'verify_interactive_pool') as pool, patch.object(smoke, 'post', side_effect=lambda s,p,b: post(s,p,b) if p == '/analyze' else (200, {'exitCode': 0})):
+            with self.assertRaisesRegex(RuntimeError, 'missing attestation'):
+                smoke.verify()
+            pool.assert_not_called()
+
+
+class InteractivePoolSmokeTests(unittest.TestCase):
+    """Test the live gate's result validation, not a simulated K3s deployment."""
+
+    @staticmethod
+    def messages():
+        return [
+            ('A', {'type': 'reserved'}),
+            ('B', {'type': 'reserved'}),
+            ('BUSY', {'type': 'busy'}),
+            ('A', {'type': 'output', 'data': 'TF_POOL_READY\r\nTF_POOL_VALUE:one\r\n'}),
+            ('B', {'type': 'output', 'data': 'TF_POOL_READY\r\nTF_POOL_VALUE:two\r\n'}),
+            ('C', {'type': 'reserved'}),
+            ('B', {'type': 'exit', 'exitCode': 0}),
+            ('C', {'type': 'output', 'data': 'TF_POOL_READY\r\nTF_POOL_VALUE:fresh\r\n'}),
+            ('C', {'type': 'exit', 'exitCode': 0}),
+        ]
+
+    def run_probe(self, messages, addresses=('10.42.0.10', '10.42.0.11')):
+        def kube(*args, **kwargs):
+            self.assertIn('deployment/execution-api', args)
+            if 'getent' in args:
+                self.assertEqual(args[-2:], ('ahostsv4', 'python-runner-pool'))
+                stdout = ''.join(f'{ip} STREAM python-runner-pool\n' for ip in addresses).encode()
+            else:
+                self.assertEqual(args[-2:], tuple(sorted(addresses)[:2]))
+                start = json.loads(kwargs['input'])
+                self.assertEqual(start['type'], 'start')
+                self.assertEqual(start['attestation'], {'fixture': True})
+                stdout = ''.join(f'{label}\t{json.dumps(message)}\n' for label, message in messages).encode()
+            return subprocess.CompletedProcess(args, 0, stdout=stdout)
+
+        with patch.object(smoke, 'kube', side_effect=kube), patch.object(smoke, 'post', return_value=(200, {'ok': True, 'attestation': {'fixture': True}})), redirect_stdout(io.StringIO()):
+            smoke.verify_interactive_pool()
+
+    def test_independent_markers_busy_and_clean_completion_are_accepted(self):
+        self.run_probe(self.messages())
+
+    def test_mixed_output_fails_even_when_expected_output_is_present(self):
+        messages = self.messages()
+        messages.append(('A', {'type': 'output', 'data': 'TF_POOL_VALUE:two\r\n'}))
+        with self.assertRaisesRegex(RuntimeError, 'mixed terminal output'):
+            self.run_probe(messages)
+
+    def test_missing_independent_output_fails(self):
+        messages = [(label, message) for label, message in self.messages()
+                    if not (label == 'C' and message['type'] == 'output')]
+        with self.assertRaisesRegex(RuntimeError, 'independent input/output failed'):
+            self.run_probe(messages)
+
+    def test_busy_rejection_is_required(self):
+        messages = [(label, message) for label, message in self.messages() if label != 'BUSY']
+        with self.assertRaisesRegex(RuntimeError, 'admitted two jobs into one sandbox'):
+            self.run_probe(messages)
+
+    def test_both_surviving_sessions_must_finish_cleanly(self):
+        for label in ('B', 'C'):
+            for bad_exit in (None, 1):
+                with self.subTest(label=label, exit=bad_exit):
+                    messages = [(owner, message) for owner, message in self.messages()
+                                if not (owner == label and message['type'] == 'exit')]
+                    if bad_exit is not None:
+                        messages.append((label, {'type': 'exit', 'exitCode': bad_exit}))
+                    with self.assertRaisesRegex(RuntimeError, 'did not finish cleanly'):
+                        self.run_probe(messages)
+
+    def test_runner_error_and_missing_second_pod_fail_closed(self):
+        messages = self.messages() + [('B', {'type': 'error'})]
+        with self.assertRaisesRegex(RuntimeError, 'runner error'):
+            self.run_probe(messages)
+        with self.assertRaisesRegex(RuntimeError, 'at least two ready sandbox Pods'):
+            self.run_probe(self.messages(), addresses=('10.42.0.10',))
 
 
 if __name__ == '__main__':

@@ -563,20 +563,27 @@ func imageMode_stopProc(process *imageMode_longProcess) {
 func imageMode_firstWindowID(pid int, display string, helperEnv []string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "xdotool", "search", "--onlyvisible", "--pid", strconv.Itoa(pid))
-	cmd.Env = append(imageMode_runnerChildEnvironment(), append([]string{"DISPLAY=" + display}, helperEnv...)...)
-	out, err := cmd.Output()
-	if err != nil {
-		return ""
+	// Mono's GraphABC window does not always publish _NET_WM_PID. Each image
+	// job has its own Xvfb display and the Pod admits only one job, so a visible
+	// named window on this display is still scoped to this job's sandbox.
+	for _, args := range [][]string{
+		{"search", "--onlyvisible", "--pid", strconv.Itoa(pid)},
+		{"search", "--onlyvisible", "--name", "."},
+	} {
+		cmd := exec.CommandContext(ctx, "xdotool", args...)
+		cmd.Env = append(imageMode_runnerChildEnvironment(), append([]string{"DISPLAY=" + display}, helperEnv...)...)
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		if ids := strings.Fields(string(out)); len(ids) > 0 {
+			return ids[len(ids)-1]
+		}
 	}
-	ids := strings.Fields(string(out))
-	if len(ids) == 0 {
-		return ""
-	}
-	return ids[len(ids)-1]
+	return ""
 }
 
-func imageMode_captureExecutable(exe string, dir string, stdin string, timeoutSec int) imageMode_captureOutput {
+func imageMode_captureExecutable(program string, args []string, dir string, stdin string, timeoutSec int) imageMode_captureOutput {
 	helperEnv, helperErr := imageMode_helperSandboxEnvironment(timeoutSec)
 	if helperErr != nil {
 		log.Printf("image runner helper sandbox is unavailable: %v", helperErr)
@@ -596,6 +603,9 @@ func imageMode_captureExecutable(exe string, dir string, stdin string, timeoutSe
 	}
 	defer imageMode_stopProc(xvfb)
 	time.Sleep(500 * time.Millisecond)
+	if imageMode_processExited(xvfb) {
+		return imageMode_captureOutput{Err: "failed to start image display"}
+	}
 
 	openboxEnv := append([]string{"DISPLAY=" + display}, helperEnv...)
 	wm, _, _, _ := imageMode_startLongProcess("openbox", []string{"--config-file", "/etc/xdg/openbox/rc.xml"}, dir, "", openboxEnv)
@@ -609,7 +619,7 @@ func imageMode_captureExecutable(exe string, dir string, stdin string, timeoutSe
 	}
 	programEnv := append([]string{"DISPLAY=" + display}, sandboxEnv...)
 
-	proc, stdout, stderr, err := imageMode_startLongProcess(exe, nil, dir, stdin, programEnv)
+	proc, stdout, stderr, err := imageMode_startLongProcess(program, args, dir, stdin, programEnv)
 	if err != nil {
 		return imageMode_captureOutput{Err: "failed to start program: " + err.Error()}
 	}
@@ -618,6 +628,9 @@ func imageMode_captureExecutable(exe string, dir string, stdin string, timeoutSe
 	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
 	var windowID string
 	for time.Now().Before(deadline) {
+		if imageMode_processExited(xvfb) {
+			return imageMode_captureOutput{Stdout: stdout.String(), Stderr: stderr.String(), Err: "image display stopped"}
+		}
 		if out := imageMode_findOutputFile(dir); out != "" {
 			// Stop untrusted writers before opening or converting their output.
 			imageMode_stopProc(proc)
@@ -704,7 +717,8 @@ func imageMode_handleRender(kind string, debug bool) http.HandlerFunc {
 			return
 		}
 		renderBudget := imageMode_clamp(timeoutSec, 1, remaining-5)
-		cap := imageMode_captureExecutable(exe, dir, imageMode_value(req.Stdin), renderBudget)
+		// PascalABC.NET produces a managed PE, so Linux must run it via Mono.
+		cap := imageMode_captureExecutable("mono", []string{exe}, dir, imageMode_value(req.Stdin), renderBudget)
 		if len(cap.PNG) == 0 {
 			imageMode_sendError(w, http.StatusBadRequest, cap.Err, cap.Stdout, cap.Stderr)
 			return

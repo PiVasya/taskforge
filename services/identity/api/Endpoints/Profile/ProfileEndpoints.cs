@@ -77,23 +77,30 @@ internal static partial class IdentityApiEndpoints
 
         app.MapPost("/api/profile/change-password", async (ChangePasswordRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {
-            if (await CheckAuthRateLimitAsync(http, "password") is { } limited) return limited;
+            if (RateLimitResult(http, await CheckAuthNetworkAsync(http, "password")) is { } networkLimited) return networkLimited;
             var user = await FindCurrentUserAsync(http, db, cfg);
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
+            if (RateLimitResult(http, await CheckAuthAccountAsync(http, "password", user.Id)) is { } limited) return limited;
             if (!VerifyPassword(request.CurrentPassword ?? string.Empty, user.PasswordSalt, user.PasswordHash)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { message = "Неверный текущий пароль" });
             if (!IsValidPassword(request.NewPassword, out var passwordMessage)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { message = passwordMessage });
             var salt = NewSalt();
-            user.PasswordSalt = salt;
-            user.PasswordHash = HashPassword(request.NewPassword ?? string.Empty, salt);
-            await db.SaveChangesAsync();
+            var passwordHash = HashPassword(request.NewPassword ?? string.Empty, salt);
+            var changed = await db.Users.Where(x => x.Id == user.Id &&
+                    x.PasswordHash == user.PasswordHash && x.PasswordSalt == user.PasswordSalt && x.AccountStatus == "active")
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.PasswordSalt, salt)
+                    .SetProperty(x => x.PasswordHash, passwordHash), http.RequestAborted);
+            if (changed != 1)
+                return Results.Conflict(new { code = "PASSWORD_CHANGED_CONCURRENTLY", message = "Пароль уже изменён другим запросом. Войдите заново." });
             return Microsoft.AspNetCore.Http.Results.Ok(new { message = "Пароль изменён" });
         });
 
         app.MapPost("/api/profile/change-email", async (ChangeEmailRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {
-            if (await CheckAuthRateLimitAsync(http, "password") is { } limited) return limited;
+            if (RateLimitResult(http, await CheckAuthNetworkAsync(http, "password")) is { } networkLimited) return networkLimited;
             var user = await FindCurrentUserAsync(http, db, cfg);
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
+            if (RateLimitResult(http, await CheckAuthAccountAsync(http, "password", user.Id)) is { } limited) return limited;
             if (!VerifyPassword(request.Password ?? string.Empty, user.PasswordSalt, user.PasswordHash)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { message = "Неверный пароль" });
             var email = NormalizeOptionalEmail(request.NewEmail);
             if (!string.IsNullOrWhiteSpace(request.NewEmail) && string.IsNullOrWhiteSpace(email)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { message = "Email указан в неверном формате" });
@@ -105,9 +112,10 @@ internal static partial class IdentityApiEndpoints
 
         app.MapPost("/api/profile/reveal-email", async (RevealEmailRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {
-            if (await CheckAuthRateLimitAsync(http, "password") is { } limited) return limited;
+            if (RateLimitResult(http, await CheckAuthNetworkAsync(http, "password")) is { } networkLimited) return networkLimited;
             var user = await FindCurrentUserAsync(http, db, cfg);
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
+            if (RateLimitResult(http, await CheckAuthAccountAsync(http, "password", user.Id)) is { } limited) return limited;
             if (!VerifyPassword(request.Password ?? string.Empty, user.PasswordSalt, user.PasswordHash)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { message = "Неверный пароль" });
             return Microsoft.AspNetCore.Http.Results.Ok(new { email = user.Email, revealedAt = DateTimeOffset.UtcNow });
         });

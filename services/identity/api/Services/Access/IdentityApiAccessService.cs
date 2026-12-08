@@ -159,6 +159,7 @@ internal static class IdentityApiAccessService
 
     internal static bool VerifyPassword(string password, string salt, string hash)
     {
+        if (password.Length > 256) return false;
         try
         {
             if (hash.StartsWith("PBKDF2-SHA256$", StringComparison.Ordinal))

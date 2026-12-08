@@ -59,9 +59,104 @@ def verify_network():
 def interactive(service, message):
     # The same newline-delimited protocol used by the real Execution API.
     raw = kube('-n', NS, 'exec', '-i', 'deployment/execution-api', '--', 'bash', '-ec',
-               'exec 3<>/dev/tcp/$1/9090; IFS= read -r msg; printf "%s\\n" "$msg" >&3; timeout 65 cat <&3',
+               'exec 3<>/dev/tcp/$1/9090; printf \'{"type":"reserve"}\\n\' >&3; '
+               'IFS= read -r -t 5 reserved <&3; test "$reserved" = \'{"type":"reserved"}\'; '
+               'IFS= read -r msg; printf "%s\\n" "$msg" >&3; timeout 65 cat <&3',
                '_', service, input=(json.dumps(message) + '\n').encode(), stdout=subprocess.PIPE).stdout
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
+def verify_interactive_pool():
+    # Two real sandbox Pods, both executing and waiting for independent input.
+    # Kubernetes discovery and TCP probes run in the permitted Execution API Pod.
+    import ipaddress
+    raw = kube('-n', NS, 'exec', 'deployment/execution-api', '--',
+               'getent', 'ahostsv4', 'python-runner-pool', stdout=subprocess.PIPE).stdout.decode()
+    addresses = sorted({str(ipaddress.IPv4Address(line.split()[0]))
+                        for line in raw.splitlines() if line.strip()})
+    require(len(addresses) >= 2, 'Python interactive pool needs at least two ready sandbox Pods')
+    code = ('print("TF_POOL_READY", flush=True)\n'
+            'value = input()\nprint("TF_POOL_VALUE:" + value, flush=True)\n'
+            'input()\nprint("TF_POOL_DONE", flush=True)\n')
+    status, analysis = post('code-analyzer', '/analyze',
+                            {'language': 'python', 'profile': 'standard', 'source': code})
+    require(status == 200 and analysis.get('ok') is True and isinstance(analysis.get('attestation'), dict),
+            'Python pool fixture did not receive analyzer approval')
+    start = {'type': 'start', 'language': 'python', 'code': code, 'columns': 80, 'rows': 24,
+             'timeLimitMs': 30000, 'memoryLimitMb': 256, 'attestation': analysis['attestation']}
+    script = r'''
+trap 'exec 3>&- 4>&- 5>&- 6>&-' EXIT
+read_until() {
+  local fd=$1 label=$2 marker=$3 line
+  while IFS= read -r -t 10 -u "$fd" line; do
+    printf '%s\t%s\n' "$label" "$line"
+    if [[ "$line" == *"$marker"* ]]; then return 0; fi
+  done
+  return 1
+}
+IFS= read -r start
+exec 3<>/dev/tcp/$1/9090
+printf '{"type":"reserve"}\n' >&3
+read_until 3 A '"type":"reserved"'
+exec 4<>/dev/tcp/$2/9090
+printf '{"type":"reserve"}\n' >&4
+read_until 4 B '"type":"reserved"'
+exec 5<>/dev/tcp/$1/9090
+printf '{"type":"reserve"}\n' >&5
+read_until 5 BUSY '"type":"busy"'
+exec 5>&-
+printf '%s\n' "$start" >&3
+printf '%s\n' "$start" >&4
+read_until 3 A TF_POOL_READY
+read_until 4 B TF_POOL_READY
+printf '%s\n' '{"type":"input","data":"one\n"}' >&3
+printf '%s\n' '{"type":"input","data":"two\n"}' >&4
+read_until 3 A TF_POOL_VALUE:one
+read_until 4 B TF_POOL_VALUE:two
+exec 3>&-
+# This bounded retry is a test assertion waiting for cleanup, not a production
+# worker poll. The second terminal stays running while the first disconnects.
+reserved=''
+for attempt in {1..50}; do
+  exec 6<>/dev/tcp/$1/9090
+  printf '{"type":"reserve"}\n' >&6
+  IFS= read -r -t 2 reserved <&6
+  if [[ "$reserved" == *'"type":"reserved"'* ]]; then break; fi
+  [[ "$reserved" == *'"type":"busy"'* ]]
+  exec 6>&-
+  sleep 0.2
+done
+[[ "$reserved" == *'"type":"reserved"'* ]]
+printf 'C\t%s\n' "$reserved"
+printf '%s\n' "$start" >&6
+printf '%s\n' '{"type":"input","data":"done\n"}' >&4
+read_until 4 B '"type":"exit"'
+read_until 6 C TF_POOL_READY
+printf '%s\n' '{"type":"input","data":"fresh\n"}' >&6
+read_until 6 C TF_POOL_VALUE:fresh
+printf '%s\n' '{"type":"input","data":"done\n"}' >&6
+read_until 6 C '"type":"exit"'
+'''
+    raw = kube('-n', NS, 'exec', '-i', 'deployment/execution-api', '--', 'timeout', '75',
+               'bash', '-ec', script, '_', *addresses[:2], input=(json.dumps(start) + '\n').encode(),
+               stdout=subprocess.PIPE).stdout.decode()
+    messages = {'A': [], 'B': [], 'C': [], 'BUSY': []}
+    for line in raw.splitlines():
+        label, payload = line.split('\t', 1)
+        messages[label].append(json.loads(payload))
+    for label, expected in (('A', 'one'), ('B', 'two'), ('C', 'fresh')):
+        output = ''.join(message.get('data', '') for message in messages[label] if message.get('type') == 'output')
+        require('TF_POOL_VALUE:' + expected in output, f'Python pool {label}: independent input/output failed')
+        for other in {'one', 'two', 'fresh'} - {expected}:
+            require('TF_POOL_VALUE:' + other not in output, f'Python pool {label}: mixed terminal output')
+        require(not any(message.get('type') == 'error' for message in messages[label]),
+                f'Python pool {label}: runner error')
+    require(any(message.get('type') == 'busy' for message in messages['BUSY']),
+            'Python pool admitted two jobs into one sandbox')
+    for label in ('B', 'C'):
+        require(any(message.get('type') == 'exit' and message.get('exitCode') == 0 for message in messages[label]),
+                f'Python pool {label}: terminal did not finish cleanly')
+    print('PASS: two Python sandbox terminals run concurrently; input/output isolated; disconnect frees only its slot', flush=True)
 
 
 def verify_sql_engines():
@@ -112,6 +207,7 @@ def verify():
             output = ''.join(x.get('data', '') for x in messages if x.get('type') == 'output')
             require('TF_RUNTIME_OK' in output and any(x.get('type') == 'exit' and x.get('exitCode') == 0 for x in messages), f'{language}: interactive signed execution failed')
         print(f'PASS: {language} signed run, batch and supported interactive mode; missing/modified attestation rejected', flush=True)
+    verify_interactive_pool()
     verify_sql_engines()
 
 

@@ -30,6 +30,7 @@ run_suite 'EF pending model changes' python3 scripts/ci/check-ef-migrations.py -
 run_suite 'All .NET services and behavior suites' bash scripts/tests/dotnet-k3s.sh
 run_suite 'Frontend architecture' node apps/web/scripts/check-architecture.js
 run_suite 'Frontend behavior' npm --prefix apps/web run test:behavior
+run_suite 'Node Agent control and DNS planning' bash -c 'cd services/node-agent && go test -race ./... && go vet ./...'
 run_suite 'Native SQL worker Go/security gate' bash scripts/check-sql-go.sh
 
 if (( ${#failures[@]} > 0 )); then

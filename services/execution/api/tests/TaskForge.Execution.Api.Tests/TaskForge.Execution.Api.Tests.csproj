@@ -18,9 +18,11 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../../TaskForge.Execution.Api.csproj" />
+    <ProjectReference Include="../../../runners/csharp-runner/csharp-runner.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../../../shared/testing/RequestSecurityBehaviorTests.cs" Link="Shared/Testing/RequestSecurityBehaviorTests.cs" />
     <Compile Include="../../../../shared/testing/RedisFactAttribute.cs" Link="Shared/Testing/RedisFactAttribute.cs" />
+    <Compile Include="../../../../shared/testing/PostgresFactAttribute.cs" Link="Shared/Testing/PostgresFactAttribute.cs" />
   </ItemGroup>
 </Project>

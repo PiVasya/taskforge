@@ -59,6 +59,8 @@ PYKUBE
 else
   node "$SOURCE/tools/k3s/local/generate.mjs" "$PROFILE" "$RENDER"
 fi
+# Check the actual CRI cache, not the earlier Docker/import success message.
+python3 "$THIS/check-image-cache.py" --storage --inventory "$RENDER/inventory.json"
 # Never silently apply manifests from stale directories.
 "$THIS/install-db.sh"
 "$THIS/create-databases.sh"
@@ -81,6 +83,8 @@ for dep in "${infra_deployments[@]}"; do
   fi
 done
 "$THIS/verify-storage.sh" direct
+# Image GC can run during DB/infra startup. Check again before deleting any Jobs.
+python3 "$THIS/check-image-cache.py" --storage --inventory "$RENDER/inventory.json"
 echo 'Applying one-shot EF migrations (isolated local YSQL; existing data preserved).'
 # Job pod templates are immutable. Recreate only COMPLETED sandbox migration Jobs
 # on re-deploy so a new local image runs its latest EF migrations.
@@ -114,8 +118,19 @@ for obj in objects:
 else:
     sys.exit('No manifest for requested migration Job '+sys.argv[2])
 PYDB
-  kubectl -n taskforge-k3s-lab wait --for=condition=complete "job/$job" --timeout=600s || { kubectl -n taskforge-k3s-lab logs "job/$job" --tail=200 || true; exit 1; }
+  # A Never-pull container with a missing image cannot migrate. Do not spend
+  # ten minutes waiting for a condition that cannot become true on its own.
+  deadline=$((SECONDS + 600))
+  until kubectl -n taskforge-k3s-lab wait --for=condition=complete "job/$job" --timeout=15s >/dev/null 2>&1; do
+    if ! python3 "$THIS/check-image-cache.py" --migration "$job" || ((SECONDS >= deadline)); then
+      kubectl -n taskforge-k3s-lab get pods -l "job-name=$job" -o wide >&2 || true
+      kubectl -n taskforge-k3s-lab logs "job/$job" --tail=200 || true
+      exit 1
+    fi
+  done
+  echo "PASS: migration Job $job completed"
 done
+python3 "$THIS/check-image-cache.py" --storage --inventory "$RENDER/inventory.json"
 kubectl -n taskforge-k3s-lab apply -f "$RENDER/03-apis.json.yaml"
 kubectl -n taskforge-k3s-lab apply -f "$RENDER/04-web.json.yaml"
 # Derive deployment names from the exact selected manifests. Previously all-api
@@ -130,8 +145,8 @@ for path in sys.argv[1:]:
 PYDEP
 mapfile -t deployments < "$RENDER/deployments.list"
 ((${#deployments[@]})) || { echo 'No rendered deployments' >&2; exit 1; }
-# Images use a local-only mutable tag. Restart every rendered deployment so a
-# repeated installation actually uses the rebuilt image, including optional APIs.
+# Local builds use a mutable local tag; published builds use CI SHA tags.
+# Restart all rendered deployments to apply rebuilt images and updated ConfigMaps.
 for dep in "${deployments[@]}"; do
   kubectl -n taskforge-k3s-lab rollout restart "deployment/$dep"
 done
@@ -149,6 +164,14 @@ for dep in "${deployments[@]}"; do
     exit 1
   fi
 done
+if [[ "$PROFILE" == all-api ]]; then
+  # The Node Agent is a DaemonSet, not an API or a runtime Deployment.
+  kubectl -n taskforge-k3s-lab rollout restart daemonset/taskforge-node-agent
+  if ! kubectl -n taskforge-k3s-lab rollout status daemonset/taskforge-node-agent --timeout=180s; then
+    stop_local_runtime
+    exit 1
+  fi
+fi
 if ! "$THIS/verify-storage.sh" gateway; then
   stop_local_runtime
   exit 1

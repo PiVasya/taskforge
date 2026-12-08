@@ -31,11 +31,10 @@ builder.Services.AddHealthChecks();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
-builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Sql.SqlWorkerDirectory>();
-builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Sql.SqlWakeups>();
-builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Sql.SqlQueueMaintenance>();
+builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Compute.ComputeDispatchSignal>();
+builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Compute.ComputePublisher>();
+builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Sql.SqlRecoveryService>();
 builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Legacy.LegacyExecutionQueueMaintenance>();
-builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Sql.SqlRabbitWakeupPublisher>();
 builder.Services.AddSingleton<InteractiveSessionRegistry>();
 builder.Services.AddDbContext<ExecutionDbContext>(options =>
 {

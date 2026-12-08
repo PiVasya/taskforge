@@ -17,7 +17,6 @@ internal static class SqlSubmissionService
 
     internal static string ExecutionUrl(IConfiguration cfg) => SqlHttp.Url(cfg, "ExecutionApi", "http://execution-api:8080");
     internal static string TasksUrl(IConfiguration cfg) => SqlHttp.Url(cfg, "TasksApi", "http://tasks-api:8080");
-    internal sealed record SqlCapacity(bool Available);
     internal sealed record JudgeSpecResponse(Guid Id, string Type, SqlJobPayload? Sql);
     internal sealed record SqlSolutionContractResponse(
         Guid AssignmentId,
@@ -39,9 +38,6 @@ internal static class SqlSubmissionService
             throw new InvalidOperationException("Invalid SQL solution contract.");
         if (contract.Spec.Sql.Profile.Id != engineId || contract.Spec.Sql.AssignmentId != assignmentId || contract.Spec.Sql.ReferenceSql is not null)
             throw new InvalidOperationException("Invalid private judge binding.");
-        var capacity = await SqlHttp.Send<SqlCapacity>(factory, cfg, HttpMethod.Get,
-            $"{ExecutionUrl(cfg)}/api/internal/execution/sql-capabilities?target={contract.Spec.Sql.Profile.Fingerprint}", null, ct);
-        if (capacity?.Available != true) throw new HttpRequestException("No healthy SQL worker supports the pinned runtime.", null, System.Net.HttpStatusCode.ServiceUnavailable);
         return contract;
     }
 

@@ -31,7 +31,8 @@ export const LANGUAGE_RUNNERS=Object.freeze(['cpp','csharp','java','python','pas
 export const EXECUTION_IMAGES=Object.freeze(['code-analyzer','execution-worker','image-analyzer','sql-worker',...LANGUAGE_RUNNERS]);
 const RESTRICTED='taskforge.io/execution-isolated';
 const isolated={matchLabels:{[RESTRICTED]:'true'}};
-const trusted={matchExpressions:[{key:RESTRICTED,operator:'DoesNotExist'}]};
+const CONTROL='taskforge.io/node-control';
+const trusted={matchExpressions:[{key:RESTRICTED,operator:'DoesNotExist'},{key:CONTROL,operator:'DoesNotExist'}]};
 const executionCallers={matchExpressions:[{key:'app',operator:'In',values:['execution-api','execution-worker','tasks-api']},{key:RESTRICTED,operator:'DoesNotExist'}]};
 const security=(uid)=>({runAsNonRoot:true,runAsUser:uid,runAsGroup:uid,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:['ALL']},seccompProfile:{type:'RuntimeDefault'}});
 const execImage=name=>`${LOCAL_IMAGE_PREFIX}/${name}:${LOCAL_IMAGE_TAG}`;
@@ -49,7 +50,12 @@ function isolatedRuntime(name,{uid=65534,memory='1Gi',ready='/ready',signed=fals
  c.livenessProbe={httpGet:{path:'/health',port:'http'},periodSeconds:15,timeoutSeconds:3,failureThreshold:4};
  c.env=[{name:'HOME',value:'/tmp'},{name:'TMPDIR',value:'/tmp'},{name:'TASKFORGE_DEBUG_LOGS',value:'1'}];
  pod.volumes=[tmpVolume]; c.volumeMounts=[{name:'tmp',mountPath:'/tmp'}];
- if(interactive)c.ports.push({name:'interactive',containerPort:9090});
+ if(interactive){
+  // One untrusted session per Pod. Parallel users get separate process,
+  // filesystem and network namespaces instead of a larger shared semaphore.
+  d.spec.replicas=2;
+  c.ports.push({name:'interactive',containerPort:9090});
+ }
  if(signed){
   pod.volumes.push({name:'public-key',secret:{secretName:'taskforge-code-analyzer-public',defaultMode:292}});
   c.volumeMounts.push({name:'public-key',mountPath:'/run/taskforge-public',readOnly:true});
@@ -69,7 +75,13 @@ function isolatedRuntime(name,{uid=65534,memory='1Gi',ready='/ready',signed=fals
   c.env.push({name:'CODE_ANALYZER_SIGNING_KEY_PATH',value:'/run/taskforge-private/private.pem'});
  }
  const service=svc(name,8080,8080,interactive?[{name:'interactive',port:9090,targetPort:9090}]:[]);
- return [d,service];
+ if(!interactive)return [d,service];
+ // DNS supplies ready Pod addresses; the runner atomically reserves its own
+ // slot. No capability registry, worker heartbeat or availability polling.
+ const pool=svc(`${name}-pool`,9090);
+ pool.spec.selector={app:name};
+ pool.spec.clusterIP='None';
+ return [d,service,pool];
 }
 function executionWorker(){
  const d=dep('execution-worker',execImage('execution-worker'),8080,{local:true,memory:'512Mi'});
@@ -81,7 +93,8 @@ function executionWorker(){
  c.env=[{name:'Cluster__Namespace',value:LOCAL_NAMESPACE},{name:'HOME',value:'/tmp'},{name:'DOTNET_EnableDiagnostics',value:'0'},
   {name:'CodeAnalyzer__Enabled',value:'true'},{name:'CodeAnalyzer__FailClosed',value:'true'},
   {name:'CodeAnalyzer__Url',value:'http://code-analyzer:8080'},
-  {name:'Services__ExecutionApi',value:'http://execution-api:8080'},{name:'Services__SolutionsApi',value:'http://solutions-api:8080'},
+  {name:'Services__ExecutionApi',value:'http://execution-api:8080'},
+  {name:'RabbitMq__Host',value:'rabbitmq'},{name:'RabbitMq__UserName',value:'taskforge'},envSecret('RabbitMq__Password','RABBITMQ_PASSWORD'),
   envSecret('InternalApi__Key','InternalApi__Key'),envSecret('Redis__ConnectionString','Redis__ConnectionString')];
  return d;
 }
@@ -128,7 +141,7 @@ function sqlWorker(){
  c.startupProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4,failureThreshold:100};
  c.readinessProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4};
  c.livenessProbe={httpGet:{path:'/health',port:'http'},periodSeconds:15,timeoutSeconds:3,failureThreshold:4};
- c.env=[{name:'SQL_WORKER_ID',value:'sql-lab1'},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'2'},{name:'SQL_REQUIRE_ALL_ENGINES',value:'1'},
+ c.env=[{name:'TASKFORGE_NODE_ID',valueFrom:{fieldRef:{fieldPath:'metadata.uid'}}},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'2'},{name:'SQL_REQUIRE_ALL_ENGINES',value:'1'},
   {name:'TASKS_API_URL',value:'http://tasks-api:8080'},{name:'EXECUTION_API_URL',value:'http://execution-api:8080'},
   {name:'RABBITMQ_HOST',value:'rabbitmq'},{name:'RABBITMQ_USER',value:'taskforge'},
   envSecret('TASKFORGE_INTERNAL_KEY','InternalApi__Key'),envSecret('RABBITMQ_PASSWORD','RABBITMQ_PASSWORD')];
@@ -174,9 +187,6 @@ const configEnv={
   S3__Endpoint:'http://seaweedfs:8333',
   S3__PublicEndpoint:'http://127.0.0.1:18080',
   S3__Bucket:STORAGE_BUCKET,
-  ClusterTelemetry__AgentUrls:'',
-  ClusterTelemetry__LocalTelemetryPath:'',
-  ClusterTelemetry__NotificationsEnabled:'false',
   S3__UsePathStyle:'true',
   S3__Region:'us-east-1',
   CodeAnalyzer__Enabled:'false',
@@ -359,7 +369,92 @@ export function kubernetesTelemetryResources(apiAccess=null){
  return resources;
 }
 
-export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS){
+// A single trusted agent per physical node. No Service, no public route,
+// no business credentials, no host privileges. Local operator access is via
+// kubectl exec/port-forward, which is already authorized by Kubernetes.
+export function nodeAgentResources(apiAccess){
+ const name='taskforge-node-agent',account='taskforge-lab-node-agent',rbac='rbac.authorization.k8s.io/v1';
+ const subject={kind:'ServiceAccount',name:account,namespace:LOCAL_NAMESPACE};
+ const role=(kind,name,namespace,rules)=>[
+  {apiVersion:rbac,kind,metadata:{name,...(namespace?{namespace}:{})},rules},
+  {apiVersion:rbac,kind:kind+'Binding',metadata:{name,...(namespace?{namespace}:{})},roleRef:{apiGroup:rbac.split('/')[0],kind,name},subjects:[subject]}
+ ];
+ const readWorkloads={apiGroups:['apps'],resources:['deployments','statefulsets'],verbs:['get','list']};
+ const names=[...EXECUTION_IMAGES].sort();
+ const resources=[{apiVersion:'v1',kind:'ServiceAccount',metadata:{name:account,namespace:LOCAL_NAMESPACE},automountServiceAccountToken:false},
+  ...role('ClusterRole','taskforge-k3s-lab-node-agent-nodes',null,[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]),
+  ...role('Role','taskforge-k3s-lab-node-agent-control',LOCAL_NAMESPACE,[readWorkloads,
+   {apiGroups:['apps'],resources:['deployments/scale'],resourceNames:names,verbs:['patch']},
+   {apiGroups:['apps'],resources:['deployments'],resourceNames:names,verbs:['patch']}]),
+  ...role('Role','taskforge-k3s-lab-db-node-agent-read','taskforge-k3s-lab-db',[readWorkloads])];
+ const apiRules=(apiAccess||[]).map(({ip,port})=>{
+  const version=isIP(ip);if(!version||!Number.isInteger(port)||port<1||port>65535||ip==='0.0.0.0'||ip==='::')throw new Error('Invalid exact local API address');
+  return {to:[{ipBlock:{cidr:`${ip}/${version===4?32:128}`}}],ports:[{protocol:'TCP',port}]};
+ });
+ resources.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name,namespace:LOCAL_NAMESPACE},spec:{
+  podSelector:{matchLabels:{app:name,[CONTROL]:'true'}},policyTypes:['Ingress','Egress'],ingress:[],egress:[...apiRules,
+   {to:[{namespaceSelector:{matchLabels:{'kubernetes.io/metadata.name':'kube-system'}}}],ports:[{protocol:'UDP',port:53},{protocol:'TCP',port:53}]}]}});
+ // The lab may report to its own APIs. Cloudflare/public and WAN egress
+ // remain forbidden here; the distributed deployment must supply its own policy.
+ const reportTargets=[...DATABASE_SERVICES.map(x=>x.name),'local-gateway','front'];
+ const targets={matchExpressions:[{key:'app',operator:'In',values:reportTargets}]};
+ resources.find(x=>x.kind==='NetworkPolicy'&&x.metadata.name===name).spec.egress.push(
+  {to:[{podSelector:targets}],ports:[{protocol:'TCP',port:8080},{protocol:'TCP',port:80}]});
+ const labels={app:name,[CONTROL]:'true'};
+ resources.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'node-agent-local-report-targets',namespace:LOCAL_NAMESPACE},spec:{
+  podSelector:targets,policyTypes:['Ingress'],ingress:[{from:[{podSelector:{matchLabels:labels}}],ports:[{protocol:'TCP',port:8080},{protocol:'TCP',port:80}]}]}});
+ const daemon={apiVersion:'apps/v1',kind:'DaemonSet',metadata:{name,namespace:LOCAL_NAMESPACE},spec:{
+  selector:{matchLabels:labels},updateStrategy:{type:'RollingUpdate',rollingUpdate:{maxUnavailable:1,maxSurge:0}},template:{metadata:{labels},spec:{
+   serviceAccountName:account,automountServiceAccountToken:false,enableServiceLinks:false,
+   securityContext:{runAsNonRoot:true,runAsUser:65532,runAsGroup:65532,seccompProfile:{type:'RuntimeDefault'}},
+   containers:[{name,image:execImage('node-agent'),imagePullPolicy:'Never',securityContext:security(65532),
+    env:[{name:'NODE_NAME',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}},{name:'APP_NAMESPACE',valueFrom:{fieldRef:{fieldPath:'metadata.namespace'}}},{name:'DB_NAMESPACE',value:'taskforge-k3s-lab-db'},
+     ...['NODE_ID','CLUSTER_CONTROL_URLS','CLUSTER_TRAFFIC_PROBES'].map(key=>({name:key,valueFrom:{configMapKeyRef:{name:'taskforge-node-agent-cluster',key,optional:true}}})),
+     {name:'CLUSTER_AGENT_TOKEN_FILE',value:'/var/run/secrets/taskforge-node-agent/agent-token'}],
+    resources:{requests:{cpu:'10m',memory:'32Mi'},limits:{cpu:'200m',memory:'128Mi'}},
+    readinessProbe:{exec:{command:['/node-agent','probe']},periodSeconds:15,timeoutSeconds:10},
+    livenessProbe:{exec:{command:['/node-agent','alive']},periodSeconds:30,timeoutSeconds:5,failureThreshold:3},
+    volumeMounts:[{name:'kube-api-access',mountPath:'/var/run/secrets/taskforge-kube-api',readOnly:true},
+     {name:'agent-credentials',mountPath:'/var/run/secrets/taskforge-node-agent',readOnly:true}]}],
+   volumes:[{name:'kube-api-access',projected:{sources:[{serviceAccountToken:{path:'token',expirationSeconds:3600}},{configMap:{name:'kube-root-ca.crt',items:[{key:'ca.crt',path:'ca.crt'}]}}]}},
+    {name:'agent-credentials',projected:{sources:[{secret:{name:'taskforge-node-agent-cluster',optional:true,items:[{key:'agent-token',path:'agent-token'}]}}]}}]
+  }}}};
+ return {resources,daemon};
+}
+
+
+// The release selection applies to every pod using a TaskForge image, including
+// migration Jobs and the signing-key/Mono init containers. Infra stays unchanged.
+function applicationContainers(files){
+ return [...files.jobs,...files.apps,...files.web].filter(x=>['Job','Deployment','DaemonSet'].includes(x.kind))
+  .flatMap(x=>[...x.spec.template.spec.containers,...(x.spec.template.spec.initContainers||[])])
+  .filter(c=>c.image.startsWith(`${LOCAL_IMAGE_PREFIX}/`));
+}
+function localImageName(image){
+ const suffix=`:${LOCAL_IMAGE_TAG}`;
+ const name=image.slice(LOCAL_IMAGE_PREFIX.length+1,-suffix.length);
+ if(!image.startsWith(`${LOCAL_IMAGE_PREFIX}/`)||!image.endsWith(suffix)||!/^([a-z0-9-]+)$/.test(name))throw new Error('Unexpected local application image: '+image);
+ return name;
+}
+export function localImageNames(profile){
+ return [...new Set(applicationContainers(buildLocalManifests(profile)).map(c=>localImageName(c.image)))].sort();
+}
+function applyReleaseImages(files,releaseImages){
+ const containers=applicationContainers(files);
+ const names=[...new Set(containers.map(c=>localImageName(c.image)))].sort();
+ if(!releaseImages||Array.isArray(releaseImages)||typeof releaseImages!=='object'||
+    JSON.stringify(Object.keys(releaseImages).sort())!==JSON.stringify(names))throw new Error('Published image inventory does not match local profile');
+ for(const name of names){
+  if(typeof releaseImages[name]!=='string'||!/^([a-f0-9]{40})$/.test(releaseImages[name]))throw new Error('Invalid published image SHA for '+name);
+ }
+ for(const c of containers){
+  const name=localImageName(c.image);
+  c.image=`${LOCAL_IMAGE_PREFIX}/${name}:${releaseImages[name]}`;
+  c.imagePullPolicy='Never';
+ }
+}
+
+export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null){
  if(sqlImages!==SQL_IMAGE_DEFAULTS){
   for(const name of ['postgres','mysql'])if(!new RegExp(`^(?:docker.io/library/)?${name}@sha256:[a-f0-9]{64}$`).test(sqlImages?.[name]||''))throw new Error('Invalid pinned student SQL image');
  }
@@ -389,7 +484,7 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
    {configMap:{name:'kube-root-ca.crt',items:[{key:'ca.crt',path:'ca.crt'}]}}
   ]}}];
   pod.containers[0].volumeMounts=[...(pod.containers[0].volumeMounts||[]),{name:'kube-api-access',mountPath:'/var/run/secrets/taskforge-kube-api',readOnly:true}];
-  pod.containers[0].env.push({name:'KubernetesTelemetry__Enabled',value:'true'});
+  pod.containers[0].env.push({name:'KubernetesTelemetry__Enabled',value:'true'},{name:'ClusterControl__Enabled',value:'true'});
  }
  const ns={apiVersion:'v1',kind:'Namespace',metadata:{name:LOCAL_NAMESPACE,labels:{'taskforge.io/use':'k3s-isolated-lab'}}};
  const isolation={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',
@@ -414,7 +509,10 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  };
  // NetworkPolicies are additive. Exclude isolated workloads from BOTH broad
  // policies, and never grant them DB, DNS or other pod egress.
- const runtimePolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'execution-runtime-isolation'},spec:{podSelector:isolated,policyTypes:['Ingress','Egress'],egress:[],ingress:[{from:[{podSelector:executionCallers}],ports:[{protocol:'TCP',port:8080},{protocol:'TCP',port:9090}]}]}};
+ const runtimePolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'execution-runtime-isolation'},spec:{podSelector:isolated,policyTypes:['Ingress','Egress'],egress:[],ingress:[
+  {from:[{podSelector:executionCallers}],ports:[{protocol:'TCP',port:8080}]},
+  {from:[{podSelector:{matchLabels:{app:'execution-api'},matchExpressions:trusted.matchExpressions}}],ports:[{protocol:'TCP',port:9090}]}
+ ]}};
  const sqlSelector={matchLabels:{[RESTRICTED]:'sql',app:'sql-worker'}};
  const sqlApiSelector={matchExpressions:[{key:'app',operator:'In',values:['tasks-api','execution-api']},...trusted.matchExpressions]};
  const sqlRabbitSelector={matchLabels:{app:'rabbitmq'},matchExpressions:trusted.matchExpressions};
@@ -439,11 +537,13 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  ];
  if(profile==='all-api'){
   infra.push(...sqlProvider('postgres',sqlImages.postgres),...sqlProvider('mysql',sqlImages.mysql));
+  const agent=nodeAgentResources(apiAccess);infra.push(...agent.resources);apps.push(agent.daemon);
   apps.push(...isolatedRuntime('code-analyzer',{uid:1000,analyzer:true}),
    ...LANGUAGE_RUNNERS.flatMap(name=>isolatedRuntime(name,{signed:true,interactive:name!=='javascript-runner',memory:name==='pascal-runner'?'1536Mi':'1Gi'})),
    ...isolatedRuntime('image-analyzer',{memory:'4Gi',ready:'/health'}),executionWorker(),sqlWorker());
   const api=apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='execution-api').spec.template.spec.containers[0];
-  api.env.push({name:'Sql__RabbitManagementUrl',value:'http://rabbitmq:15672'},{name:'Sql__RabbitUser',value:'taskforge'},envSecret('Sql__RabbitPassword','RABBITMQ_PASSWORD'));
+  api.env.push({name:'RabbitMq__ManagementUrl',value:'http://rabbitmq:15672'},
+   {name:'InteractiveSessions__PoolServiceSuffix',value:'-pool'});
   for(const d of apps.filter(x=>x.kind==='Deployment'&&EXECUTION_IMAGES.includes(x.metadata.name)))d.metadata.labels={...(d.metadata.labels||{}),'taskforge.io/local-runtime':'true'};
  }
  const siteConfig=gatewayConfig();
@@ -459,23 +559,26 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  web.find(x=>x.kind==='Deployment'&&x.metadata.name==='local-gateway').spec.template.metadata.annotations={
   'taskforge.io/gateway-config-sha256':createHash('sha256').update(siteConfig).digest('hex')
  };
- return{profile,infra,jobs,apps,web,dbNames:services.map(s=>s.database)};
+ const files={profile,infra,jobs,apps,web,dbNames:services.map(s=>s.database)};
+ if(releaseImages!==null)applyReleaseImages(files,releaseImages);
+ return files;
 }
 
-export function writeLocalFiles(dir,profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS){
- const files=buildLocalManifests(profile,apiAccess,sqlImages);
+export function writeLocalFiles(dir,profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null){
+ const files=buildLocalManifests(profile,apiAccess,sqlImages,releaseImages);
  if(fs.existsSync(dir)&&fs.readdirSync(dir).length)throw new Error('Refusing to overwrite nonempty output directory: '+dir);
  fs.mkdirSync(dir,{recursive:true});
  for(const [name,value] of Object.entries({'01-infra.json.yaml':files.infra,'02-migrations.json.yaml':files.jobs,'03-apis.json.yaml':files.apps,'04-web.json.yaml':files.web}))
   fs.writeFileSync(path.join(dir,name),toYaml(value));
- fs.writeFileSync(path.join(dir,'inventory.json'),JSON.stringify({profile,databases:files.dbNames,thirdPartyImages:[...new Set([...files.infra,...files.web].filter(x=>x.kind==='Deployment').map(x=>x.spec.template.spec.containers[0]).filter(c=>c.imagePullPolicy!=='Never').map(c=>c.image).concat(STORAGE_PROBE_IMAGE))],images:[...files.apps.filter(x=>x.kind==='Deployment').map(x=>x.spec.template.spec.containers[0].image),`${LOCAL_IMAGE_PREFIX}/front:${LOCAL_IMAGE_TAG}`]},null,2)+'\n');
+ fs.writeFileSync(path.join(dir,'inventory.json'),JSON.stringify({profile,databases:files.dbNames,thirdPartyImages:[...new Set([...files.infra,...files.web].filter(x=>x.kind==='Deployment').map(x=>x.spec.template.spec.containers[0]).filter(c=>c.imagePullPolicy!=='Never').map(c=>c.image).concat(STORAGE_PROBE_IMAGE))],images:[...new Set(applicationContainers(files).map(c=>c.image))]},null,2)+'\n');
  return files;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
  try{
   const args=process.argv.slice(2);if(![2,3].includes(args.length)||!['core','all-api'].includes(args[0])||(args.length===3&&args[0]!=='all-api'))throw new Error('Usage: node generate.mjs core|all-api OUTPUT_EMPTY_DIR [VERIFIED_LOCAL_API_JSON]');
   const sqlImages=process.env.TASKFORGE_SQL_IMAGES?JSON.parse(process.env.TASKFORGE_SQL_IMAGES):SQL_IMAGE_DEFAULTS;
-  const f=writeLocalFiles(path.resolve(args[1]),args[0],args[2]?JSON.parse(args[2]):null,sqlImages);
+  const releaseImages=process.env.TASKFORGE_LOCAL_RELEASE_IMAGES?JSON.parse(process.env.TASKFORGE_LOCAL_RELEASE_IMAGES):null;
+  const f=writeLocalFiles(path.resolve(args[1]),args[0],args[2]?JSON.parse(args[2]):null,sqlImages,releaseImages);
   console.log(`LOCAL K3S: ${f.profile}; ${f.jobs.length} DB migration Jobs, ${f.apps.filter(x=>x.kind==='Deployment').length} application/worker/runtime Deployments, real front + gateway, Redis/RabbitMQ/SeaweedFS.`);
  }catch(e){console.error('ERROR:',e.message);process.exitCode=2;}
 }

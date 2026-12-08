@@ -12,6 +12,21 @@ const formatTime = (seconds) => {
   return `${minutes}:${String(rest).padStart(2, "0")}`;
 };
 
+// Match IdentityApiAccessService.IsValidPassword (.NET string length and whitespace).
+const passwordError = (value) => {
+  if (value.length < 8) return "Пароль должен быть не короче 8 символов.";
+  if (value.length > 256) return "Пароль слишком длинный.";
+  const isDotNetWhitespace = (char) => {
+    const code = char.charCodeAt(0);
+    return (code >= 0x09 && code <= 0x0d) || (code >= 0x2000 && code <= 0x200a)
+      || [0x20, 0x85, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000].includes(code);
+  };
+  if (value.split("").every(isDotNetWhitespace)) {
+    return "Пароль не может состоять только из пробелов.";
+  }
+  return "";
+};
+
 export default function ForgotPasswordPage() {
   const [step, setStep] = useState("identity");
   const [identity, setIdentity] = useState("");
@@ -25,7 +40,13 @@ export default function ForgotPasswordPage() {
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [completedLogin, setCompletedLogin] = useState("");
   const [initializing, setInitializing] = useState(true);
+  const [passwordAttempted, setPasswordAttempted] = useState(false);
   const navigate = useNavigate();
+
+  const newPasswordError = newPassword || passwordAttempted ? passwordError(newPassword) : "";
+  const confirmationError = (confirmPassword || passwordAttempted) && newPassword !== confirmPassword
+    ? "Пароли не совпадают."
+    : "";
 
   useEffect(() => {
     let active = true;
@@ -101,6 +122,7 @@ export default function ForgotPasswordPage() {
       await AuthApi.verifyPasswordRecovery(verificationCode);
       setNewPassword("");
       setConfirmPassword("");
+      setPasswordAttempted(false);
       setStep("password");
     } catch (err) {
       setError(getApiErrorMessage(err, "Не удалось подтвердить код."));
@@ -112,8 +134,9 @@ export default function ForgotPasswordPage() {
   const resetPassword = async (event) => {
     event.preventDefault();
     setError("");
+    setPasswordAttempted(true);
+    if (passwordError(newPassword)) return;
     if (newPassword !== confirmPassword) {
-      setError("Пароли не совпадают.");
       return;
     }
 
@@ -140,6 +163,7 @@ export default function ForgotPasswordPage() {
     setVerificationCode("");
     setNewPassword("");
     setConfirmPassword("");
+    setPasswordAttempted(false);
     setError("");
     setMessage("");
     setSecondsLeft(0);
@@ -231,36 +255,44 @@ export default function ForgotPasswordPage() {
         )}
 
         {!initializing && step === "password" && (
-          <form onSubmit={resetPassword} className="space-y-4">
+          <form onSubmit={resetPassword} noValidate className="space-y-4">
             <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-500 flex items-start gap-2">
               <ShieldCheck size={18} className="mt-0.5 shrink-0" />
               <span>Telegram подтверждён. Задайте новый пароль для аккаунта.</span>
             </div>
 
-            <Field label="Новый пароль" hint="Минимум 8 символов.">
+            <Field label="Новый пароль" hint="От 8 до 256 символов; не только пробелы.">
               <Input
+                aria-label="Новый пароль"
+                aria-invalid={Boolean(newPasswordError)}
+                aria-describedby={newPasswordError ? "recovery-password-error" : undefined}
                 type="password"
                 value={newPassword}
-                onChange={(event) => setNewPassword(event.target.value)}
+                onChange={(event) => { setNewPassword(event.target.value); setError(""); }}
                 autoComplete="new-password"
                 required
                 minLength={8}
                 autoFocus
               />
+              {newPasswordError && <p id="recovery-password-error" role="alert" className="mt-1 text-sm text-red-500">{newPasswordError}</p>}
             </Field>
 
             <Field label="Повторите новый пароль">
               <Input
+                aria-label="Повторите новый пароль"
+                aria-invalid={Boolean(confirmationError)}
+                aria-describedby={confirmationError ? "recovery-confirmation-error" : undefined}
                 type="password"
                 value={confirmPassword}
-                onChange={(event) => setConfirmPassword(event.target.value)}
+                onChange={(event) => { setConfirmPassword(event.target.value); setError(""); }}
                 autoComplete="new-password"
                 required
                 minLength={8}
               />
+              {confirmationError && <p id="recovery-confirmation-error" role="alert" className="mt-1 text-sm text-red-500">{confirmationError}</p>}
             </Field>
 
-            <Button type="submit" disabled={busy || newPassword.length < 8 || confirmPassword.length < 8} className="w-full justify-center">
+            <Button type="submit" disabled={busy} className="w-full justify-center">
               <KeyRound size={16} />
               <span className="ml-2">{busy ? "Сохраняем…" : "Изменить пароль"}</span>
             </Button>

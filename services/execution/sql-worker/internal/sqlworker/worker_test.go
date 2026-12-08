@@ -15,10 +15,9 @@ type fakeQueue struct {
 	out       Outcome
 }
 
-func (*fakeQueue) Capabilities(context.Context, string, []string, int) error { return nil }
-func (*fakeQueue) Claim(context.Context, string, []string) (*Job, error)     { return nil, nil }
-func (*fakeQueue) Renew(context.Context, string, Job) error                  { return nil }
-func (*fakeQueue) Warmup(context.Context, string) ([]Payload, error)         { return nil, nil }
+func (*fakeQueue) Claim(context.Context, string, string, int, string) (*Job, error) { return nil, nil }
+func (*fakeQueue) Renew(context.Context, string, Job) error                         { return nil }
+func (*fakeQueue) Warmup(context.Context, string) ([]Payload, error)                { return nil, nil }
 func (c *fakeQueue) Complete(ctx context.Context, worker string, j Job, out Outcome, d time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

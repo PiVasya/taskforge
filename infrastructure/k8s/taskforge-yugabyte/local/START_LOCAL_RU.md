@@ -43,7 +43,7 @@ bash infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh
    сохранит именно эту привязку. Ошибки доступа/DBus не игнорируются.
    Не использует `trusted`, `--reload`, `--runtime-to-permanent`, не меняет VPN,
    Docker-зоны, SELinux, iptables/nftables вручную или внешние порты.
-7. Проверяет существующие credentials и PVC, собирает исходники с Docker cache,
+7. Проверяет существующие credentials и PVC, собирает исходники с Docker cache (или скачивает готовые CI-образы с `--images ghcr`),
    импортирует локальные образы, запускает уже имеющуюся цепочку YugabyteDB,
    RF/YSQL smoke, EF Jobs, API, worker, frontend/gateway. Проверяет готовность
    **всех** Deployment выбранного профиля, HTTP `/health/gateway` и `/register`,
@@ -57,6 +57,112 @@ foreground loopback port-forward. `--profile core` — только основн
 port-forward не останавливает K3s или приложение. Старый Compose не удаляется,
 при запуске ранее остановленного Docker его собственные restart policy могут
 автоматически запустить старые контейнеры. Старый PostgreSQL не импортируется.
+
+### Два источника образов: исходники или GHCR
+
+Профиль (`core` / `all-api`) по-прежнему определяет набор сервисов, а `--images`
+определяет только источник прикладных образов. Используются те же локальные
+Kubernetes, YugabyteDB, PVC и секреты, независимо от режима.
+
+```bash
+# Полностью локальная сборка (по умолчанию): учитывает незакоммиченные правки.
+bash infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh --profile all-api --images local
+
+# Полулокальный запуск без компиляции: готовые образы из успешного CI.
+git switch cluster-v2
+git pull --ff-only
+bash infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh --profile all-api --images ghcr
+```
+
+GHCR-режим требует Git checkout с историей ветки, доступ к GitHub Actions API
+и GHCR. Он разрешает конкретные SHA-теги из успешных CI runs и завершённых
+успешных publish jobs. При инкрементальных релизах берётся более ранний SHA
+неизменившегося образа, только если его входы сборки совпадают с текущим
+checkout по инвентарю `scripts/ci/k3s-image-impact.py`. Изменённые локальные
+входы сборки требуют `--images local` или успешной публикации. Изменения
+установщика и документации сами по себе не требуют пересборки образов.
+Mutable-теги веток, `latest`, `develop` и автоматическая подмена не используются.
+
+Можно отдельно проверить выбор образов без развёртывания:
+
+```bash
+python3 infrastructure/k8s/taskforge-yugabyte/local/resolve-release-images.py all-api
+```
+
+Публичные метаданные GitHub не требуют авторизации; при исчерпании лимита API
+можно передать `GH_TOKEN` через окружение (не коммитьте и не выводите токен).
+При недостающей истории выполните `git fetch` (для shallow clone —
+`git fetch --unshallow`). Уже доступные SHA-теги K3s не скачиваются повторно.
+Недостающие образы сначала скачиваются напрямую в K3s CRI. Для закрытых
+GHCR packages можно использовать существующую авторизацию локального Docker:
+`docker login ghcr.io` (или `sudo docker login ghcr.io`, если установщик
+использует sudo Docker). Необходимые права — только чтение пакетов. В этом
+случае готовый образ импортируется потоком, без временного tar-файла. При
+недоступности подходящего образа установка останавливается до миграций,
+а не начинает скрытую локальную сборку.
+
+`all-api` использует 24 прикладных образа из 27 публикуемых (в том числе front
+и sql-worker; PostgreSQL и MySQL — отдельные сторонние sandbox providers).
+Локальный gateway использует проверенный upstream Nginx и сгенерированный
+локальный конфиг, а не опубликованный gateway с другой конфигурацией.
+Прямой CRI pull не меняет исходный профиль, node placement, securityContext,
+сети, миграционные Jobs или существующее хранилище. Все rollout и live-проверки
+выполняются также в GHCR-режиме.
+
+При `--images local` неизменённый образ, уже импортированный в K3s (совпадает
+ID конфигурации образа), повторно не копируется. Остальные импортируются
+потоком из локального Docker, без временного tar-файла.
+
+### Восстановление после ErrImageNeverPull без новой сборки
+
+Успех `docker build` и `ctr images import` не означает, что образ сохранится
+в CRI до запуска Pod. Kubelet может удалить ещё не используемый образ при
+высоком заполнении диска. `Never` нужен для использования именно проверенных
+локальных образов, без неявного скачивания другого тега. Перед подготовкой
+образов проверяется `DiskPressure` и реальный `imageFs` по kubelet stats;
+порог GC берётся из действующей конфигурации kubelet (при недоступности
+используется стандартный 85%). Если статистика недоступна, выводится
+предупреждение. После подготовки, перед миграциями и перед приложениями
+проверяется весь набор точных тегов в CRI. При `ErrImageNeverPull` migration
+Job теперь останавливает сценарий ожидания досрочно. Данные не удаляются.
+Не отключайте GC, не повышайте пороги ради запуска и не очищайте чужие
+Docker volumes, images, networks или Kubernetes PVC.
+
+Сначала проверьте свободное место и журнал K3s, освободите место так, чтобы
+image filesystem был ниже действующего порога (желательно ниже low threshold).
+Если все Docker-образы были успешно собраны из того же checkout, а исчезли
+лишь их копии в K3s, можно восстановить их без компиляции:
+
+```bash
+export KUBECONFIG="$HOME/.kube/taskforge-k3s-lab.yaml"
+export TASKFORGE_LOCAL_K3S_ACK=local-development-only
+export TASKFORGE_LOCAL_DOCKER_HOST=unix:///var/run/docker.sock
+# Использовать 1 только если для локального Docker требуется sudo.
+export TASKFORGE_LOCAL_DOCKER_SUDO=1
+unset TASKFORGE_LOCAL_RELEASE_IMAGES
+bash infrastructure/k8s/taskforge-yugabyte/local/build-images.sh "$PWD" all-api --import-only
+```
+
+`--import-only` — явная аварийная операция с уже существующими локальными
+Docker-тегами, а не новый режим сборки. Она не доказывает соответствие
+образов текущему исходному коду; не используйте её после изменения входов
+сборки. Она проверяет весь набор образов в Docker до начала импорта и не
+копирует повторно идентичные образы. Если зависший Job существует, после
+восстановления его образа Kubernetes может запустить его самостоятельно.
+Дождитесь завершения именно этого Job, прежде чем повторять deployment:
+
+```bash
+kubectl -n taskforge-k3s-lab get jobs,pods
+# Например, если остановился migrate-identity-api-lab1:
+kubectl -n taskforge-k3s-lab wait --for=condition=complete job/migrate-identity-api-lab1 --timeout=180s
+bash infrastructure/k8s/taskforge-yugabyte/local/run-local.sh "$PWD" all-api
+bash infrastructure/k8s/taskforge-yugabyte/local/verify-gateway-http.sh
+bash infrastructure/k8s/taskforge-yugabyte/local/port-forward.sh
+```
+
+Не удаляйте активный Job, который уже может выполнять миграцию. Если он не
+завершается после восстановления образа, сначала проверьте его состояние.
+После восстановления можно использовать обычный запуск с `--images ghcr`.
 
 ### Границы автоматизации
 

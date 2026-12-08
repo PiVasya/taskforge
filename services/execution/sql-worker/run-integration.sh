@@ -6,4 +6,4 @@ set -eu
 /app/sql-worker version
 /app/sql-worker self-test-isolation
 /checks/sqlworker.test -test.v -test.timeout=10m
-/checks/wakeup.test -test.v -test.timeout=1m
+/checks/compute.test -test.v -test.timeout=1m

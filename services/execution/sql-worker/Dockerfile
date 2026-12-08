@@ -6,7 +6,8 @@ ENV CGO_ENABLED=1 GOTOOLCHAIN=local
 RUN apt-get update && apt-get install -y --no-install-recommends libpq-dev libmariadb-dev libsqlite3-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download github.com/rabbitmq/amqp091-go
 COPY cmd ./cmd
 COPY internal ./internal
 RUN mkdir -p /out && test "${TASKFORGE_BUILD_DEBUG_LOGS}" = 1 \
@@ -35,10 +36,10 @@ ENTRYPOINT ["/app/sql-worker"]
 # Test binaries, credentials and scripts are NOT included in the production image.
 FROM build AS integration-build
 RUN go test -c -race -trimpath -buildvcs=false -o /out/sqlworker.test ./internal/sqlworker \
-    && go test -c -race -trimpath -buildvcs=false -o /out/wakeup.test ./internal/wakeup
+    && go test -c -race -trimpath -buildvcs=false -o /out/compute.test ./internal/compute
 
 FROM runtime AS integration
-COPY --from=integration-build --chmod=0555 /out/sqlworker.test /out/wakeup.test /checks/
+COPY --from=integration-build --chmod=0555 /out/sqlworker.test /out/compute.test /checks/
 COPY run-integration.sh /checks/run-integration.sh
 ENV SQL_TEST_HELPER=/app/sql-worker SQL_RUN_LOAD_TESTS=1
 ENTRYPOINT ["/checks/run-integration.sh"]

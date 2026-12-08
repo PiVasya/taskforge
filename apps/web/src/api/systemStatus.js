@@ -5,26 +5,6 @@ export async function getSystemStatus({ signal } = {}) {
   return data;
 }
 
-export async function switchClusterPrimary(target) {
-  const { data } = await api.post('/api/admin/cluster/primary', { target });
-  return data;
-}
-
-export async function startClusterDiagnostics(options) {
-  const { data } = await api.post('/api/admin/cluster/diagnostics', options);
-  return data;
-}
-
-export async function cleanupClusterLogs(nodes) {
-  const { data } = await api.post('/api/admin/cluster/logs/cleanup', { nodes }, { timeout: 130000 });
-  return data;
-}
-
-export async function getClusterDiagnosticsJob(node, jobId, { signal } = {}) {
-  const { data } = await api.get(`/api/admin/cluster/diagnostics/${encodeURIComponent(node)}/${encodeURIComponent(jobId)}`, { signal });
-  return data;
-}
-
 function downloadFileName(response, fallback) {
   const disposition = response.headers?.['content-disposition'] || '';
   const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];
@@ -57,27 +37,6 @@ async function downloadArchive(url, fallbackFileName, { signal, onProgress } = {
     },
   });
   return { blob: response.data, fileName: downloadFileName(response, fallbackFileName) };
-}
-
-export async function downloadClusterDiagnostics(node, jobId, options = {}) {
-  return downloadArchive(
-    `/api/admin/cluster/diagnostics/${encodeURIComponent(node)}/${encodeURIComponent(jobId)}/download`,
-    `taskforge_diagnostics_${node}_${jobId}.tar.gz`,
-    options,
-  );
-}
-
-export async function getClusterDiagnosticsArchives({ signal } = {}) {
-  const { data } = await api.get('/api/admin/cluster/diagnostics/archives', { signal });
-  return data;
-}
-
-export async function downloadStoredClusterDiagnostics(archiveId, options = {}) {
-  return downloadArchive(
-    `/api/admin/cluster/diagnostics/archives/${encodeURIComponent(archiveId)}/download`,
-    'taskforge_diagnostics.tar.gz',
-    options,
-  );
 }
 
 export async function downloadKubernetesLogs(options = {}) {

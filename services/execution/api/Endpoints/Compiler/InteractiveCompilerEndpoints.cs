@@ -122,6 +122,7 @@ internal static partial class ExecutionApiEndpoints
         HttpContext context,
         Guid sessionId,
         InteractiveSessionRegistry registry,
+        IConfiguration configuration,
         ILoggerFactory loggerFactory)
     {
         if (!context.WebSockets.IsWebSocketRequest)
@@ -149,7 +150,7 @@ internal static partial class ExecutionApiEndpoints
         {
             Path = $"/api/compiler/sessions/{sessionId}/socket"
         });
-        using var browserSocket = await context.WebSockets.AcceptWebSocketAsync();
+        WebSocket? browserSocket = null;
         logger.LogInformation(
             "Interactive compiler session {SessionId} activated; language={Language}; runner={Runner}",
             sessionId,
@@ -159,23 +160,30 @@ internal static partial class ExecutionApiEndpoints
         linkedCts.CancelAfter(TimeSpan.FromMinutes(3));
         try
         {
-            using var runnerClient = new TcpClient { NoDelay = true };
+            browserSocket = await context.WebSockets.AcceptWebSocketAsync();
+            TcpClient runnerClient;
             try
             {
-                await runnerClient.ConnectAsync(session.RunnerService, 9090, linkedCts.Token);
+                runnerClient = await new InteractiveRunnerPool(configuration)
+                    .ReserveAsync(session.RunnerService, linkedCts.Token);
                 logger.LogInformation(
-                    "Interactive compiler session {SessionId} connected to runner {Runner}:9090",
-                    sessionId,
-                    session.RunnerService);
+                    "Interactive compiler session {SessionId} reserved a runner; language={Language}",
+                    sessionId, session.Language);
             }
-            catch (Exception ex)
+            catch (InteractiveRunnerPoolException ex)
             {
-                logger.LogWarning("Interactive runner {Runner} is unavailable", session.RunnerService);
-                await SendWebSocketJsonAsync(browserSocket, new { type = "error", message = "Раннер временно недоступен. Повторите запуск позже." }, linkedCts.Token);
-                await browserSocket.CloseAsync(WebSocketCloseStatus.InternalServerError, "runner unavailable", CancellationToken.None);
+                logger.LogWarning("Interactive runner pool unavailable; language={Language}; busy={Busy}", session.Language, ex.Busy);
+                await SendWebSocketJsonAsync(browserSocket, new
+                {
+                    type = "error",
+                    code = ex.Busy ? "RUNNER_POOL_BUSY" : "RUNNER_POOL_UNAVAILABLE",
+                    message = ex.Busy
+                        ? "Все песочницы этого языка заняты. Повторите запуск через несколько секунд."
+                        : "Песочницы этого языка временно недоступны. Повторите запуск позже."
+                }, linkedCts.Token);
                 return;
             }
-
+            using var ownedRunnerClient = runnerClient;
             using var runnerStream = runnerClient.GetStream();
             var startMessage = JsonSerializer.Serialize(new
             {
@@ -227,14 +235,14 @@ internal static partial class ExecutionApiEndpoints
         catch (OperationCanceledException)
         {
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             logger.LogWarning("Interactive compiler proxy session {SessionId} failed", sessionId);
         }
         finally
         {
             registry.Release(sessionId);
-            if (browserSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            if (browserSocket?.State is WebSocketState.Open or WebSocketState.CloseReceived)
             {
                 using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                 try
@@ -249,7 +257,8 @@ internal static partial class ExecutionApiEndpoints
             logger.LogInformation(
                 "Interactive compiler session {SessionId} released; finalBrowserState={BrowserState}",
                 sessionId,
-                browserSocket.State);
+                browserSocket?.State);
+            browserSocket?.Dispose();
         }
     }
 

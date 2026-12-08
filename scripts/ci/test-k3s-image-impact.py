@@ -40,11 +40,13 @@ class K3sImageImpactTests(unittest.TestCase):
     def test_full_inventory(self):
         proc = subprocess.run([sys.executable, str(SCRIPT), '--validate'],
                               capture_output=True, text=True, cwd=ROOT, check=True)
-        self.assertIn('26', proc.stdout)
+        self.assertIn('27', proc.stdout)
         all_images = affected(extra=('--all',))
-        self.assertEqual(len(all_images), 26)
+        self.assertEqual(len(all_images), 27)
         self.assertNotIn('postgres-ha', all_images)
         self.assertIn('browser-api', all_images)
+        self.assertIn('node-agent', all_images)
+        self.assertEqual(affected('services/node-agent/agent.go'), {'node-agent'})
         self.assertNotIn('telegram-quiz-bot', all_images)
         self.assertNotIn('content-api', all_images)
         self.assertIn('gateway', all_images)
@@ -100,7 +102,7 @@ class K3sImageImpactTests(unittest.TestCase):
                            'apps/web/src/App.jsx')
         self.assertEqual({row['service'] for row in rows}, {'ai-api', 'solutions-api'})
         self.assertTrue(all(row['test_project'].endswith('.csproj') for row in rows))
-        self.assertEqual(len(affected(extra=('--all',))), 26)
+        self.assertEqual(len(affected(extra=('--all',))), 27)
 
     def test_shared_test_changes_run_all_dotnet_without_publishing_images(self):
         for path in (

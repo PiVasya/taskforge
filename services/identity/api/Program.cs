@@ -52,6 +52,8 @@ builder.Services.AddHttpClient("support-bot", (sp, client) =>
 builder.Services.AddSingleton<AiAccessTelemetryClient>();
 builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<AiAccessTelemetryClient>());
 builder.Services.AddSingleton<IdentityAuthRateLimiter>();
+builder.Services.AddSingleton<PasswordRecoveryState>();
+builder.Services.AddHttpClient("password-recovery-delivery", client => client.Timeout = TimeSpan.FromSeconds(12));
 builder.Services.AddHostedService<BlockedAccountCacheSynchronizer>();
 builder.Services.AddDbContext<IdentityDbContext>(options =>
 {

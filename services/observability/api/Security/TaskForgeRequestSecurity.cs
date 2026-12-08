@@ -15,7 +15,8 @@ public static class TaskForgeRequestSecurity
         Authenticated,
         Editor,
         Admin,
-        Internal
+        Internal,
+        NodeAgent
     }
 
     public static IApplicationBuilder UseTaskForgeRequestSecurity(this IApplicationBuilder app, string service)
@@ -65,6 +66,13 @@ public static class TaskForgeRequestSecurity
 
             var config = context.RequestServices.GetRequiredService<IConfiguration>();
 
+            // The Node Agent endpoints authenticate a distinct per-node credential
+            // against the registry. Never hand a compute-only site the internal API key.
+            if (requirement == Requirement.NodeAgent)
+            {
+                await next();
+                return;
+            }
             if (requirement == Requirement.Internal)
             {
                 if (!IsInternalRequest(context, config))
@@ -178,6 +186,12 @@ public static class TaskForgeRequestSecurity
         if (path is "" or "/" || path.StartsWith("/health") || path.StartsWith("/swagger")) return Requirement.Public;
         if (!path.StartsWith("/api") && !path.StartsWith("/hubs")) return Requirement.Public;
         if (path.Contains("/schema-owner")) return Requirement.Admin;
+        if (string.Equals(service, "observability", StringComparison.OrdinalIgnoreCase) && path.StartsWith("/api/internal/cluster-agent/"))
+        {
+            var segments = path.Split('/');
+            if (segments.Length == 6 && ((HttpMethods.IsPost(method) && segments[5] == "report") || (HttpMethods.IsGet(method) && segments[5] == "control")))
+                return Requirement.NodeAgent;
+        }
         if (path.StartsWith("/api/internal/")) return Requirement.Internal;
         if (string.Equals(service, "tasks", StringComparison.OrdinalIgnoreCase) && path.StartsWith("/api/admin/assignments")) return Requirement.Editor;
         if (path.StartsWith("/api/admin/")) return Requirement.Admin;

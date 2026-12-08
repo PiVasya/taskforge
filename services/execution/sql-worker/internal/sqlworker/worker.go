@@ -5,20 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	amqp "github.com/rabbitmq/amqp091-go"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
-	"taskforge/sqlworker/internal/wakeup"
+	"taskforge/sqlworker/internal/compute"
 	"time"
 )
 
 type QueueClient interface {
-	Capabilities(context.Context, string, []string, int) error
-	Claim(context.Context, string, []string) (*Job, error)
+	Claim(context.Context, string, string, int, string) (*Job, error)
 	Renew(context.Context, string, Job) error
 	Complete(context.Context, string, Job, Outcome, time.Duration) error
 	Warmup(context.Context, string) ([]Payload, error)
@@ -36,7 +37,7 @@ type Worker struct {
 	slots            chan struct{}
 	jobs             sync.WaitGroup
 	background       sync.WaitGroup
-	lastTick         atomic.Int64
+	brokerReady      atomic.Bool
 	stopping         atomic.Bool
 }
 
@@ -153,19 +154,10 @@ func (w *Worker) maintain(ctx context.Context) {
 		}
 	}
 }
-func (w *Worker) heartbeat(ctx context.Context) {
-	defer w.background.Done()
-	for ctx.Err() == nil {
-		_ = w.Client.Capabilities(ctx, w.Config.WorkerID, w.Registry.Targets(), w.Config.Concurrency)
-		if !sleep(ctx, 5*time.Second) {
-			return
-		}
-	}
-}
-func (w *Worker) execute(ctx context.Context, job Job) {
+func (w *Worker) execute(ctx context.Context, job Job) bool {
 	slog.Info("sql_job_started", "job", job.ID, "worker", w.Config.WorkerID, "kind", job.Kind, "engine", job.Payload.Profile.Engine, "target", job.Payload.Profile.Fingerprint)
 	defer w.jobs.Done()
-	defer func() { <-w.slots; w.signal() }()
+	defer func() { <-w.slots }()
 	leaseCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	started := time.Now()
@@ -231,11 +223,11 @@ func (w *Worker) execute(ctx context.Context, job Job) {
 	}
 	if leaseCtx.Err() != nil || errors.Is(e, ErrLostLease) {
 		slog.Info("sql_lease_lost", "job", job.ID, "engine", job.Payload.Profile.Engine, "worker", w.Config.WorkerID)
-		return
+		return false
 	}
 	if e != nil {
 		slog.Warn("sql_job_unacknowledged", "job", job.ID, "error_class", "execution")
-		return
+		return false
 	}
 	if value, ok := out.Result["error"]; ok && value != nil {
 		raw, _ := json.Marshal(value)
@@ -250,7 +242,7 @@ func (w *Worker) execute(ctx context.Context, job Job) {
 		e = w.Client.Complete(leaseCtx, w.Config.WorkerID, job, out, duration)
 		if e == nil {
 			slog.Info("sql_job_completed", "job", job.ID, "worker", w.Config.WorkerID, "engine", job.Payload.Profile.Engine, "materialization", job.Payload.MaterializationKey, "verdict", out.Verdict, "duration_ms", duration.Milliseconds())
-			return
+			return true
 		}
 		if errors.Is(e, ErrLostLease) || time.Now().After(until) {
 			break
@@ -262,6 +254,7 @@ func (w *Worker) execute(ctx context.Context, job Job) {
 	// A lost completion ACK never re-executes student SQL inside this worker.
 	// The API owns terminal state and expired-lease recovery.
 	slog.Warn("sql_job_unacknowledged", "job", job.ID, "error_class", "completion-or-lease")
+	return false
 }
 func requiredEnginesReady(statuses []map[string]any) bool {
 	ready := map[string]bool{}
@@ -284,12 +277,13 @@ func (w *Worker) HealthHandler() http.Handler {
 			rw.Header().Set("Content-Type", "text/plain; version=0.0.4")
 			_, _ = rw.Write([]byte(w.Metrics.Render()))
 		case "/health", "/ready":
-			live := !w.stopping.Load() && time.Since(time.Unix(0, w.lastTick.Load())) < 60*time.Second
+			live := !w.stopping.Load()
 			statuses := w.Registry.Status()
 			ready := len(w.Registry.Targets()) > 0
 			if w.Config.RequireAllEngines {
 				ready = requiredEnginesReady(statuses)
 			}
+			ready = ready && w.brokerReady.Load()
 			rw.Header().Set("Content-Type", "application/json")
 			if !live || (req.URL.Path == "/ready" && !ready) {
 				rw.WriteHeader(http.StatusServiceUnavailable)
@@ -322,7 +316,6 @@ func (w *Worker) Run(parent context.Context) (err error) {
 	if e != nil {
 		return e
 	}
-	w.lastTick.Store(time.Now().UnixNano())
 	server := &http.Server{Handler: w.HealthHandler(), ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 4096}
 	served := make(chan error, 1)
 	go func() { served <- server.Serve(listener) }()
@@ -331,62 +324,102 @@ func (w *Worker) Run(parent context.Context) (err error) {
 		defer stop()
 		_ = server.Shutdown(stopCtx)
 	}()
-	w.background.Add(3)
+	w.background.Add(1)
 	go w.maintain(ctx)
-	go w.heartbeat(ctx)
-	go func() {
-		defer w.background.Done()
-		wakeup.Listen(ctx, w.Config.Broker, func() { w.Metrics.Inc("sql_wakeup_events", "all", 1); w.signal() }, func(connected bool) {
-			v := 0.
-			if connected {
-				v = 1
-			}
-			w.Metrics.Set("sql_wakeup_connected", "all", v)
-		})
-	}()
-	slog.Info("sql_worker_started", "worker", w.Config.WorkerID, "implementation", ImplementationVersion, "build_fingerprint", w.BuildFingerprint, "concurrency", w.Config.Concurrency)
+	brokerDone := make(chan struct{})
+	go func() { defer close(brokerDone); w.consume(ctx) }()
+	defer func() { cancel(); <-brokerDone }()
+	select {
+	case <-ctx.Done():
+		return nil
+	case e := <-served:
+		if !errors.Is(e, http.ErrServerClosed) {
+			return e
+		}
+		return nil
+	}
+}
+
+func (w *Worker) consume(ctx context.Context) {
 	for ctx.Err() == nil {
-		w.lastTick.Store(time.Now().UnixNano())
 		targets := w.Registry.Targets()
-		claimed := false
-		if len(targets) > 0 {
+		if len(targets) == 0 {
 			select {
-			case w.slots <- struct{}{}:
-				job, e := w.Client.Claim(ctx, w.Config.WorkerID, targets)
-				if e == nil && job != nil {
-					w.jobs.Add(1)
-					go w.execute(ctx, *job)
-					claimed = true
-				} else {
-					<-w.slots
-					if e != nil {
-						w.Metrics.Inc("sql_claim_failures", "all", 1)
-						if !sleep(ctx, time.Second) {
-							return nil
-						}
-					}
-				}
-			default:
+			case <-ctx.Done():
+				return
+			case <-w.wake:
+				continue
 			}
 		}
-		if claimed {
+		conn, e := compute.Connect(w.Config.Broker)
+		if e != nil {
+			if !sleep(ctx, 3*time.Second) {
+				return
+			}
 			continue
 		}
-		timer := time.NewTimer(500 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil
-		case e := <-served:
-			timer.Stop()
-			if !errors.Is(e, http.ErrServerClosed) {
-				return e
+		session, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		var subscriptions atomic.Int32
+		failed := make(chan struct{}, 1)
+		closed := conn.NotifyClose(make(chan *amqp.Error, 1))
+		for _, target := range targets {
+			wg.Add(1)
+			go func(target string) {
+				defer wg.Done()
+				_ = compute.Consume(session, conn, target, w.Config.Concurrency, w.delivery, func() {
+					if subscriptions.Add(1) == int32(len(targets)) {
+						w.brokerReady.Store(true)
+					}
+				})
+				select {
+				case failed <- struct{}{}:
+				default:
+				}
+			}(target)
+		}
+		// Profile refresh is local runtime health/compatibility, not job polling.
+		// Recreate subscriptions only if the set actually changes.
+		changed := false
+		active := true
+		for active {
+			select {
+			case <-ctx.Done():
+				active = false
+			case <-closed:
+				active = false
+			case <-failed:
+				active = false
+			case <-w.wake:
+				if !slices.Equal(targets, w.Registry.Targets()) {
+					changed = true
+					active = false
+				}
 			}
-			return nil
-		case <-w.wake:
-			timer.Stop()
-		case <-timer.C:
+		}
+		cancel()
+		w.brokerReady.Store(false)
+		_ = conn.Close()
+		wg.Wait()
+		// No callback can advertise readiness after the session has stopped.
+		w.brokerReady.Store(false)
+		if !changed && !sleep(ctx, 3*time.Second) {
+			return
 		}
 	}
-	return nil
+}
+
+func (w *Worker) delivery(ctx context.Context, target string, message compute.Message) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case w.slots <- struct{}{}:
+	}
+	job, e := w.Client.Claim(ctx, w.Config.WorkerID, message.JobID, message.Generation, target)
+	if e != nil || job == nil {
+		<-w.slots
+		return e == nil
+	}
+	w.jobs.Add(1)
+	return w.execute(ctx, *job)
 }

@@ -57,6 +57,7 @@ IMAGES: tuple[Image, ...] = (
     root_dotnet("rating-worker", "services/solutions/rating-worker"),
     root_dotnet("execution-api", "services/execution/api", "services/shared/Sql/"),
     root_dotnet("execution-worker", "services/execution/worker"),
+    Image("node-agent", "services/node-agent/Dockerfile", "services/node-agent", ("services/node-agent/",)),
     Image("sql-worker", "services/execution/sql-worker/Dockerfile", "services/execution/sql-worker", ("services/execution/sql-worker/",)),
     Image("csharp-runner", "services/execution/runners/csharp-runner/Dockerfile", "services/execution/runners/csharp-runner", ("services/execution/runners/csharp-runner/",)),
     Image("cpp-runner", "services/execution/runners/cpp-runner/Dockerfile", "services/execution/runners/cpp-runner", ("services/execution/runners/cpp-runner/",)),
@@ -110,7 +111,7 @@ def validate(root: Path = ROOT) -> None:
     discovered = source_dockerfiles(root)
     if expected != discovered:
         raise ValueError(f"Dockerfile coverage mismatch: missing={sorted(discovered - expected)}, obsolete={sorted(expected - discovered)}")
-    if len(IMAGES) != 26:
+    if len(IMAGES) != 27:
         raise ValueError(f"Unexpected Docker inventory size: {len(IMAGES)}; review additions/deletions")
 
 

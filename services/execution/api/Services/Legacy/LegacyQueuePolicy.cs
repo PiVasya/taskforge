@@ -14,14 +14,18 @@ internal static class LegacyQueuePolicy
 
         if (job.Status == "running")
         {
-            if ((job.StartedAt ?? job.CreatedAt) > now - runningTimeout)
+            // The old timestamp fallback is only for rows claimed before the
+            // lease rollout. StartedAt is not a heartbeat for leased jobs.
+            if (job.LeaseExpiresAt.HasValue
+                ? job.LeaseExpiresAt.Value > now
+                : (job.StartedAt ?? job.CreatedAt) > now - runningTimeout)
                 return LegacyExpirationAction.None;
             return job.AttemptCount >= maxAttempts
                 ? LegacyExpirationAction.Fail
                 : LegacyExpirationAction.Requeue;
         }
 
-        if (job.Status == "queued" &&
+        if ((job.Status is "queued" or "dispatched") &&
             (job.AttemptCount >= maxAttempts || job.CreatedAt <= now - queuedTimeout))
             return LegacyExpirationAction.Fail;
 

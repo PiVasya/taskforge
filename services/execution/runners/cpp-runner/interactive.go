@@ -76,36 +76,12 @@ func startInteractiveServer(kind string) {
 
 func handleInteractiveConnection(kind string, conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	reader := bufio.NewReaderSize(conn, 64*1024)
-	firstLine, err := readInteractiveLine(reader, interactiveMaxStartMessage)
-	if err != nil || len(firstLine) > interactiveMaxStartMessage {
+	reader, start, reserved := reserveInteractiveStart(kind, conn, runnerJobSlots, 15*time.Second)
+	if !reserved {
 		return
 	}
-	var start interactiveMessage
-	if err := json.Unmarshal(firstLine, &start); err != nil || start.Type != "start" {
-		return
-	}
-	_ = conn.SetReadDeadline(time.Time{})
+	defer func() { <-runnerJobSlots }()
 	writer := &interactiveWriter{enc: json.NewEncoder(conn), conn: conn}
-
-	if err := validateRunRequest(start.Code, nil); err != nil {
-		_ = writer.send(map[string]any{"type": "error", "message": err.Error()})
-		return
-	}
-	if err := verifyPolicyAttestation(kind, "standard", start.Code, start.Attestation); err != nil {
-		log.Printf("%s-runner rejected interactive unattested source: %T", kind, err)
-		_ = writer.send(map[string]any{"type": "error", "message": "Код не прошёл обязательную проверку безопасности."})
-		return
-	}
-
-	select {
-	case runnerJobSlots <- struct{}{}:
-		defer func() { <-runnerJobSlots }()
-	case <-time.After(10 * time.Second):
-		_ = writer.send(map[string]any{"type": "error", "message": "Раннер занят. Повторите запуск через несколько секунд."})
-		return
-	}
 
 	columns := clampInteractive(start.Columns, 40, 240, 110)
 	rows := clampInteractive(start.Rows, 10, 80, 30)

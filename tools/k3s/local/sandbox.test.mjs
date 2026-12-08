@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {buildLocalManifests,LOCAL_NAMESPACE,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG} from './generate.mjs';
+import {buildLocalManifests,LOCAL_NAMESPACE,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG,EXECUTION_IMAGES} from './generate.mjs';
 const here=path.dirname(fileURLToPath(import.meta.url));
 const patch=path.resolve(here,'../../../payload/infrastructure/k8s/taskforge-yugabyte');
 const installed=path.resolve(here,'../../../infrastructure/k8s/taskforge-yugabyte');
@@ -33,9 +33,9 @@ test('each workload has no cluster-public Service or remote address in its confi
   for(const r of resources){
    if(r.kind==='Namespace')continue;
    if(['ClusterRole','ClusterRoleBinding'].includes(r.kind)){
-    assert.equal(r.metadata.name,'taskforge-k3s-lab-observability-nodes');
+    assert.ok(['taskforge-k3s-lab-observability-nodes','taskforge-k3s-lab-node-agent-nodes'].includes(r.metadata.name));
     assert.equal(r.metadata.namespace,undefined);
-   }else if(['Role','RoleBinding'].includes(r.kind)&&r.metadata.name==='taskforge-k3s-lab-db-observability-read'){
+   }else if(['Role','RoleBinding'].includes(r.kind)&&['taskforge-k3s-lab-db-observability-read','taskforge-k3s-lab-db-node-agent-read'].includes(r.metadata.name)){
     assert.equal(r.metadata.namespace,'taskforge-k3s-lab-db');
    }else assert.equal(r.metadata.namespace,LOCAL_NAMESPACE);
    if(r.kind==='Service')assert.equal(r.spec.type??'ClusterIP','ClusterIP');
@@ -111,6 +111,9 @@ test('all-api runtime has signed execution, scoped secrets and separate additive
  for(const name of ['sandbox-no-external-egress','lab-same-namespace-ingress'])
   assert.ok(pol(name).podSelector.matchExpressions.some(x=>x.key===key&&x.operator==='DoesNotExist'));
  assert.deepEqual([...policy.ingress[0].from[0].podSelector.matchExpressions[0].values].sort(),['execution-api','execution-worker','tasks-api']);
+ assert.deepEqual(policy.ingress[0].ports,[{protocol:'TCP',port:8080}]);
+ assert.deepEqual(policy.ingress[1].ports,[{protocol:'TCP',port:9090}]);
+ assert.deepEqual(policy.ingress[1].from[0].podSelector.matchLabels,{app:'execution-api'});
  for(const name of ['cpp','csharp','java','python','pascal','javascript'].map(x=>x+'-runner').concat(['code-analyzer','image-analyzer'])){
   const d=get(name),pod=d.spec.template.spec,c=pod.containers[0];
   assert.equal(d.spec.template.metadata.labels[key],'true');
@@ -154,18 +157,40 @@ test('all-api runtime has signed execution, scoped secrets and separate additive
  assert.ok(!core.apps.some(x=>x.metadata.name==='execution-worker'));
 });
 
-test('Only observability has a projected API token and exact read-only RBAC for the lab',()=>{
+test('interactive capacity uses two isolated Pods per language and ready-address DNS pools',()=>{
+ const m=buildLocalManifests('all-api');
+ const api=m.apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='execution-api').spec.template.spec.containers[0];
+ assert.equal(api.env.find(x=>x.name==='InteractiveSessions__PoolServiceSuffix').value,'-pool');
+ for(const language of ['cpp','csharp','java','python','pascal']){
+  const name=`${language}-runner`;
+  const deployment=m.apps.find(x=>x.kind==='Deployment'&&x.metadata.name===name);
+  const pool=m.apps.find(x=>x.kind==='Service'&&x.metadata.name===`${name}-pool`);
+  assert.equal(deployment.spec.replicas,2);
+  assert.equal(deployment.spec.template.spec.shareProcessNamespace,undefined);
+  assert.equal(deployment.spec.template.spec.hostNetwork,undefined);
+  assert.equal(pool.spec.clusterIP,'None');
+  assert.notEqual(pool.spec.publishNotReadyAddresses,true);
+  assert.deepEqual(pool.spec.selector,deployment.spec.selector.matchLabels);
+  assert.deepEqual(pool.spec.ports,[{name:'main',port:9090,targetPort:9090}]);
+ }
+ assert.ok(!m.apps.some(x=>x.metadata.name==='javascript-runner-pool'));
+ assert.equal(buildLocalManifests('core').apps.some(x=>x.metadata.name.endsWith('-runner-pool')),false);
+});
+
+test('Only observability and Node Agent have projected API tokens with scoped RBAC',()=>{
  const m=buildLocalManifests('all-api',[{ip:'10.43.0.1',port:443},{ip:'192.168.10.2',port:6443}]);
  const resources=[...m.infra,...m.apps,...m.jobs,...m.web];
  const subjects=[{kind:'ServiceAccount',name:'taskforge-lab-observability',namespace:LOCAL_NAMESPACE}];
  const roles=resources.filter(x=>x.kind==='Role'||x.kind==='ClusterRole');
- assert.equal(roles.length,3);
- for(const role of roles){
+ assert.equal(roles.length,6);
+ const obsRoles=roles.filter(r=>r.metadata.name.includes('observability'));
+ assert.equal(obsRoles.length,3);
+ for(const role of obsRoles){
   if(role.kind==='ClusterRole') assert.deepEqual(role.rules,[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]);
   else assert.deepEqual(role.rules,[{apiGroups:[''],resources:['pods','events'],verbs:['get','list']},{apiGroups:[''],resources:['pods/log'],verbs:['get']},{apiGroups:['apps'],resources:['deployments','statefulsets'],verbs:['get','list']}]);
  }
- for(const r of resources.filter(x=>x.kind.endsWith('RoleBinding'))) assert.deepEqual(r.subjects,subjects);
- for(const w of resources.filter(x=>['Job','Deployment'].includes(x.kind))){
+ for(const r of resources.filter(x=>x.kind.endsWith('RoleBinding')&&x.metadata.name.includes('observability'))) assert.deepEqual(r.subjects,subjects);
+ for(const w of resources.filter(x=>['Job','Deployment','DaemonSet'].includes(x.kind))){
   const pod=w.spec.template.spec;
   assert.equal(pod.automountServiceAccountToken,false);
   const tokens=(pod.volumes||[]).flatMap(v=>v.projected?.sources||[]).filter(s=>s.serviceAccountToken);
@@ -174,6 +199,10 @@ test('Only observability has a projected API token and exact read-only RBAC for 
    assert.equal(tokens.length,1);
    assert.equal(pod.containers[0].volumeMounts.find(x=>x.name==='kube-api-access').readOnly,true);
    assert.ok(pod.containers[0].env.some(x=>x.name==='KubernetesTelemetry__Enabled'&&x.value==='true'));
+  }else if(w.kind==='DaemonSet'&&w.metadata.name==='taskforge-node-agent'){
+   assert.equal(pod.serviceAccountName,'taskforge-lab-node-agent');
+   assert.equal(tokens.length,1);
+   assert.equal(pod.containers[0].volumeMounts.find(x=>x.name==='kube-api-access').readOnly,true);
   }else assert.equal(tokens.length,0,w.metadata.name);
  }
  const policy=resources.find(x=>x.metadata.name==='observability-local-kube-api');
@@ -182,4 +211,58 @@ test('Only observability has a projected API token and exact read-only RBAC for 
  assert.throws(()=>buildLocalManifests('all-api',[{ip:'0.0.0.0',port:443}]));
  assert.throws(()=>buildLocalManifests('all-api',[{ip:'10.43.0.0/16',port:443}]));
  assert.ok(!buildLocalManifests('core').infra.some(x=>x.kind.endsWith('Role')||x.kind.endsWith('RoleBinding')));
+});
+
+
+test('Node Agent has one non-surging pod per site and only local operator control',()=>{
+ const m=buildLocalManifests('all-api',[{ip:'10.43.0.1',port:443},{ip:'192.168.10.2',port:6443}]);
+ const all=[...m.infra,...m.apps,...m.jobs,...m.web];
+ const name='taskforge-node-agent';
+ const ds=all.filter(x=>x.kind==='DaemonSet'&&x.metadata.name===name);
+ assert.equal(ds.length,1);
+ assert.deepEqual(ds[0].spec.updateStrategy,{type:'RollingUpdate',rollingUpdate:{maxUnavailable:1,maxSurge:0}});
+ const pod=ds[0].spec.template.spec,c=pod.containers[0];
+ assert.equal(pod.containers.length,1);
+ assert.equal(c.image,`${LOCAL_IMAGE_PREFIX}/node-agent:${LOCAL_IMAGE_TAG}`);
+ assert.equal(c.securityContext.readOnlyRootFilesystem,true);
+ assert.equal(c.securityContext.allowPrivilegeEscalation,false);
+ assert.deepEqual(c.securityContext.capabilities.drop,['ALL']);
+ assert.equal(pod.hostNetwork,undefined);
+ assert.equal(c.envFrom,undefined);
+ assert.ok(pod.volumes.every(v=>v.projected));
+ assert.ok(!all.some(x=>x.kind==='Service'&&x.spec.selector?.app===name));
+ const role=all.find(x=>x.kind==='Role'&&x.metadata.name==='taskforge-k3s-lab-node-agent-control');
+ const names=[...EXECUTION_IMAGES].sort();
+ const read={apiGroups:['apps'],resources:['deployments','statefulsets'],verbs:['get','list']};
+ assert.deepEqual(role.rules,[read,{apiGroups:['apps'],resources:['deployments/scale'],resourceNames:names,verbs:['patch']},{apiGroups:['apps'],resources:['deployments'],resourceNames:names,verbs:['patch']}]);
+ assert.deepEqual(all.find(x=>x.kind==='Role'&&x.metadata.name==='taskforge-k3s-lab-db-node-agent-read').rules,[read]);
+ assert.deepEqual(all.find(x=>x.kind==='ClusterRole'&&x.metadata.name==='taskforge-k3s-lab-node-agent-nodes').rules,[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]);
+ for(const r of all.filter(x=>x.kind.endsWith('RoleBinding')&&x.metadata.name.includes('node-agent'))){
+  assert.deepEqual(r.subjects,[{kind:'ServiceAccount',name:'taskforge-lab-node-agent',namespace:LOCAL_NAMESPACE}]);
+  assert.equal(r.roleRef.name,r.metadata.name);
+ }
+ const policy=all.find(x=>x.kind==='NetworkPolicy'&&x.metadata.name===name).spec;
+ assert.deepEqual(policy.policyTypes,['Ingress','Egress']);
+ assert.deepEqual(policy.ingress,[]);
+ assert.deepEqual(policy.egress.slice(0,2),[{to:[{ipBlock:{cidr:'10.43.0.1/32'}}],ports:[{protocol:'TCP',port:443}]},{to:[{ipBlock:{cidr:'192.168.10.2/32'}}],ports:[{protocol:'TCP',port:6443}]}]);
+ for(const p of all.filter(x=>x.kind==='NetworkPolicy'&&['sandbox-no-external-egress','lab-same-namespace-ingress'].includes(x.metadata.name))) assert.ok(p.spec.podSelector.matchExpressions.some(x=>x.key==='taskforge.io/node-control'&&x.operator==='DoesNotExist'));
+ assert.ok(!buildLocalManifests('core').apps.some(x=>x.kind==='DaemonSet'));
+});
+
+test('Node Agent enrollment is optional and lab cannot be configured to write Cloudflare',()=>{
+ const m=buildLocalManifests('all-api',[{ip:'10.43.0.1',port:443}]);
+ const ds=m.apps.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='taskforge-node-agent');
+ const pod=ds.spec.template.spec,c=pod.containers[0];
+ for(const name of ['NODE_ID','CLUSTER_CONTROL_URLS','CLUSTER_TRAFFIC_PROBES']){
+  const ref=c.env.find(x=>x.name===name).valueFrom.configMapKeyRef;
+  assert.equal(ref.name,'taskforge-node-agent-cluster');assert.equal(ref.optional,true);
+ }
+ assert.equal(c.env.find(x=>x.name==='CLUSTER_AGENT_TOKEN_FILE').value,'/var/run/secrets/taskforge-node-agent/agent-token');
+ assert.ok(pod.volumes.find(x=>x.name==='agent-credentials').projected.sources[0].secret.optional);
+ assert.ok(!c.env.some(x=>x.name.startsWith('CLOUDFLARE_')));
+ const policy=m.infra.find(x=>x.kind==='NetworkPolicy'&&x.metadata.name==='taskforge-node-agent');
+ assert.ok(policy.spec.egress.every(r=>r.to.every(t=>!t.ipBlock||t.ipBlock.cidr==='10.43.0.1/32')));
+ const targetPolicy=m.infra.find(x=>x.kind==='NetworkPolicy'&&x.metadata.name==='node-agent-local-report-targets');
+ assert.ok(targetPolicy.spec.podSelector.matchExpressions[0].values.includes('observability-api'));
+ assert.equal(targetPolicy.spec.ingress[0].from[0].podSelector.matchLabels.app,'taskforge-node-agent');
 });

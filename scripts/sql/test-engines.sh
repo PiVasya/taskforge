@@ -197,8 +197,8 @@ common_env=(
     SQL_TEST_RABBIT_HOST=127.0.0.1 \
     SQL_TEST_RABBIT_AMQP_PORT="$rabbit_amqp_port" \
     SQL_TEST_RABBIT_HTTP_PORT="$rabbit_http_port" \
-    go test -json -race -count=1 -v -timeout=2m -run '^TestRealRabbitWakeup$' ./internal/wakeup |
-    python3 -u "$ROOT/scripts/sql/require-go-integration-tests.py" TestRealRabbitWakeup
+    go test -json -race -count=1 -v -timeout=2m -run '^TestRealRabbitDelivery$' ./internal/compute |
+    python3 -u "$ROOT/scripts/sql/require-go-integration-tests.py" TestRealRabbitDelivery
 )
 
 echo 'PASS: host Go worker against disposable PostgreSQL 18, MySQL 8.4 and RabbitMQ providers'

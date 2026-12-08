@@ -81,10 +81,12 @@ public sealed class InteractiveConsoleServer : BackgroundService
         async Task SendAsync(object payload, CancellationToken token = default)
         {
             var json = JsonSerializer.Serialize(payload, JsonOptions);
-            await writeGate.WaitAsync(token);
+            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(token, stoppingToken);
+            sendCts.CancelAfter(TimeSpan.FromSeconds(5));
+            await writeGate.WaitAsync(sendCts.Token);
             try
             {
-                await writer.WriteLineAsync(json.AsMemory(), token);
+                await writer.WriteLineAsync(json.AsMemory(), sendCts.Token);
             }
             finally
             {
@@ -92,59 +94,57 @@ public sealed class InteractiveConsoleServer : BackgroundService
             }
         }
 
-        string? firstLine;
-        using (var startCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
-        {
-            startCts.CancelAfter(TimeSpan.FromSeconds(15));
-            try
-            {
-                firstLine = await reader.ReadLineAsync(startCts.Token);
-            }
-            catch
-            {
-                return;
-            }
-        }
-        if (string.IsNullOrWhiteSpace(firstLine) || firstLine.Length > MaxStartMessageChars) return;
-
-        InteractiveMessage? start;
-        try
-        {
-            start = JsonSerializer.Deserialize<InteractiveMessage>(firstLine, JsonOptions);
-        }
-        catch
-        {
-            return;
-        }
-        if (start is null || !string.Equals(start.Type, "start", StringComparison.Ordinal) || string.IsNullOrWhiteSpace(start.Code)) return;
-        if (Encoding.UTF8.GetByteCount(start.Code) > MaxCodeBytes)
-        {
-            await SendAsync(new { type = "error", message = "Код слишком большой." }, stoppingToken);
-            return;
-        }
-
-        var attestationError = _attestationVerifier.Verify("csharp", "standard", start.Code, start.Attestation);
-        if (attestationError is not null)
-        {
-            _logger.LogWarning("C# runner rejected interactive unattested source: {Reason}", attestationError);
-            await SendAsync(new { type = "error", message = "Код не прошёл обязательную проверку безопасности." }, stoppingToken);
-            return;
-        }
-
         var entered = false;
         try
         {
-            using var gateCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            gateCts.CancelAfter(TimeSpan.FromSeconds(10));
-            try
+            InteractiveMessage? start;
+            using (var startCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
             {
-                await _jobGate.EnterAsync(gateCts.Token);
-                entered = true;
+                // The whole reserve/start exchange shares a deadline. An API
+                // disconnect or a missing start must not leak the sandbox slot.
+                startCts.CancelAfter(TimeSpan.FromSeconds(15));
+                async Task<InteractiveMessage?> ReadStartAsync()
+                {
+                    var line = await ReadBoundedLineAsync(reader, MaxStartMessageChars, startCts.Token);
+                    return string.IsNullOrWhiteSpace(line) ? null
+                        : JsonSerializer.Deserialize<InteractiveMessage>(line, JsonOptions);
+                }
+                start = await ReadStartAsync();
+                if (start?.Type == "reserve")
+                {
+                    entered = _jobGate.TryEnter();
+                    if (!entered)
+                    {
+                        await SendAsync(new { type = "busy", code = "RUNNER_BUSY", message = "Песочница занята." }, startCts.Token);
+                        return;
+                    }
+                    await SendAsync(new { type = "reserved" }, startCts.Token);
+                    start = await ReadStartAsync();
+                }
             }
-            catch
+            if (start is null || start.Type != "start" || string.IsNullOrWhiteSpace(start.Code)) return;
+            if (Encoding.UTF8.GetByteCount(start.Code) > MaxCodeBytes)
             {
-                await SendAsync(new { type = "error", message = "Раннер занят. Повторите запуск через несколько секунд." }, stoppingToken);
+                await SendAsync(new { type = "error", message = "Код слишком большой." }, stoppingToken);
                 return;
+            }
+            // A reservation does not authorize code. Both protocol variants
+            // retain the mandatory exact-source signature check before compile.
+            var attestationError = _attestationVerifier.Verify("csharp", "standard", start.Code, start.Attestation);
+            if (attestationError is not null)
+            {
+                _logger.LogWarning("C# runner rejected interactive unattested source: {Reason}", attestationError);
+                await SendAsync(new { type = "error", message = "Код не прошёл обязательную проверку безопасности." }, stoppingToken);
+                return;
+            }
+            if (!entered)
+            {
+                entered = _jobGate.TryEnter();
+                if (!entered)
+                {
+                    await SendAsync(new { type = "busy", code = "RUNNER_BUSY", message = "Песочница занята." }, stoppingToken);
+                    return;
+                }
             }
 
             await SendAsync(new { type = "status", phase = "compiling", message = "Компиляция..." }, stoppingToken);
@@ -205,7 +205,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
                 TryDeleteDirectory(workDirectory);
             }
         }
-        catch (Exception ex) when (!stoppingToken.IsCancellationRequested)
+        catch (Exception) when (!stoppingToken.IsCancellationRequested)
         {
             _logger.LogWarning("C# interactive session failed");
             try { await SendAsync(new { type = "error", message = "Интерактивная сессия завершилась с ошибкой." }, stoppingToken); } catch { }
@@ -215,6 +215,19 @@ public sealed class InteractiveConsoleServer : BackgroundService
             if (entered) _jobGate.Exit();
             writeGate.Dispose();
         }
+    }
+
+    private static async Task<string?> ReadBoundedLineAsync(StreamReader reader, int limit, CancellationToken token)
+    {
+        var line = new StringBuilder();
+        var character = new char[1];
+        while (line.Length <= limit)
+        {
+            if (await reader.ReadAsync(character.AsMemory(), token) == 0) return null;
+            if (character[0] == '\n') return line.ToString();
+            line.Append(character[0]);
+        }
+        throw new IOException("Interactive message exceeds limit.");
     }
 
     private static async Task RunProcessAsync(
