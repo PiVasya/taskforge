@@ -4,13 +4,53 @@ using StackExchange.Redis;
 
 namespace TaskForge.Identity.Api.Services.Security;
 
-// Authoritative positive session registry. No fallback to a local cache; no raw JWT storage.
+// A session belongs to one account generation. Replacing that generation
+// revokes every access/refresh credential without scanning Redis. The account
+// generation has no expiry: if it is lost, old sessions fail closed and the
+// next login initializes a new random generation, never a reusable default.
 internal static class IdentityAuthSessions
 {
+    private const string CreateScript = """
+        local generation = redis.call('GET', KEYS[2])
+        if not generation then
+          generation = ARGV[3]
+          redis.call('SET', KEYS[2], generation)
+        end
+        if string.len(generation) ~= 32 then return 0 end
+        if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+        redis.call('SET', KEYS[1], generation .. '|' .. ARGV[1], 'PX', ARGV[2])
+        return 1
+        """;
+
     private const string RotateScript = """
-        local existing = redis.call('GET', KEYS[1])
-        if not existing or existing ~= ARGV[1] then return 0 end
-        redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+        local generation = redis.call('GET', KEYS[2])
+        if not generation or string.len(generation) ~= 32 then return 0 end
+        if redis.call('GET', KEYS[1]) ~= generation .. '|' .. ARGV[1] then return 0 end
+        redis.call('SET', KEYS[1], generation .. '|' .. ARGV[2], 'PX', ARGV[3])
+        return 1
+        """;
+
+    private const string RememberScript = """
+        local generation = redis.call('GET', KEYS[2])
+        local session = redis.call('GET', KEYS[1])
+        if not generation or string.len(generation) ~= 32 or not session then return 0 end
+        if string.sub(session, 1, 33) ~= generation .. '|' then return 0 end
+        redis.call('SET', KEYS[1], generation .. '|' .. ARGV[1], 'PX', ARGV[2])
+        return 1
+        """;
+
+    private const string ActiveScript = """
+        local generation = redis.call('GET', KEYS[2])
+        local session = redis.call('GET', KEYS[1])
+        if not generation or string.len(generation) ~= 32 or not session then return 0 end
+        if string.sub(session, 1, 33) ~= generation .. '|' then return 0 end
+        return 1
+        """;
+
+    private const string MatchesScript = """
+        local generation = redis.call('GET', KEYS[2])
+        if not generation or string.len(generation) ~= 32 then return 0 end
+        if redis.call('GET', KEYS[1]) ~= generation .. '|' .. ARGV[1] then return 0 end
         return 1
         """;
 
@@ -18,22 +58,50 @@ internal static class IdentityAuthSessions
         (http.RequestServices.GetService<IConnectionMultiplexer>()
             ?? throw new InvalidOperationException("Auth sessions require Redis.")).GetDatabase();
 
-    internal static string Key(Guid userId, Guid sessionId) => $"tf:auth:session:v1:{userId:N}:{sessionId:N}";
+    internal static string Key(Guid userId, Guid sessionId) => $"tf:auth:session:v2:{{{userId:N}}}:{sessionId:N}";
+    internal static string GenerationKey(Guid userId) => $"tf:auth:generation:v2:{{{userId:N}}}";
+    private static string GenerationKey(string sessionKey)
+    {
+        const string prefix = "tf:auth:session:v2:{";
+        if (!sessionKey.StartsWith(prefix, StringComparison.Ordinal) || sessionKey.Length != prefix.Length + 66
+            || sessionKey[prefix.Length + 32] != '}' || sessionKey[prefix.Length + 33] != ':'
+            || !Guid.TryParseExact(sessionKey.AsSpan(prefix.Length, 32), "N", out var userId)
+            || !Guid.TryParseExact(sessionKey.AsSpan(prefix.Length + 34, 32), "N", out _))
+            throw new InvalidOperationException("Invalid session key.");
+        return GenerationKey(userId);
+    }
+
     internal static string Digest(string? refresh) => refresh is null ? "-" : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(refresh)));
     internal static TimeSpan WithSkew(TimeSpan lifetime) => (lifetime > TimeSpan.Zero ? lifetime : TimeSpan.Zero) + TimeSpan.FromSeconds(30);
 
-    internal static Task<bool> CreateAsync(IDatabase db, string key, string? refresh, TimeSpan lifetime) =>
-        db.StringSetAsync(key, Digest(refresh), expiry: WithSkew(lifetime), when: When.NotExists);
+    // Login holds the user's SQL row lock from password verification until
+    // session creation/commit. Password writers take the same lock and revoke
+    // BEFORE changing SQL, so a delayed old-password login cannot mint a new
+    // generation's session after a password change.
+    internal static async Task<bool> CreateAsync(IDatabase db, string key, string? refresh, TimeSpan lifetime) =>
+        (long)await db.ScriptEvaluateAsync(CreateScript, new RedisKey[] { key, GenerationKey(key) },
+            new RedisValue[] { Digest(refresh), (long)WithSkew(lifetime).TotalMilliseconds, Guid.NewGuid().ToString("N") }) == 1;
 
-    internal static Task<bool> ChangeRememberAsync(IDatabase db, string key, string? refresh, TimeSpan lifetime) =>
-        db.StringSetAsync(key, Digest(refresh), expiry: WithSkew(lifetime), when: When.Exists);
+    internal static async Task<bool> ChangeRememberAsync(IDatabase db, string key, string? refresh, TimeSpan lifetime) =>
+        (long)await db.ScriptEvaluateAsync(RememberScript, new RedisKey[] { key, GenerationKey(key) },
+            new RedisValue[] { Digest(refresh), (long)WithSkew(lifetime).TotalMilliseconds }) == 1;
 
     internal static async Task<bool> RotateAsync(IDatabase db, string key, string oldRefresh, string newRefresh, TimeSpan lifetime) =>
-        (long)await db.ScriptEvaluateAsync(RotateScript, new RedisKey[] { key },
+        (long)await db.ScriptEvaluateAsync(RotateScript, new RedisKey[] { key, GenerationKey(key) },
             new RedisValue[] { Digest(oldRefresh), Digest(newRefresh), (long)WithSkew(lifetime).TotalMilliseconds }) == 1;
 
     internal static async Task<bool> MatchesRefreshAsync(IDatabase db, string key, string refresh) =>
-        await db.StringGetAsync(key) == (RedisValue)Digest(refresh);
+        (long)await db.ScriptEvaluateAsync(MatchesScript, new RedisKey[] { key, GenerationKey(key) },
+            new RedisValue[] { Digest(refresh) }) == 1;
+
+    internal static async Task<bool> IsActiveAsync(IDatabase db, string key) =>
+        (long)await db.ScriptEvaluateAsync(ActiveScript, new RedisKey[] { key, GenerationKey(key) }) == 1;
+
+    internal static async Task RevokeAllAsync(IDatabase db, Guid userId)
+    {
+        if (!await db.StringSetAsync(GenerationKey(userId), Guid.NewGuid().ToString("N")))
+            throw new InvalidOperationException("Session revocation was not confirmed.");
+    }
 
     internal static async Task RevokeAsync(IDatabase db, string key) => _ = await db.KeyDeleteAsync(key);
 

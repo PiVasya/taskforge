@@ -347,7 +347,9 @@ internal static partial class IdentityApiEndpoints
                 });
             }
 
-            var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Id == grant.UserId, ct);
+            await using var passwordTransaction = await db.Database.BeginTransactionAsync(ct);
+            var user = await db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\"={grant.UserId} FOR UPDATE")
+                .AsNoTracking().SingleOrDefaultAsync(ct);
             if (user == null || !string.Equals(user.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
             {
                 await state.RemoveAsync(grantKey, ct);
@@ -386,6 +388,13 @@ internal static partial class IdentityApiEndpoints
                 return Results.BadRequest(new { code = "RECOVERY_GRANT_EXPIRED", message = "Подтверждение уже использовано. Начните заново." });
             }
 
+            // Revoke before changing SQL. If revocation cannot be confirmed,
+            // do not change the password; if the SQL write fails afterwards,
+            // keep sessions revoked. A new login can use the current DB password.
+            try { await IdentityAuthSessions.RevokeAllAsync(IdentityAuthSessions.Database(http), user.Id); }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException)
+            { return IdentityAuthSessions.Unavailable(); }
+
             var salt = NewSalt();
             var passwordHash = HashPassword(request.NewPassword ?? string.Empty, salt);
             // Compare-and-swap also fences a different grant or normal password
@@ -401,6 +410,7 @@ internal static partial class IdentityApiEndpoints
                 return Results.BadRequest(new { code = "RECOVERY_PASSWORD_ALREADY_CHANGED", message = "Аккаунт уже изменён. Начните восстановление заново." });
             }
 
+            await passwordTransaction.CommitAsync(ct);
             ClearPasswordRecoveryCookies(http);
             ClearAuthCookies(http);
 

@@ -414,6 +414,8 @@ class DeploymentTests(unittest.TestCase):
             (scripts/'check-image-cache.py').write_text("import os, sys\nwith open(os.environ['MOCK_CALLS'], 'a') as f: f.write('check-image-cache\\n')\nsys.exit(os.environ['MOCK_FAIL'] == 'image-cache')\n")
             # Key provisioning and the live runtime smoke test have dedicated tests.
             (scripts/'init-execution-keys.py').write_text('pass\n')
+            # RabbitMQ adoption has real filesystem + controlled Kubernetes tests.
+            (scripts/'prepare-rabbitmq-identity.py').write_text("print('rabbit@taskforge-rabbitmq')\n")
             (scripts/'prepare-sql-runtime.py').write_text("import json\nprint(json.dumps({'postgres':'docker.io/library/postgres@sha256:'+'1'*64,'mysql':'docker.io/library/mysql@sha256:'+'2'*64}))\n")
             (scripts/'verify-code-runtime.py').write_text("import os, sys\nwith open(os.environ['MOCK_CALLS'], 'a') as f: f.write('verify-code-runtime\\n')\nsys.exit(os.environ['MOCK_FAIL'] == 'runtime')\n")
             verify=scripts/'verify-storage.sh'

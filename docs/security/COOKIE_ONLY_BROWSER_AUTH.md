@@ -1,5 +1,9 @@
 # Historical auth design note
 
+The current K3s source also implements the server-side session registry and
+[password-change revocation](SESSION_REVOCATION.md). The limitations below describe
+the earlier cookie-only change, not the current revocation implementation.
+
 # Cookie-only browser authentication
 
 ## Scope

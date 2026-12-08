@@ -52,6 +52,7 @@ SeaweedFS smoke сохраняет существующее ограничени
 | `bash scripts/check-sql-go.sh` | Go vet/race, изолированный SQLite, лимиты и жизненный цикл SQL-worker, нагрузочный сценарий 100 Run + 100 Check |
 | `bash scripts/tests/sandbox.sh` | Go-модули поддерживаемых раннеров; Rust-анализатор, C-защита, исполняемые .NET-проверки политик и Java-правила Minecraft |
 | `bash scripts/tests/redis.sh` | Реальный Redis: ротация/отзыв сессий, однократные билеты и общий лимит интерактивных сессий между экземплярами |
+| `bash scripts/tests/stateful-api.sh` | Одноразовые PostgreSQL и Redis: восстановление compute outbox и отзыв сессий при изменении пароля; пропуски тестов запрещены |
 | `bash scripts/tests/integration-k3s.sh` | Одноразовая YugabyteDB: миграции, запись/чтение, владение таблицами и advisory locks на независимых соединениях |
 | `bash scripts/sql/test-engines.sh` | Одноразовые PostgreSQL, MySQL и RabbitMQ для SQL-worker; пользовательский SQL не направляется в БД приложения |
 | `bash scripts/tests/fast.sh` | Границы репозитория, EF drift, все .NET-проекты/наборы тестов, Node-модели и локальный SQL-worker |

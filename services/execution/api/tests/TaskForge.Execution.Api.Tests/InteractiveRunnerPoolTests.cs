@@ -67,16 +67,72 @@ public sealed class InteractiveRunnerPoolTests
     [Fact]
     public async Task UnresponsivePeerHasABoundedDeadlineAndConnectionIsClosed()
     {
-        await using var peer = new RunnerPeer(silent: true);
+        // The deadline covers connect AND reserve. On a busy CI runner it can
+        // expire after TCP accept but before the reserve line is sent. EOF is
+        // valid in that case; it is the closed transport this test must prove.
+        await using var peer = new RunnerPeer(silent: true, allowCloseBeforeReserve: true);
         var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["InteractiveSessions:ConnectTimeoutMs"] = "100",
             ["InteractiveSessions:PoolTimeoutMs"] = "500"
         }).Build();
+        // Establish/accept TCP before starting the short wall-clock budget.
+        // Otherwise connect itself may time out on loaded CI and there is no
+        // peer connection whose EOF could ever complete Released.
+        using var transport = new TcpClient { NoDelay = true };
+        using var setupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        await transport.ConnectAsync(IPAddress.Loopback, peer.Port, setupDeadline.Token);
+        await peer.ConnectionAccepted.Task.WaitAsync(setupDeadline.Token);
+        var handedOff = false;
+        var pool = new InteractiveRunnerPool(config,
+            (_, _) => Task.FromResult(new[] { IPAddress.Parse("10.42.0.1") }),
+            (_, _) => { handedOff = true; return Task.FromResult(transport); }, _ => { });
         var error = await Assert.ThrowsAsync<InteractiveRunnerPoolException>(() =>
-            Pool([peer], config).ReserveAsync("python-runner", CancellationToken.None)
+            pool.ReserveAsync("python-runner", CancellationToken.None)
                 .WaitAsync(TimeSpan.FromSeconds(3)));
         Assert.False(error.Busy);
+        // A whole-pool deadline may even expire before the connector is called.
+        // Only in that case does this fixture still own the preconnected socket.
+        // Once handed off, Released must be caused by production cleanup below.
+        if (!handedOff) transport.Dispose();
+        await peer.Released.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Theory]
+    [InlineData(100, 500)]
+    [InlineData(5000, 500)]
+    public async Task SilentPeerClosesAtAttemptOrPoolDeadlineAfterReceivingReserve(int attemptMs, int poolMs)
+    {
+        await using var peer = new RunnerPeer(silent: true);
+        var clock = new DeadlineClock();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["InteractiveSessions:ConnectTimeoutMs"] = attemptMs.ToString(),
+            ["InteractiveSessions:PoolTimeoutMs"] = poolMs.ToString()
+        }).Build();
+        var reservation = Pool([peer], config, clock).ReserveAsync("python-runner", CancellationToken.None);
+        // Real TCP delivers the wire request before the test clock fires the
+        // production CTS. The assertion cannot pass merely due to early EOF.
+        Assert.True(await peer.ReservationReceived.Task.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.False(reservation.IsCompleted);
+        clock.FireNext(TimeSpan.FromMilliseconds(Math.Min(attemptMs, poolMs)));
+        var error = await Assert.ThrowsAsync<InteractiveRunnerPoolException>(() =>
+            reservation.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.False(error.Busy);
+        await peer.Released.Task.WaitAsync(TimeSpan.FromSeconds(3));
+    }
+
+    [Fact]
+    public async Task DeadlineImmediatelyAfterConnectClosesWithoutWritingReserve()
+    {
+        await using var peer = new RunnerPeer(silent: true, allowCloseBeforeReserve: true);
+        var clock = new DeadlineClock();
+        var config = new ConfigurationBuilder().Build();
+        var error = await Assert.ThrowsAsync<InteractiveRunnerPoolException>(() =>
+            Pool([peer], config, clock, () => clock.FireNext(TimeSpan.FromMilliseconds(1500)))
+                .ReserveAsync("python-runner", CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.False(error.Busy);
+        Assert.False(await peer.ReservationReceived.Task.WaitAsync(TimeSpan.FromSeconds(3)));
         await peer.Released.Task.WaitAsync(TimeSpan.FromSeconds(3));
     }
 
@@ -98,7 +154,8 @@ public sealed class InteractiveRunnerPoolTests
     private static InteractiveRunnerPool Pool(params RunnerPeer[] peers) =>
         Pool(peers, new ConfigurationBuilder().Build());
 
-    private static InteractiveRunnerPool Pool(RunnerPeer[] peers, IConfiguration configuration) =>
+    private static InteractiveRunnerPool Pool(RunnerPeer[] peers, IConfiguration configuration,
+        TimeProvider? timeProvider = null, Action? connected = null) =>
         new(configuration,
             (name, _) =>
             {
@@ -113,10 +170,51 @@ public sealed class InteractiveRunnerPoolTests
                 {
                     await client.ConnectAsync(IPAddress.Loopback,
                         peers[address.GetAddressBytes()[3] - 1].Port, token);
+                    connected?.Invoke();
                     return client;
                 }
                 catch { client.Dispose(); throw; }
-            }, _ => { });
+            }, _ => { }, timeProvider);
+
+    // The test fires the earliest one-shot deadline only after a real TCP
+    // event. Wall-clock coverage is kept in the separate bounded-time test.
+    private sealed class DeadlineClock : TimeProvider
+    {
+        private readonly List<DeadlineTimer> _timers = [];
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(Timeout.InfiniteTimeSpan, period);
+            var timer = new DeadlineTimer(callback, state, dueTime);
+            lock (_timers) _timers.Add(timer);
+            return timer;
+        }
+
+        internal void FireNext(TimeSpan expectedDeadline)
+        {
+            DeadlineTimer next;
+            lock (_timers) next = _timers.Where(timer => !timer.Disposed).OrderBy(timer => timer.DueTime).First();
+            Assert.Equal(expectedDeadline, next.DueTime);
+            next.Fire();
+        }
+
+        private sealed class DeadlineTimer(TimerCallback callback, object? state, TimeSpan dueTime) : ITimer
+        {
+            internal TimeSpan DueTime { get; private set; } = dueTime;
+            internal bool Disposed => Volatile.Read(ref _disposed) != 0;
+            private int _disposed;
+            internal void Fire() { if (!Disposed) callback(state); }
+            public bool Change(TimeSpan next, TimeSpan period)
+            {
+                Assert.Equal(Timeout.InfiniteTimeSpan, period);
+                if (Disposed) return false;
+                DueTime = next;
+                return true;
+            }
+            public void Dispose() => Interlocked.Exchange(ref _disposed, 1);
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
 
     // These are actual TCP peers. They model only the reservation wire contract;
     // runner tests separately exercise the production sandbox admission gate.
@@ -127,6 +225,7 @@ public sealed class InteractiveRunnerPoolTests
         private readonly List<Task> _connections = [];
         private readonly bool _alwaysBusy;
         private readonly bool _silent;
+        private readonly bool _allowCloseBeforeReserve;
         private readonly Task _loop;
         private int _active;
         private int _starts;
@@ -135,12 +234,15 @@ public sealed class InteractiveRunnerPoolTests
         internal int StartMessages => Volatile.Read(ref _starts);
         internal int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
         internal TaskCompletionSource<string> Start { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ConnectionAccepted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<bool> ReservationReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        internal RunnerPeer(bool alwaysBusy = false, bool silent = false)
+        internal RunnerPeer(bool alwaysBusy = false, bool silent = false, bool allowCloseBeforeReserve = false)
         {
             _alwaysBusy = alwaysBusy;
             _silent = silent;
+            _allowCloseBeforeReserve = allowCloseBeforeReserve;
             _listener.Start();
             _loop = RunAsync();
         }
@@ -153,6 +255,7 @@ public sealed class InteractiveRunnerPoolTests
                 {
                     var client = await _listener.AcceptTcpClientAsync(_stop.Token);
                     _connections.Add(HandleAsync(client));
+                    ConnectionAccepted.TrySetResult();
                 }
             }
             catch (OperationCanceledException) { }
@@ -165,7 +268,14 @@ public sealed class InteractiveRunnerPoolTests
             var entered = false;
             try
             {
-                Assert.Equal("{\"type\":\"reserve\"}", await reader.ReadLineAsync(_stop.Token));
+                var reserve = await reader.ReadLineAsync(_stop.Token);
+                if (reserve is null && _allowCloseBeforeReserve)
+                {
+                    ReservationReceived.TrySetResult(false);
+                    return;
+                }
+                Assert.Equal("{\"type\":\"reserve\"}", reserve);
+                ReservationReceived.TrySetResult(true);
                 if (_silent)
                 {
                     await reader.ReadLineAsync(_stop.Token);

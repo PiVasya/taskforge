@@ -23,6 +23,7 @@ export const LOCAL_NAMESPACE='taskforge-k3s-lab';
 export const GATEWAY_VERSION='1.30.8';
 export const GATEWAY_IMAGE=`docker.io/library/nginx:${GATEWAY_VERSION}-alpine`;
 export const RABBIT_IMAGE='docker.io/library/rabbitmq:3.13-management-alpine';
+export const RABBIT_NODE='rabbit@taskforge-rabbitmq';
 export const SQL_IMAGE_DEFAULTS=Object.freeze({postgres:'postgres:18-bookworm',mysql:'mysql@sha256:3466ba4a4828aa8d46fb7c3bc16b67b781c98413cf4ea0fac6feaa6e881faa26'});
 export const STORAGE_IMAGE='docker.io/chrislusf/seaweedfs:4.56';
 export const STORAGE_PROBE_IMAGE='docker.io/curlimages/curl:8.20.0';
@@ -454,7 +455,31 @@ function applyReleaseImages(files,releaseImages){
  }
 }
 
-export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null){
+function rabbitResources(node){
+ if(typeof node!=='string'||node.trim()!==node||!/^rabbit@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(node))throw new Error('Invalid local RabbitMQ node name');
+ const guard=fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)),
+  '../../../infrastructure/k8s/taskforge-yugabyte/local/rabbitmq-volume-guard.sh'),'utf8');
+ const d=dep('rabbitmq',RABBIT_IMAGE,5672,{mount:'/var/lib/rabbitmq',memory:'512Mi',
+  command:['sh','/etc/taskforge-rabbitmq/volume-guard.sh'],args:['/var/lib/rabbitmq',node,'run','docker-entrypoint.sh','rabbitmq-server'],
+  env:[{name:'RABBITMQ_DEFAULT_USER',value:'taskforge'},envSecret('RABBITMQ_DEFAULT_PASS','RABBITMQ_PASSWORD'),
+   {name:'RABBITMQ_NODENAME',value:node},{name:'RABBITMQ_USE_LONGNAME',value:'false'},
+   {name:'RABBITMQ_MNESIA_BASE',value:'/var/lib/rabbitmq/mnesia'},
+   {name:'RABBITMQ_MNESIA_DIR',value:'/var/lib/rabbitmq/mnesia/'+node}]});
+ const pod=d.spec.template.spec,c=pod.containers[0];
+ // This is a single-node Recreate deployment. Preserve an adopted node's
+ // hostname and data path, since renaming quorum queue members loses state.
+ pod.hostname=node.split('@')[1];
+ pod.terminationGracePeriodSeconds=120;
+ pod.volumes.push({name:'startup',configMap:{name:'rabbitmq-startup'}});
+ c.volumeMounts.push({name:'startup',mountPath:'/etc/taskforge-rabbitmq',readOnly:true});
+ c.startupProbe={exec:{command:['rabbitmq-diagnostics','-q','check_running']},periodSeconds:10,timeoutSeconds:15,failureThreshold:36};
+ c.readinessProbe={exec:{command:['sh','-ec','rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_local_alarms']},periodSeconds:20,timeoutSeconds:20,failureThreshold:3};
+ d.spec.template.metadata.annotations={'taskforge.io/rabbitmq-guard-sha256':createHash('sha256').update(guard).digest('hex')};
+ return [configMap('rabbitmq-startup',{'volume-guard.sh':guard}),d,
+  svc('rabbitmq',5672,5672,[{name:'management',port:15672,targetPort:15672}])];
+}
+
+export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null,rabbitNode=RABBIT_NODE){
  if(sqlImages!==SQL_IMAGE_DEFAULTS){
   for(const name of ['postgres','mysql'])if(!new RegExp(`^(?:docker.io/library/)?${name}@sha256:[a-f0-9]{64}$`).test(sqlImages?.[name]||''))throw new Error('Invalid pinned student SQL image');
  }
@@ -527,8 +552,7 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
   pvc('redis','2Gi'),pvc('rabbitmq','2Gi'),pvc('seaweedfs','5Gi'),
   dep('redis','redis:7.4-alpine',6379,{mount:'/data',memory:'256Mi',command:['sh','-ec'],args:['exec redis-server --appendonly yes --appendfsync always --requirepass "$REDIS_PASSWORD"'],env:[envSecret('REDIS_PASSWORD','REDIS_PASSWORD')]}),
   svc('redis',6379),
-  dep('rabbitmq',RABBIT_IMAGE,5672,{mount:'/var/lib/rabbitmq',memory:'512Mi',env:[{name:'RABBITMQ_DEFAULT_USER',value:'taskforge'},envSecret('RABBITMQ_DEFAULT_PASS','RABBITMQ_PASSWORD')]}),
-  svc('rabbitmq',5672,5672,[{name:'management',port:15672,targetPort:15672}]),
+  ...rabbitResources(rabbitNode),
   dep('seaweedfs',STORAGE_IMAGE,8333,{mount:'/data',memory:'1Gi',
     // Use the official image entrypoint; mini bootstraps the authenticated S3 bucket.
     args:['mini','-dir=/data','-ip.bind=0.0.0.0','-admin.allowInsecureBind=false','-webdav.allowInsecureBind=false'],
@@ -564,8 +588,8 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  return files;
 }
 
-export function writeLocalFiles(dir,profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null){
- const files=buildLocalManifests(profile,apiAccess,sqlImages,releaseImages);
+export function writeLocalFiles(dir,profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null,rabbitNode=RABBIT_NODE){
+ const files=buildLocalManifests(profile,apiAccess,sqlImages,releaseImages,rabbitNode);
  if(fs.existsSync(dir)&&fs.readdirSync(dir).length)throw new Error('Refusing to overwrite nonempty output directory: '+dir);
  fs.mkdirSync(dir,{recursive:true});
  for(const [name,value] of Object.entries({'01-infra.json.yaml':files.infra,'02-migrations.json.yaml':files.jobs,'03-apis.json.yaml':files.apps,'04-web.json.yaml':files.web}))
@@ -578,7 +602,8 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
   const args=process.argv.slice(2);if(![2,3].includes(args.length)||!['core','all-api'].includes(args[0])||(args.length===3&&args[0]!=='all-api'))throw new Error('Usage: node generate.mjs core|all-api OUTPUT_EMPTY_DIR [VERIFIED_LOCAL_API_JSON]');
   const sqlImages=process.env.TASKFORGE_SQL_IMAGES?JSON.parse(process.env.TASKFORGE_SQL_IMAGES):SQL_IMAGE_DEFAULTS;
   const releaseImages=process.env.TASKFORGE_LOCAL_RELEASE_IMAGES?JSON.parse(process.env.TASKFORGE_LOCAL_RELEASE_IMAGES):null;
-  const f=writeLocalFiles(path.resolve(args[1]),args[0],args[2]?JSON.parse(args[2]):null,sqlImages,releaseImages);
+  const rabbitNode=process.env.TASKFORGE_RABBITMQ_NODENAME||RABBIT_NODE;
+  const f=writeLocalFiles(path.resolve(args[1]),args[0],args[2]?JSON.parse(args[2]):null,sqlImages,releaseImages,rabbitNode);
   console.log(`LOCAL K3S: ${f.profile}; ${f.jobs.length} DB migration Jobs, ${f.apps.filter(x=>x.kind==='Deployment').length} application/worker/runtime Deployments, real front + gateway, Redis/RabbitMQ/SeaweedFS.`);
  }catch(e){console.error('ERROR:',e.message);process.exitCode=2;}
 }

@@ -26,11 +26,12 @@ def uid(value):
     return str(uuid.UUID(value))
 
 
-def fixtures(path):
+def fixtures(path, sql_only=False):
     data = json.loads(path.read_text())
     data['courseId'] = uid(data['courseId'])
     require(set(data['sql']) == set(ENGINES), 'All three SQL engines require fixtures')
-    for key, row in [(k, data[k]) for k in KINDS] + list(data['sql'].items()):
+    kinds = () if sql_only else KINDS
+    for key, row in [(k, data[k]) for k in kinds] + list(data['sql'].items()):
         row['assignmentId'] = uid(row['assignmentId'])
         if key in ENGINES:
             require(isinstance(row['sql'], str) and row['sql'].strip(), key + ': missing SQL')
@@ -105,14 +106,24 @@ class Site:
             conn.close()
 
 
-def acceptance(site, data):
+def access_checks(site, sql_only=False):
+    # Middleware rejects missing credentials before the admin handler runs.
+    site.request('GET', '/api/admin/solution-events', role='anon', expected=401)
+    site.request('GET', '/api/admin/solution-events', role='user', expected=403)
+    if not sql_only:
+        # Browser API is not deployed or routed by the isolated K3s generator.
+        site.request('POST', '/api/browser/sessions',
+                     {'site': 'main', 'path': '/', 'readOnly': False}, role='anon', expected=404)
+
+
+def acceptance(site, data, sql_only=False):
     site.request('GET', '/health/gateway', raw=True)
     site.request('GET', '/api/courses/' + data['courseId'])
     site.request('GET', '/api/leaderboard?take=10')
-    site.request('GET', '/api/admin/solution-events', role='anon', expected=403)
-    site.request('POST', '/api/browser/sessions', {'site': 'main', 'path': '/', 'readOnly': False}, role='anon', expected=401)
+    access_checks(site, sql_only=sql_only)
     # Check every fixture and SQL profile before creating any attempt.
-    for kind, row in [(k, data[k]) for k in KINDS] + [('sql', data['sql'][k]) for k in ENGINES]:
+    kinds = () if sql_only else KINDS
+    for kind, row in [(k, data[k]) for k in kinds] + [('sql', data['sql'][k]) for k in ENGINES]:
         shell = site.request('GET', f'/api/{kind}-assignments/{row["assignmentId"]}/solve-shell')
         require(str(shell.get('courseId', '')).lower() == data['courseId'], 'Fixture is outside the designated test course')
     for engine in ENGINES:
@@ -135,13 +146,15 @@ def acceptance(site, data):
         require(result.get('status') == 'Previewed' and isinstance(result.get('result'), dict), engine + ': preview failed')
         payload['requestId'] = str(uuid.uuid4())
         item = uid(site.request('POST', '/api/sql-solutions/check', payload)['id'])
+        replay = uid(site.request('POST', '/api/sql-solutions/check', payload)['id'])
+        require(replay == item, engine + ': repeated request created another submission')
         result = site.poll('/api/sql-solutions/' + item, 'isPending')
         require(result.get('status') == 'Accepted' and str(result.get('sqlEngineProfileId', '')).lower() == row['engineProfileId'], engine + ': graded SQL/profile mismatch')
         hist = site.request('GET', '/api/me/solutions/' + item)
         require(hist.get('status') == 'Accepted' and str(hist.get('assignmentId', '')).lower() == row['assignmentId'], engine + ': missing accepted history')
         ids.add(item)
-        print('PASS: SQL ' + engine + ' preview, grading and history', flush=True)
-    for kind in KINDS:
+        print('PASS: SQL ' + engine + ' preview, grading, request replay and history', flush=True)
+    for kind in kinds:
         row = data[kind]
         if kind == 'code':
             item = uid(site.request('POST', '/api/code-solutions', row)['id'])
@@ -171,16 +184,19 @@ def acceptance(site, data):
         print('PASS: ' + kind + ' grading and history', flush=True)
     site.events(cursor, ids)
     site.request('GET', '/api/leaderboard?take=10')
-    print('PASS: all seven successful attempts in admin SSE and leaderboard readable', flush=True)
+    scope = 'SQL-only' if sql_only else 'full-site'
+    print(f'PASS: {scope}: {len(ids)} successful attempts in admin SSE and leaderboard readable', flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixtures', type=Path, required=True)
     parser.add_argument('--allow-test-attempts', action='store_true', required=True)
+    parser.add_argument('--sql-only', action='store_true',
+                        help='Exercise all three SQL engines without requiring code/image/test/math fixtures')
     args = parser.parse_args()
     try:
-        data = fixtures(args.fixtures)
+        data = fixtures(args.fixtures, sql_only=args.sql_only)
         user = os.environ.get('TASKFORGE_E2E_USER_TOKEN', '').strip()
         admin = os.environ.get('TASKFORGE_E2E_ADMIN_TOKEN', '').strip()
         require(user and admin and user != admin, 'Separate test-user and admin access tokens required')
@@ -199,7 +215,7 @@ def main():
                     if match:
                         port = int(match[1]); break
                 require(port is not None, 'Local gateway port-forward not ready')
-            acceptance(Site(port, user, admin), data)
+            acceptance(Site(port, user, admin), data, sql_only=args.sql_only)
         finally:
             proc.terminate()
             try:

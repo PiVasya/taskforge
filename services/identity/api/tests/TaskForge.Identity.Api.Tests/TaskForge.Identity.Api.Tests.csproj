@@ -23,6 +23,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../../../shared/testing/RequestSecurityBehaviorTests.cs" Link="Shared/Testing/RequestSecurityBehaviorTests.cs" />
+    <Compile Include="../../../../shared/testing/PostgresFactAttribute.cs" Link="Shared/Testing/PostgresFactAttribute.cs" />
     <Compile Include="../../../../shared/testing/RedisFactAttribute.cs" Link="Shared/Testing/RedisFactAttribute.cs" />
   </ItemGroup>
 </Project>

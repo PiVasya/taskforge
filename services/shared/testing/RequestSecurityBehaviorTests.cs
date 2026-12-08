@@ -65,6 +65,17 @@ public sealed class RequestSecurityBehaviorTests
     }
 
     [Fact]
+    public async Task PriorGenerationCannotAuthorizeEvenWhenItsSessionKeyStillExists()
+    {
+        using var request = new SecurityFixture();
+        Assert.Equal(StatusCodes.Status204NoContent, (await request.SendAsync()).Status);
+        request.CurrentGeneration = false;
+        var result = await request.SendAsync();
+        Assert.False(result.HandlerCalled);
+        Assert.Equal(StatusCodes.Status401Unauthorized, result.Status);
+    }
+
+    [Fact]
     public async Task BlockingAnAccountTakesEffectOnAnAlreadyIssuedAccessToken()
     {
         using var request = new SecurityFixture();
@@ -133,6 +144,7 @@ public sealed class RequestSecurityBehaviorTests
 
         public Guid UserId { get; } = Guid.NewGuid();
         public bool SessionActive { get; set; } = true;
+        public bool CurrentGeneration { get; set; } = true;
         public bool AccountBlocked { get; set; }
         public StateFailure Failure { get; set; }
 
@@ -146,7 +158,7 @@ public sealed class RequestSecurityBehaviorTests
                 ["Jwt:Audience"] = "RequestSecurityTests"
             }).Build();
             var sessionId = Guid.NewGuid();
-            sessionKey = $"tf:auth:session:v1:{UserId:N}:{sessionId:N}";
+            sessionKey = $"tf:auth:session:v2:{{{UserId:N}}}:{sessionId:N}";
             blockedKey = $"tf:auth:blocked:{UserId:N}";
             accessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
                 issuer: config["Jwt:Issuer"], audience: config["Jwt:Audience"],
@@ -158,14 +170,18 @@ public sealed class RequestSecurityBehaviorTests
 
             var database = RedisBoundaryProxy.Create<IDatabase>((method, args) =>
             {
-                if (method.Name != nameof(IDatabase.KeyExistsAsync) || args?[0] is not RedisKey key)
-                    throw new NotSupportedException($"Unexpected Redis operation: {method.Name}");
-                var failed = (key == sessionKey && Failure == StateFailure.Session)
-                    || (key == blockedKey && Failure == StateFailure.AccountBlock);
-                if (failed)
-                    return Task.FromException<bool>(new RedisConnectionException(ConnectionFailureType.UnableToConnect,
-                        "Simulated connection loss at the external Redis boundary."));
-                return Task.FromResult(key == sessionKey ? SessionActive : key == blockedKey && AccountBlocked);
+                if (method.Name == nameof(IDatabase.ScriptEvaluateAsync) && args?[1] is RedisKey[] keys
+                    && keys.Length == 2 && keys[0] == sessionKey && keys[1] == $"tf:auth:generation:v2:{{{UserId:N}}}")
+                    return Failure == StateFailure.Session
+                        ? Task.FromException<RedisResult>(new RedisConnectionException(ConnectionFailureType.UnableToConnect,
+                            "Simulated connection loss at the external Redis boundary."))
+                        : Task.FromResult(RedisResult.Create((RedisValue)(SessionActive && CurrentGeneration ? 1 : 0)));
+                if (method.Name == nameof(IDatabase.KeyExistsAsync) && args?[0] is RedisKey key && key == blockedKey)
+                    return Failure == StateFailure.AccountBlock
+                        ? Task.FromException<bool>(new RedisConnectionException(ConnectionFailureType.UnableToConnect,
+                            "Simulated connection loss at the external Redis boundary."))
+                        : Task.FromResult(AccountBlocked);
+                throw new NotSupportedException($"Unexpected Redis operation: {method.Name}");
             });
             var redis = RedisBoundaryProxy.Create<IConnectionMultiplexer>((method, _) =>
                 method.Name == nameof(IConnectionMultiplexer.GetDatabase) ? database

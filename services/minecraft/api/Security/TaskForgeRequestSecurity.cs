@@ -263,7 +263,7 @@ public static class TaskForgeRequestSecurity
     {
         var uid = UserIdFromPrincipal(principal);
         return uid.HasValue && Guid.TryParse(principal.FindFirstValue("tf_sid"), out var sid)
-            ? $"tf:auth:session:v1:{uid.Value:N}:{sid:N}" : null;
+            ? $"tf:auth:session:v2:{{{uid.Value:N}}}:{sid:N}" : null;
     }
 
     private static async Task<bool> HasActiveSessionAsync(HttpContext context, ClaimsPrincipal principal)
@@ -272,7 +272,18 @@ public static class TaskForgeRequestSecurity
         if (key is null) return false; // Old stateless JWTs must be replaced by login.
         var redis = context.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>()
             ?? throw new InvalidOperationException("Auth sessions require Redis.");
-        return await redis.GetDatabase().KeyExistsAsync(key);
+        // The generation check and session lookup must be atomic with revoke,
+        // refresh and remember-me changes. All keys share the account hash tag.
+        const string activeScript = """
+            local generation = redis.call('GET', KEYS[2])
+            local session = redis.call('GET', KEYS[1])
+            if not generation or string.len(generation) ~= 32 or not session then return 0 end
+            if string.sub(session, 1, 33) ~= generation .. '|' then return 0 end
+            return 1
+            """;
+        var userId = UserIdFromPrincipal(principal)!.Value;
+        return (long)await redis.GetDatabase().ScriptEvaluateAsync(activeScript,
+            new StackExchange.Redis.RedisKey[] { key, $"tf:auth:generation:v2:{{{userId:N}}}" }) == 1;
     }
 
     internal static ClaimsPrincipal? ValidateAccessCredential(HttpContext context, IConfiguration config)

@@ -22,6 +22,7 @@ internal sealed class InteractiveRunnerPool
     private readonly Action<IPAddress[]> _shuffle;
     private readonly TimeSpan _attemptTimeout;
     private readonly TimeSpan _totalTimeout;
+    private readonly TimeProvider _timeProvider;
 
     internal InteractiveRunnerPool(IConfiguration configuration)
         : this(configuration, (name, token) => Dns.GetHostAddressesAsync(name, token),
@@ -31,7 +32,8 @@ internal sealed class InteractiveRunnerPool
         IConfiguration configuration,
         Func<string, CancellationToken, Task<IPAddress[]>> resolve,
         Func<IPAddress, CancellationToken, Task<TcpClient>> connect,
-        Action<IPAddress[]> shuffle)
+        Action<IPAddress[]> shuffle,
+        TimeProvider? timeProvider = null)
     {
         // This is a fixed Kubernetes Service suffix, not a URL supplied by a
         // browser or a list of arbitrary hosts stored in a session payload.
@@ -41,6 +43,7 @@ internal sealed class InteractiveRunnerPool
         _resolve = resolve;
         _connect = connect;
         _shuffle = shuffle;
+        _timeProvider = timeProvider ?? TimeProvider.System;
         _attemptTimeout = TimeSpan.FromMilliseconds(Math.Clamp(
             configuration.GetValue("InteractiveSessions:ConnectTimeoutMs", 1500), 100, 5000));
         _totalTimeout = TimeSpan.FromMilliseconds(Math.Clamp(
@@ -53,8 +56,8 @@ internal sealed class InteractiveRunnerPool
             and not "python-runner" and not "pascal-runner")
             throw new InvalidOperationException("Unsupported interactive runner service.");
 
-        using var total = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        total.CancelAfter(_totalTimeout);
+        using var totalDeadline = new CancellationTokenSource(_totalTimeout, _timeProvider);
+        using var total = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, totalDeadline.Token);
         var busy = 0;
         var unavailable = 0;
         try
@@ -71,8 +74,8 @@ internal sealed class InteractiveRunnerPool
             foreach (var address in addresses.Take(MaximumCandidates))
             {
                 total.Token.ThrowIfCancellationRequested();
-                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(total.Token);
-                attempt.CancelAfter(_attemptTimeout);
+                using var attemptDeadline = new CancellationTokenSource(_attemptTimeout, _timeProvider);
+                using var attempt = CancellationTokenSource.CreateLinkedTokenSource(total.Token, attemptDeadline.Token);
                 TcpClient? client = null;
                 try
                 {

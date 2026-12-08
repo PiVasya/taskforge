@@ -26,7 +26,7 @@ namespace TaskForge.Identity.Api.Endpoints;
 
 internal static partial class IdentityApiEndpoints
 {
-    private static WebApplication MapAuthEndpoints(WebApplication app)
+    internal static WebApplication MapAuthEndpoints(WebApplication app)
     {
         app.MapPost("/api/auth/register", async (RegisterRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg, AiAccessTelemetryClient aiTelemetry) =>
         {
@@ -92,11 +92,11 @@ internal static partial class IdentityApiEndpoints
             IdentityUser? user = null;
             if (!string.IsNullOrWhiteSpace(email))
             {
-                user = await db.Users.FirstOrDefaultAsync(x => x.Email == email);
+                user = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == email);
             }
             if (user == null && !string.IsNullOrWhiteSpace(login))
             {
-                user = await db.Users.FirstOrDefaultAsync(x => x.Login == login);
+                user = await db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Login == login);
             }
 
             var limiter = http.RequestServices.GetRequiredService<IdentityAuthRateLimiter>();
@@ -105,6 +105,15 @@ internal static partial class IdentityApiEndpoints
                 : await limiter.CheckIdentityAsync("login", email ?? login, http.RequestAborted);
             if (RateLimitResult(http, attempt) is { } limited) return limited;
 
+            if (user is null)
+                return Unauthorized("Неверный логин/email или пароль. Проверьте данные или зарегистрируйтесь.", "INVALID_CREDENTIALS");
+
+            // Serialize credential verification/session issuance with every
+            // password writer. Read a fresh row after obtaining the lock; the
+            // lookup used for account throttling may have preceded a reset.
+            await using var loginTransaction = await db.Database.BeginTransactionAsync(http.RequestAborted);
+            user = await db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\"={user.Id} FOR UPDATE")
+                .SingleOrDefaultAsync(http.RequestAborted);
             var password = request.Password ?? string.Empty;
             var passwordValid = password.Length <= 256 && user is not null && VerifyPassword(password, user.PasswordSalt, user.PasswordHash);
 
@@ -147,8 +156,8 @@ internal static partial class IdentityApiEndpoints
                         .SetProperty(x => x.PasswordHash, freshHash), http.RequestAborted);
                 if (rehashed != 1)
                     return Unauthorized("Пароль уже изменён. Повторите вход с актуальным паролем.", "INVALID_CREDENTIALS");
-                // Leave the tracked password properties untouched: the following
-                // LastLoginAt update must not overwrite a concurrent recovery.
+                // This is a format upgrade under the same row lock, not a
+                // password change. Keep other account sessions valid.
             }
 
             user.LastLoginAt = DateTimeOffset.UtcNow;
@@ -170,6 +179,7 @@ internal static partial class IdentityApiEndpoints
                     return IdentityAuthSessions.Unavailable();
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
+            await loginTransaction.CommitAsync(http.RequestAborted);
             SetAuthCookies(http, credentials.Access, credentials.Refresh, credentials.AccessLifetime, credentials.RefreshLifetime);
             var access = credentials.Access;
             if (string.Equals(user.AccountType, "ai", StringComparison.OrdinalIgnoreCase))

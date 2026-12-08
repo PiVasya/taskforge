@@ -51,7 +51,15 @@ public sealed class BrowserCallerResolver(IConfiguration configuration, ILogger<
             if (!Guid.TryParse(principal.FindFirstValue("tf_sid"), out var sessionId))
                 throw new SecurityTokenValidationException("Missing server session identifier.");
             var redis = http.RequestServices.GetService<IConnectionMultiplexer>();
-            if (redis is null || !redis.GetDatabase().KeyExists($"tf:auth:session:v1:{userId:N}:{sessionId:N}"))
+            const string activeScript = """
+                local generation = redis.call('GET', KEYS[2])
+                local session = redis.call('GET', KEYS[1])
+                if not generation or string.len(generation) ~= 32 or not session then return 0 end
+                if string.sub(session, 1, 33) ~= generation .. '|' then return 0 end
+                return 1
+                """;
+            if (redis is null || (long)redis.GetDatabase().ScriptEvaluate(activeScript,
+                    new RedisKey[] { $"tf:auth:session:v2:{{{userId:N}}}:{sessionId:N}", $"tf:auth:generation:v2:{{{userId:N}}}" }) != 1)
                 throw new SecurityTokenValidationException("Access session unavailable or revoked.");
             var accountType = NormalizeAccountType(principal.FindFirstValue("account_type"));
             return new BrowserCaller(true, userId, accountType, token, $"user:{userId:N}", networkKey, true);

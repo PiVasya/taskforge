@@ -15,7 +15,7 @@ def check():
     assert set(branches) == {'cluster-v2','k3s-*','k3s/**'}, f'Unexpected push targets: {branches}'
     assert 'develop' not in branches and 'main' not in branches
     job_guards = re.findall(r'^    if: (.+)$', text, flags=re.M)
-    assert len(job_guards) == 7, f'Expected seven guarded jobs, found {len(job_guards)}'
+    assert len(job_guards) == 8, f'Expected eight guarded jobs, found {len(job_guards)}'
     for guard in job_guards:
         assert "github.ref == 'refs/heads/cluster-v2'" in guard, guard
         assert "startsWith(github.ref, 'refs/heads/k3s-')" in guard, guard
@@ -38,14 +38,16 @@ def check():
     ]:
         assert (ROOT/name).is_file(), f'Missing K3s/YSQL source: {name}'
     # The GitHub graph is an explicit release gate, not a collection of independent builds.
-    release_gate = 'needs: [changes, k3s-manifests, dotnet-build, frontend, runtime-tests, yugabyte-migrations]'
-    assert release_gate in text, 'Image publication must depend on source, APIs, React, SQL/runners and YSQL gates'
+    release_gate = 'needs: [changes, k3s-manifests, dotnet-build, stateful-api-tests, frontend, runtime-tests, yugabyte-migrations]'
+    assert release_gate in text, 'Image publication must depend on source, API/SQL/Redis behavior, React, SQL/runners and YSQL gates'
+    assert "needs.stateful-api-tests.result == 'success'" in text, 'Skipped SQL/Redis API integration must not authorize image publication'
+    assert 'bash scripts/tests/stateful-api.sh' in text, 'Stateful API integration gate is missing'
     for stage in ('start', 'create', 'migrate', 'verify', 'diagnose', 'cleanup'):
         assert f'bash scripts/ci/yugabyte-smoke.sh {stage}' in text, f'Missing YSQL stage: {stage}'
     assert 'name: Upload YugabyteDB diagnostics' in text
     assert 'name: Destroy disposable database\n        if: always()' in text
     assert 'name: Capture database diagnostics on failure\n        if: failure()' in text
-    assert text.count('runs-on: ubuntu-24.04') == 7, 'All CI runners must use a pinned Ubuntu image'
+    assert text.count('runs-on: ubuntu-24.04') == 8, 'All CI runners must use a pinned Ubuntu image'
     assert 'actions/checkout@v4' not in text and 'actions/setup-dotnet@v4' not in text
     assert 'ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/' in text
     assert 'git diff --name-only "$baseline" "$GITHUB_SHA"' in text, 'Image selection must use last successful workflow run'
@@ -68,7 +70,7 @@ def check():
     assert 'bash scripts/check-sql-go.sh' in text and 'bash scripts/tests/sandbox.sh' in text
     assert 'bash scripts/sql/test-engines.sh' in text, 'Real SQL/RabbitMQ integration must gate release'
     assert 'scripts/tests/require-executed-tests.py' in text, 'Required YSQL integration must not silently skip'
-    print('PASS: branch triggers, seven CI jobs, incremental release, runtime/YSQL gates and reports')
+    print('PASS: branch triggers, eight CI jobs, incremental release, stateful API/runtime/YSQL gates and reports')
 
 if __name__ == '__main__':
     try: check()

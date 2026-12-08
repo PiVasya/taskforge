@@ -31,6 +31,9 @@ if [[ "${1:-}" != '--after-fast' ]]; then
   npm run test:behavior
 fi
 
+printf '\n========== FRONTEND DEPENDENCY SECURITY ==========\n'
+npm run test:dependencies
+
 printf '\n========== FRONTEND JEST TESTS ==========\n'
 if [[ "${TASKFORGE_COVERAGE:-0}" == 1 ]]; then
   CI=true npm run test:ui:coverage

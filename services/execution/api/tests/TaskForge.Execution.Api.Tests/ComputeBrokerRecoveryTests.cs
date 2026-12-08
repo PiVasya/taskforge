@@ -23,6 +23,9 @@ public sealed class ComputeBrokerRecoveryTests
         var options = new DbContextOptionsBuilder<ExecutionDbContext>().UseNpgsql(connection).Options;
         await using var db = new ExecutionDbContext(options);
         await db.Database.EnsureCreatedAsync();
+        // Roll back fixture rows even if an assertion fails, so rerunning the
+        // required gate against the same disposable database is independent.
+        await using var fixture = await db.Database.BeginTransactionAsync();
         var code = new ExecutionJob { Status = "dispatched", AttemptCount = 1, Language = "python", Code = "print(2)" };
         var sql = new ExecutionJob { Status = "dispatched", AttemptCount = 2, Kind = ExecutionJobKinds.SqlPreview,
             Language = "sql", Code = "select 1", Target = new string('a', 64), PayloadVersion = 1, PayloadJson = "{}" };

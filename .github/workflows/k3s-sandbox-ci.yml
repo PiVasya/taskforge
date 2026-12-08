@@ -237,6 +237,27 @@ jobs:
           path: ${{ runner.temp }}/${{ matrix.service }}-tests/
           if-no-files-found: ignore
 
+  stateful-api-tests:
+    name: 02 | Password sessions & compute recovery
+    if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Exercise actual SQL and Redis state transitions without skips
+        run: bash scripts/tests/stateful-api.sh
+      - name: Preserve stateful API integration results
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: taskforge-stateful-api-tests
+          path: artifacts/test-results/stateful-api/
+          if-no-files-found: warn
+          retention-days: 14
+
   frontend:
     name: 02 | React application
     if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
@@ -257,6 +278,7 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run test:behavior
+          npm run test:dependencies
           npm run test:ui:coverage
           npm run check:content
           npm run build
@@ -394,8 +416,8 @@ jobs:
 
   publish-lab-images:
     name: 04 | GHCR release - ${{ matrix.name }}
-    needs: [changes, k3s-manifests, dotnet-build, frontend, runtime-tests, yugabyte-migrations]
-    if: always() && needs.changes.result == 'success' && needs.k3s-manifests.result == 'success' && (needs.dotnet-build.result == 'success' || needs.dotnet-build.result == 'skipped') && needs.frontend.result == 'success' && (needs.runtime-tests.result == 'success' || needs.runtime-tests.result == 'skipped') && needs.yugabyte-migrations.result == 'success' && needs.changes.outputs.count != '0' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
+    needs: [changes, k3s-manifests, dotnet-build, stateful-api-tests, frontend, runtime-tests, yugabyte-migrations]
+    if: always() && needs.changes.result == 'success' && needs.k3s-manifests.result == 'success' && (needs.dotnet-build.result == 'success' || needs.dotnet-build.result == 'skipped') && needs.stateful-api-tests.result == 'success' && needs.frontend.result == 'success' && (needs.runtime-tests.result == 'success' || needs.runtime-tests.result == 'skipped') && needs.yugabyte-migrations.result == 'success' && needs.changes.outputs.count != '0' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:

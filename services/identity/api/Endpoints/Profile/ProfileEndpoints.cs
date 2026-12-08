@@ -1,3 +1,5 @@
+using StackExchange.Redis;
+using TaskForge.Identity.Api.Services.Security;
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Json;
@@ -23,6 +25,51 @@ namespace TaskForge.Identity.Api.Endpoints;
 
 internal static partial class IdentityApiEndpoints
 {
+    internal static void MapChangePasswordEndpoint(WebApplication app)
+    {
+        app.MapPost("/api/profile/change-password", async (ChangePasswordRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
+        {
+            if (RateLimitResult(http, await CheckAuthNetworkAsync(http, "password")) is { } networkLimited) return networkLimited;
+            var principal = TaskForgeRequestSecurity.ValidateUser(http, cfg);
+            var userId = principal == null ? null : TryGetUserId(principal);
+            if (userId is null) return Unauthorized("Сессия истекла. Войдите заново.");
+            if (RateLimitResult(http, await CheckAuthAccountAsync(http, "password", userId.Value)) is { } limited) return limited;
+            if (!IsValidPassword(request.NewPassword, out var passwordMessage)) return Results.BadRequest(new { message = passwordMessage });
+
+            await using var passwordTransaction = await db.Database.BeginTransactionAsync(http.RequestAborted);
+            var user = await db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\"={userId.Value} FOR UPDATE")
+                .AsNoTracking().SingleOrDefaultAsync(http.RequestAborted);
+            if (user == null || user.AccountStatus != "active") return Unauthorized("Сессия истекла. Войдите заново.");
+            // The request may have waited behind a recovery after middleware
+            // authenticated it. Check its generation again under the row lock.
+            try
+            {
+                var key = TaskForgeRequestSecurity.SessionKey(principal!);
+                if (key is null || !await IdentityAuthSessions.IsActiveAsync(IdentityAuthSessions.Database(http), key))
+                    return Unauthorized("Сессия истекла. Войдите заново.");
+            }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException)
+            { return IdentityAuthSessions.Unavailable(); }
+            if (!VerifyPassword(request.CurrentPassword ?? string.Empty, user.PasswordSalt, user.PasswordHash))
+                return Results.BadRequest(new { message = "Неверный текущий пароль" });
+            var salt = NewSalt();
+            var passwordHash = HashPassword(request.NewPassword ?? string.Empty, salt);
+            try { await IdentityAuthSessions.RevokeAllAsync(IdentityAuthSessions.Database(http), user.Id); }
+            catch (Exception ex) when (ex is RedisException or InvalidOperationException)
+            { return IdentityAuthSessions.Unavailable(); }
+            var changed = await db.Users.Where(x => x.Id == user.Id &&
+                    x.PasswordHash == user.PasswordHash && x.PasswordSalt == user.PasswordSalt && x.AccountStatus == "active")
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.PasswordSalt, salt)
+                    .SetProperty(x => x.PasswordHash, passwordHash), http.RequestAborted);
+            if (changed != 1)
+                return Results.Conflict(new { code = "PASSWORD_CHANGED_CONCURRENTLY", message = "Пароль уже изменён другим запросом. Войдите заново." });
+            await passwordTransaction.CommitAsync(http.RequestAborted);
+            ClearAuthCookies(http);
+            return Results.Ok(new { message = "Пароль изменён. Войдите заново.", requiresLogin = true });
+        });
+    }
+
     private static WebApplication MapProfileEndpoints(WebApplication app)
     {
         app.MapGet("/api/profile", async (HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
@@ -75,25 +122,7 @@ internal static partial class IdentityApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(ToProfile(user, await RolesForUser(db, user)));
         });
 
-        app.MapPost("/api/profile/change-password", async (ChangePasswordRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
-        {
-            if (RateLimitResult(http, await CheckAuthNetworkAsync(http, "password")) is { } networkLimited) return networkLimited;
-            var user = await FindCurrentUserAsync(http, db, cfg);
-            if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
-            if (RateLimitResult(http, await CheckAuthAccountAsync(http, "password", user.Id)) is { } limited) return limited;
-            if (!VerifyPassword(request.CurrentPassword ?? string.Empty, user.PasswordSalt, user.PasswordHash)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { message = "Неверный текущий пароль" });
-            if (!IsValidPassword(request.NewPassword, out var passwordMessage)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { message = passwordMessage });
-            var salt = NewSalt();
-            var passwordHash = HashPassword(request.NewPassword ?? string.Empty, salt);
-            var changed = await db.Users.Where(x => x.Id == user.Id &&
-                    x.PasswordHash == user.PasswordHash && x.PasswordSalt == user.PasswordSalt && x.AccountStatus == "active")
-                .ExecuteUpdateAsync(setters => setters
-                    .SetProperty(x => x.PasswordSalt, salt)
-                    .SetProperty(x => x.PasswordHash, passwordHash), http.RequestAborted);
-            if (changed != 1)
-                return Results.Conflict(new { code = "PASSWORD_CHANGED_CONCURRENTLY", message = "Пароль уже изменён другим запросом. Войдите заново." });
-            return Microsoft.AspNetCore.Http.Results.Ok(new { message = "Пароль изменён" });
-        });
+        MapChangePasswordEndpoint(app);
 
         app.MapPost("/api/profile/change-email", async (ChangeEmailRequest request, HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {

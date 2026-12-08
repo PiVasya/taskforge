@@ -62,6 +62,31 @@ test('No stale CT/LLM worker, real Yugabyte mandatory, no external port exposed'
  }
 });
 
+test('RabbitMQ pins its quorum identity and persistent path through Pod replacement',()=>{
+ for(const node of ['rabbit@taskforge-rabbitmq','rabbit@rabbitmq-59bf4b94cf-existing']){
+  const m=buildLocalManifests('core',null,undefined,null,node);
+  const d=m.infra.find(x=>x.kind==='Deployment'&&x.metadata.name==='rabbitmq');
+  const pod=d.spec.template.spec,c=pod.containers[0];
+  const env=Object.fromEntries(c.env.map(item=>[item.name,item.value]));
+  assert.equal(d.spec.replicas,1);
+  assert.equal(d.spec.strategy.type,'Recreate');
+  assert.equal(pod.hostname,node.split('@')[1]);
+  assert.equal(env.RABBITMQ_NODENAME,node);
+  assert.equal(env.RABBITMQ_MNESIA_DIR,'/var/lib/rabbitmq/mnesia/'+node);
+  assert.equal(env.RABBITMQ_USE_LONGNAME,'false');
+  assert.equal(pod.volumes.find(x=>x.name==='data').persistentVolumeClaim.claimName,'rabbitmq-data');
+  assert.equal(pod.automountServiceAccountToken,false);
+  assert.deepEqual(c.startupProbe.exec.command,['rabbitmq-diagnostics','-q','check_running']);
+  assert.ok(c.readinessProbe.exec.command.at(-1).includes('check_local_alarms'));
+  assert.equal(pod.terminationGracePeriodSeconds,120);
+  const guard=m.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='rabbitmq-startup').data['volume-guard.sh'];
+  assert.equal(guard,fs.readFileSync(path.join(lab,'rabbitmq-volume-guard.sh'),'utf8'));
+  assert.equal(d.spec.template.metadata.annotations['taskforge.io/rabbitmq-guard-sha256'],createHash('sha256').update(guard).digest('hex'));
+ }
+ for(const invalid of ['rabbit@../other','rabbit@host.example','rabbit@host;command','rabbit@'+ 'x'.repeat(64)])
+  assert.throws(()=>buildLocalManifests('core',null,undefined,null,invalid),/Invalid local RabbitMQ node name/);
+});
+
 test('Gateway prioritizes assignment/solution types, routes auth, course, live WS and SPA',()=>{
  const s=gatewayConfig();
  assert.match(s,/resolver __DNS__/);

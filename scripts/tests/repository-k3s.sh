@@ -50,6 +50,8 @@ if [[ "$tooling" == true ]]; then
     test-k3s-yugabyte-replication \
     test-fedora-installer \
     test-local-runtime \
+    test-site-e2e-local \
+    test-rabbitmq-identity \
     test-local-release-images \
     test-local-image-cache \
     test-retire-language-workloads \

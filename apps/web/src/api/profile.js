@@ -1,4 +1,6 @@
 import api from './http';
+import { emitAuthRequired } from '../auth/authEvents';
+import { publishSessionChange } from '../auth/cookieSession';
 
 export async function getProfile() {
   const res = await api.get('/api/profile');
@@ -22,6 +24,10 @@ export async function changePassword(currentPassword, newPassword) {
     currentPassword,
     newPassword,
   });
+  if (res.data?.requiresLogin) {
+    emitAuthRequired();
+    publishSessionChange('logout');
+  }
   return res.data;
 }
 

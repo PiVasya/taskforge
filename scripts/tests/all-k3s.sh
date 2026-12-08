@@ -24,6 +24,7 @@ run_suite 'Content/media contracts' npm --prefix apps/web run check:content
 run_suite 'Task graph repair behavior' python3 -m unittest discover -s tools/task-graph/tests -v
 run_suite 'Minecraft model geometry' python3 -m unittest discover -s tools/minecraft-mob-renderer -p 'test_*.py' -v
 run_suite 'Real Redis atomic sessions and interactive leases' bash scripts/tests/redis.sh
+run_suite 'Real password-session revocation and compute outbox recovery' bash scripts/tests/stateful-api.sh
 run_suite 'Real Nginx routing and streaming' env TF_GATEWAY_TEST_DOCKER=1 python3 scripts/ci/test-local-gateway.py
 run_suite 'Real SeaweedFS S3 access and persistence (disposable GitHub Actions runner required)' bash scripts/ci/seaweedfs-smoke.sh
 run_suite 'Real PostgreSQL/MySQL/RabbitMQ execution' bash scripts/sql/test-engines.sh

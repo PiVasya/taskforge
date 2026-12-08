@@ -17,6 +17,10 @@ python3 "$SOURCE/scripts/ci/check-database-table-ownership.py" || {
   exit 2
 }
 THIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Resolve the current broker before changing its Pod template. Preserve its
+# existing quorum-node name/PVC; an unavailable legacy identity fails closed.
+TASKFORGE_RABBITMQ_NODENAME="$(python3 "$THIS/prepare-rabbitmq-identity.py")"
+export TASKFORGE_RABBITMQ_NODENAME
 RENDER="$(mktemp -d)"
 trap 'rm -rf "$RENDER"' EXIT
 if [[ "$PROFILE" == all-api ]]; then
@@ -70,6 +74,9 @@ if [[ "$PROFILE" == all-api ]]; then
   python3 "$THIS/init-execution-keys.py"
   python3 "$THIS/prepare-sql-runtime.py" --apply
 fi
+# Protect first adoption against a legacy replacement Pod starting under a new
+# hostname between inspection and apply. Later pinned deployments need no stop.
+python3 "$THIS/prepare-rabbitmq-identity.py" --quiesce "$TASKFORGE_RABBITMQ_NODENAME" >/dev/null
 kubectl apply -f "$RENDER/01-infra.json.yaml"
 infra_deployments=(redis rabbitmq seaweedfs)
 if [[ "$PROFILE" == all-api ]]; then infra_deployments+=(sql-postgres sql-mysql); fi
