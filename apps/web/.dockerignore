@@ -1,0 +1,20 @@
+# This directory is a separate Docker build context; the repository-level
+# .dockerignore is not used for it. Install dependencies inside the image.
+node_modules
+**/node_modules
+build
+coverage
+public/monaco
+.git
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+*.env.local
+**/*.env.local
+*.local.env
+**/*.local.env
+npm-debug.log*
+.DS_Store
