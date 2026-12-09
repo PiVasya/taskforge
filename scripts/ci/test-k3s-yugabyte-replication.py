@@ -23,6 +23,15 @@ if args[:2] == ['config', 'view']:
 elif args[:2] == ['get','nodes']:
     print(json.dumps({'items': [{'metadata': {'name':'fedora'}, 'status': {'conditions':[{'type':'Ready','status':'True'}]}}]}))
 elif args[:2] == ['get','namespace']:
+    if '--ignore-not-found' in args:
+        if os.environ.get('MOCK_DISCOVERY_FAIL') == '1': sys.exit(7)
+        if args[2] == 'taskforge-v2-db':
+            print('taskforge-v2-db|k3s-v2-rf3-lab')
+        if os.environ.get('MOCK_EXISTING_DB') == '1' and args[2]=='taskforge-k3s-lab-db':
+            print('namespace/taskforge-k3s-lab-db')
+        if os.environ.get('MOCK_ADOPTED') == '1' and args[2]=='taskforge-k3s-lab':
+            print('namespace/taskforge-k3s-lab')
+        sys.exit(0)
     if args[2] == 'taskforge-v2-db': print('taskforge-v2-db|k3s-v2-rf3-lab')
     elif args[2] == 'taskforge-k3s-lab': print('k3s-isolated-lab')
     else: print('k3s-isolated-db')
@@ -35,6 +44,15 @@ elif args[:2] == ['label', 'namespace']:
 elif '--request-timeout=15s' in args:
     # Even a failed diagnostic must not overwrite the installation error.
     sys.exit(9)
+elif 'get' in args and 'statefulsets,persistentvolumeclaims,secrets' in args:
+    print('statefulset.apps/taskforge-k3s-lab-yb-yb-master')
+elif 'get' in args and 'secret' in args and 'taskforge-db-connections' in args:
+    print('bound-universe' if os.environ.get('MOCK_ADOPTED') == '1' else '')
+elif 'list_all_masters' in args:
+    address=args[args.index('--master_addresses')+1]
+    print('Master UUID RPC Host/Port State Role Broadcast Host/Port')
+    print('abc '+address+' ALIVE LEADER '+address)
+    if os.environ.get('MOCK_EXTRA_MASTER') == '1': print('def another:7100 ALIVE FOLLOWER another:7100')
 elif 'get_universe_config' in args:
     if os.environ.get('MOCK_CONFIG_FAIL') == '1': sys.exit(7)
     print(os.environ['MOCK_CONFIG'])
@@ -162,6 +180,19 @@ class ReplicationTest(unittest.TestCase):
         self.assertIn('20m', calls[upgrade])
         self.assertTrue(any('ysqlsh' in a for a in calls[upgrade+1:]))
         self.assertNotIn('startup diagnostics', result.stderr)
+
+    def test_existing_rf1_can_upgrade_but_rf3_and_ambiguous_state_cannot(self):
+        _, calls = self.run_script('local/install-db.sh', MOCK_EXISTING_DB='1')
+        upgrade = next(i for i, a in enumerate(calls) if a[:3] == ['helm','upgrade','--install'])
+        self.assertTrue(any('list_all_masters' in a for a in calls[:upgrade]))
+        rf3 = dict(CONFIG, replicationInfo={'liveReplicas': {'numReplicas': 3}})
+        for env in ({'MOCK_EXISTING_DB':'1','MOCK_CONFIG':json.dumps(rf3)},
+                    {'MOCK_EXISTING_DB':'1','MOCK_CONFIG_FAIL':'1'},
+                    {'MOCK_EXISTING_DB':'1','MOCK_EXTRA_MASTER':'1'},
+                    {'MOCK_DISCOVERY_FAIL':'1'}, {'MOCK_ADOPTED':'1'}):
+            with self.subTest(env=env):
+                _, calls = self.run_script('local/install-db.sh', success=False, **env)
+                self.assertFalse(any(a[:1]==['helm'] or 'apply' in a or 'label' in a for a in calls))
 
     def test_install_failure_preserves_status_and_reports_diagnostics(self):
         for env, code in (({'MOCK_HELM_EXIT':'17'},17), ({'MOCK_SQL_REFUSED':'1'},2)):

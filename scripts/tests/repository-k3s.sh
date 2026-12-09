@@ -48,6 +48,7 @@ if [[ "$tooling" == true ]]; then
     test-generate-migrations-cli \
     test-yugabyte-smoke \
     test-k3s-yugabyte-replication \
+    test-distributed-yugabyte \
     test-fedora-installer \
     test-local-runtime \
     test-site-e2e-local \

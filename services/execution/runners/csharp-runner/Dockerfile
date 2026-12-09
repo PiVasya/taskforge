@@ -1,10 +1,12 @@
 FROM gcc:14-bookworm AS sandbox
 WORKDIR /sandbox
-COPY security/sandbox_preload.c ./
+COPY security/sandbox_preload.c security/process_status.c ./
 RUN mkdir -p /out \
     && gcc -shared -fPIC -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
     -Wl,-z,relro,-z,now,-z,noexecstack \
-    -o /out/libtaskforge_sandbox.so sandbox_preload.c
+    -o /out/libtaskforge_sandbox.so sandbox_preload.c \
+    && gcc -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+    -Wl,-z,relro,-z,now,-z,noexecstack -o /out/taskforge-process-status process_status.c
 
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
@@ -18,6 +20,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build /out ./
 COPY --from=sandbox /out/libtaskforge_sandbox.so /app/libtaskforge_sandbox.so
+COPY --from=sandbox /out/taskforge-process-status /app/taskforge-process-status
 ENV ASPNETCORE_URLS=http://+:8080
 EXPOSE 8080 9090
 USER 65534

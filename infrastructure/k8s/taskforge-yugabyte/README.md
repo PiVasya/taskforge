@@ -31,7 +31,15 @@ TASKFORGE_YUGABYTE_LAB_ACK=yes-lab-only bash infrastructure/k8s/taskforge-yugaby
 
 The scripts fail closed unless there are three ready, labeled schedulable Kubernetes nodes. The post-install checks require master and tserver pods on three distinct hosts, a YugabyteDB universe RF3 configuration and `SELECT COUNT(*) FROM yb_servers()` = 3. The RF3 namespace is `taskforge-v2-db` and is ownership-labelled. Chart version is pinned to **2026.1.3**; evaluate its exact compatibility and security posture before production. Kubernetes `local-path` disks and default unencrypted lab YSQL are **not** production-ready.
 
-## Real topology: separate K3s clusters per country
+## Existing RF3 across three independent K3s sites
+
+For the already assembled three-site Helm universe, see
+[`distributed/README.md`](distributed/README.md). That workflow adopts the
+existing DB with local YSQL credentials and never calls the RF1 installer.
+The following Operator topology is a separate alternative design, not an
+instruction to replace the existing Helm universe.
+
+## Alternative topology: separate K3s clusters per country
 
 Keep `rb`, `poland`, `israel` as separate Kubernetes clusters. Build a **single YugabyteDB universe** spanning them with one data node per region (or more), RF3, and a YugabyteDB Anywhere/Kubernetes Operator `YBProvider` whose zones have separate kubeconfig Secrets. Do not blindly deploy a separate 3-replica database in each country; that would produce **three independent sets of data**, not automatically replicated writes.
 

@@ -87,7 +87,7 @@ public sealed class RunController : ControllerBase
                 {
                     return Ok(new RunResponse
                     {
-                        Status = "time_limit",
+                        Status = "compile_time_limit",
                         Stdout = "",
                         Stderr = "Compilation time limit exceeded.",
                         ExitCode = 124,
@@ -126,7 +126,7 @@ public sealed class RunController : ControllerBase
                 Status = status,
                 Stdout = stdout,
                 Stderr = ran ? "" : FriendlyRunnerError(error),
-                ExitCode = ran ? 0 : status == "policy_error" ? 126 : status == "time_limit" ? 124 : status == "output_limit" ? 125 : 1,
+                ExitCode = ran ? 0 : status == "policy_error" ? 126 : (status is "time_limit" or "cpu_limit" or "compile_time_limit" or "batch_time_limit") ? 124 : status == "output_limit" ? 125 : 1,
                 Error = ran ? "" : FriendlyRunnerError(error)
             });
         }
@@ -195,7 +195,7 @@ public sealed class RunController : ControllerBase
                                 ExpectedOutput = PreviewCaseText(first?.ExpectedOutput, previewLimit),
                                 ActualOutput = "",
                                 Passed = false,
-                                Status = "time_limit",
+                                Status = "compile_time_limit",
                                 ExitCode = 124,
                                 Stderr = "Compilation time limit exceeded.",
                                 CompileStderr = "Compilation time limit exceeded.",
@@ -286,7 +286,7 @@ public sealed class RunController : ControllerBase
                     ActualOutput = PreviewCaseText(actual, previewLimit),
                     Passed = passed,
                     Status = passed ? "ok" : ran ? "wrong_answer" : status,
-                    ExitCode = ran ? 0 : status == "policy_error" ? 126 : status == "time_limit" ? 124 : status == "output_limit" ? 125 : 1,
+                    ExitCode = ran ? 0 : status == "policy_error" ? 126 : (status is "time_limit" or "cpu_limit" or "compile_time_limit" or "batch_time_limit") ? 124 : status == "output_limit" ? 125 : 1,
                     Stderr = ran ? "" : PreviewCaseText(FriendlyRunnerError(error), previewLimit),
                     CompileStderr = null,
                     Hidden = test.IsHidden
@@ -318,7 +318,7 @@ public sealed class RunController : ControllerBase
             ExpectedOutput = PreviewCaseText(test.ExpectedOutput, previewLimit),
             ActualOutput = "",
             Passed = false,
-            Status = "time_limit",
+            Status = "batch_time_limit",
             ExitCode = 124,
             Stderr = "Batch time limit exceeded.",
             CompileStderr = null,

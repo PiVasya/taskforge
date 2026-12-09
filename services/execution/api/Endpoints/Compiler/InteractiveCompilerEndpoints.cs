@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Claims;
@@ -118,9 +120,40 @@ internal static partial class ExecutionApiEndpoints
         });
     }
 
+    internal static async Task<HttpStatusCode> AdmitCompilerLaunchAsync(IHttpClientFactory factory,
+        IConfiguration cfg, InteractiveSessionPayload session, ClaimsPrincipal user, CancellationToken ct)
+    {
+        var url = (cfg["Services:SolutionsApi"] ?? cfg["ServiceUrls:SolutionsApi"] ?? "http://solutions-api:8080").TrimEnd('/');
+        var key = cfg["InternalApi:Key"] ?? cfg["TaskForgeInternalApi:ApiKey"] ?? cfg["TaskForge:InternalKey"] ?? Environment.GetEnvironmentVariable("TASKFORGE_INTERNAL_KEY");
+        if (string.IsNullOrWhiteSpace(key)) return HttpStatusCode.ServiceUnavailable;
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/internal/solutions/compiler-launch")
+        {
+            Content = JsonContent.Create(new
+            {
+                sessionId = session.Id, userId = session.UserId, language = session.Language,
+                code = session.Code,
+                isAdmin = TaskForgeRequestSecurity.HasAnyRole(user, "Admin"),
+                isAiAccount = string.Equals(user.FindFirstValue("account_type"), "ai", StringComparison.OrdinalIgnoreCase)
+            })
+        };
+        request.Headers.TryAddWithoutValidation("X-Internal-Key", key);
+        using var client = factory.CreateClient();
+        // The reserved runner waits at most 15 seconds for the start message.
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        try
+        {
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            return response.StatusCode;
+        }
+        catch (HttpRequestException) { return HttpStatusCode.ServiceUnavailable; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return HttpStatusCode.ServiceUnavailable; }
+    }
+
     private static async Task ProxyInteractiveSessionAsync(
         HttpContext context,
         Guid sessionId,
+        IHttpClientFactory factory,
         InteractiveSessionRegistry registry,
         IConfiguration configuration,
         ILoggerFactory loggerFactory)
@@ -185,6 +218,19 @@ internal static partial class ExecutionApiEndpoints
             }
             using var ownedRunnerClient = runnerClient;
             using var runnerStream = runnerClient.GetStream();
+            var admission = await AdmitCompilerLaunchAsync(factory, configuration, session, context.User, linkedCts.Token);
+            if (admission != HttpStatusCode.OK)
+            {
+                var exhausted = admission == HttpStatusCode.TooManyRequests;
+                await SendWebSocketJsonAsync(browserSocket, new
+                {
+                    type = "error", code = exhausted ? "QUOTA_EXHAUSTED" : "COMPILER_ADMISSION_UNAVAILABLE",
+                    message = exhausted ? "Энергия закончилась. Дождитесь восстановления заряда для запуска компилятора."
+                        : "Не удалось подтвердить запуск компилятора. Попробуйте позже."
+                }, linkedCts.Token);
+                return;
+            }
+            await SendWebSocketJsonAsync(browserSocket, new { type = "quota-changed" }, linkedCts.Token);
             var startMessage = JsonSerializer.Serialize(new
             {
                 type = "start",

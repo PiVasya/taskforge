@@ -408,7 +408,7 @@ class DeploymentTests(unittest.TestCase):
             scripts = d/'local'; scripts.mkdir()
             for name in ('run-local.sh', 'retire-language-workloads.sh', 'retire-language-workloads.py'):
                 shutil.copy2(LOCAL/name, scripts/name)
-            for name in ('guard-local-context','install-db','create-databases','smoke-write','init-secrets'):
+            for name in ('guard-local-context','guard-rf1-db','install-db','create-databases','smoke-write','init-secrets'):
                 f=scripts/(name+'.sh'); f.write_text('#!/bin/sh\nexit 0\n'); f.chmod(0o755)
             # The CRI/storage boundary has its own focused behavior tests.
             (scripts/'check-image-cache.py').write_text("import os, sys\nwith open(os.environ['MOCK_CALLS'], 'a') as f: f.write('check-image-cache\\n')\nsys.exit(os.environ['MOCK_FAIL'] == 'image-cache')\n")

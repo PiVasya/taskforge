@@ -1,3 +1,8 @@
+> Если локальная YugabyteDB уже является участником RF3, не используйте RF1
+> установщик для её обновления. См. [distributed/README.md](../distributed/README.md).
+> Для приложения поверх существующей БД предусмотрен явный режим
+> `TASKFORGE_DB_MODE=distributed-existing`.
+
 # TaskForge K3s LAB — отдельная ветка, новый CI/CD, YugabyteDB RF1
 
 Актуальная инструкция **`docs/operations/README_K3S_BRANCH.md`**.

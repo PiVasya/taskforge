@@ -94,7 +94,7 @@ internal static class UserPublicStatisticsService
                 SELECT to_char(("CreatedAt" AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS day,
                        "Status", COUNT(*)
                 FROM "SolutionSubmissions"
-                WHERE "UserId" = @userId AND "CreatedAt" >= @since
+                WHERE "UserId" = @userId AND "CreatedAt" >= @since AND "AssignmentId" <> '00000000-0000-0000-0000-000000000000'
                 GROUP BY 1, 2
                 ORDER BY 1
                 """, connection))
@@ -127,7 +127,7 @@ internal static class UserPublicStatisticsService
                             THEN 'sql' ELSE 'code' END,
                        "Language", "Status", COUNT(*)
                 FROM "SolutionSubmissions"
-                WHERE "UserId" = @userId
+                WHERE "UserId" = @userId AND "AssignmentId" <> '00000000-0000-0000-0000-000000000000'
                 GROUP BY 1, 2, 3
                 """, connection))
             {

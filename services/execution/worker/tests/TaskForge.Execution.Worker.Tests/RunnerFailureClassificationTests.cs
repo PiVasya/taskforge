@@ -41,12 +41,34 @@ public sealed class RunnerFailureClassificationTests
     [InlineData("time_limit")]
     [InlineData("time_limit_exceeded")]
     [InlineData("TimeLimitExceeded")]
+    [InlineData("cpu_limit")]
+    [InlineData("compile_time_limit")]
+    [InlineData("batch_time_limit")]
     public void RunnerTimeLimitCase_IsClassifiedAsTimeout(string status)
     {
         using var doc = JsonDocument.Parse($"{{\"status\":\"{status}\",\"passed\":false,\"exitCode\":124}}");
         Assert.True(Worker.IsTimeLimitResult(doc.RootElement));
         Assert.True(Worker.IsTimeLimitRoot(doc.RootElement));
         Assert.False(Worker.IsOutputLimitResult(doc.RootElement));
+    }
+
+    [Theory]
+    [InlineData("cpu_limit", "Программа превысила лимит процессорного времени.")]
+    [InlineData("compile_time_limit", "Превышен лимит времени компиляции.")]
+    [InlineData("batch_time_limit", "Превышен общий лимит времени проверки тестов.")]
+    public void SafeTimeoutReasonSurvivesHiddenCases(string status, string expected)
+    {
+        using var doc = JsonDocument.Parse(JsonSerializer.Serialize(new[] { new { status, hidden = true, input = "SECRET" } }));
+        Assert.Equal(expected, Worker.TimeLimitMessage(null, doc.RootElement));
+    }
+
+    [Fact]
+    public void RuntimeError_IsNotACompileErrorOrTimeLimit()
+    {
+        using var doc = JsonDocument.Parse("""{"status":"runtime_error","exitCode":124,"stderr":"runtime error"}""");
+        Assert.True(Worker.IsRuntimeErrorResult(doc.RootElement));
+        Assert.False(Worker.IsCompileErrorRoot(doc.RootElement));
+        Assert.False(Worker.IsTimeLimitResult(doc.RootElement));
     }
 
     [Fact]

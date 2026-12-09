@@ -1,3 +1,4 @@
+import { executionCaseLabel, solutionExecutionFailure } from '../utils/executionOutcome';
 import { ShortcutAnchor } from '../features/shortcuts/ShortcutControls';
 import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
@@ -422,6 +423,8 @@ export default function AssignmentResultsPage() {
               <div className="text-sky-700 font-medium">Проверка ещё выполняется</div>
             ) : passedAll ? (
               <div className="text-emerald-700 font-medium">Все тесты пройдены</div>
+            ) : solutionExecutionFailure(status) ? (
+              <div className="text-red-700 font-medium">{solutionExecutionFailure(status).title}</div>
             ) : status === 'compileerror' ? (
               <div className="text-red-700 font-medium">Ошибка компиляции</div>
             ) : status === 'notestsconfigured' ? (
@@ -436,6 +439,10 @@ export default function AssignmentResultsPage() {
               <div className="text-red-700 font-medium">Не все тесты пройдены</div>
             )}
           </div>
+
+          {solutionExecutionFailure(status) && (
+            <div className="mb-3 text-sm">{displayRunnerClean(res.result?.message || res.message || solutionExecutionFailure(status).description)}</div>
+          )}
 
           {policyUi ? (
             <div className="mb-4 rounded-xl border border-red-200 bg-red-50/80 p-4 text-sm text-red-800 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-100">
@@ -482,7 +489,7 @@ export default function AssignmentResultsPage() {
                       {isHiddenTestCase(c) && <Badge intent="warning">Скрытый тест</Badge>}
                     </div>
                     <div className={`text-xs px-2 py-0.5 rounded ${isCasePassedStrict(c) ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'}`}>
-                      {isCasePassedStrict(c) ? 'OK' : 'FAIL'}
+                      {executionCaseLabel(c, isCasePassedStrict(c))}
                     </div>
                   </div>
 

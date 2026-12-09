@@ -26,13 +26,12 @@ import {
   getSolutionTitle,
 } from '../utils/solutionUi';
 import { useQueryClient } from '../data/QueryClientProvider';
-import { mergeSolutionTimeline, timelineHasMore, timelineNextPageRequests, SOLUTION_TIMELINE_KINDS } from '../utils/solutionTimeline';
+import { mergeSolutionTimeline, timelineHasMore, timelineNextPageRequests, SOLUTION_TIMELINE_KINDS, MY_SOLUTIONS_PAGE_STATE_KEY } from '../utils/solutionTimeline';
 
 const PAGE_SIZE = 20;
 const TIMELINE_LABELS = {
   code: 'Код', sql: 'SQL', tests: 'Тест', images: 'Картинка', math: 'Математика',
 };
-const MY_SOLUTIONS_PAGE_STATE_KEY = ['page-state', 'my-solutions', 'v2'];
 const MY_SOLUTIONS_CACHE_STALE_MS = 60_000;
 
 const FILTER_OPTIONS = [
@@ -772,12 +771,12 @@ export default function MySolutionsPage() {
                     style={{ '--tf-reveal-delay': `${(index % PAGE_SIZE) * 25}ms` }}
                     data-taskforge-automation-id={`unified-solution-${entry.key}`}
                     data-taskforge-agent-role="solution-history-item"
-                    data-taskforge-agent-kind={kind === 'tests' ? 'test' : kind === 'images' ? 'image' : kind}
+                    data-taskforge-agent-kind={item.kind === 'compiler' ? 'compiler' : kind === 'tests' ? 'test' : kind === 'images' ? 'image' : kind}
                   >
                     <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                       <div className="min-w-0 space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
-                          <Badge intent="secondary">{TIMELINE_LABELS[kind]}</Badge>
+                          <Badge intent="secondary">{item.kind === 'compiler' ? 'Компилятор' : TIMELINE_LABELS[kind]}</Badge>
                           <div className="font-medium break-words">{getSolutionTitle(item)}</div>
                         </div>
                         <div className="text-xs text-neutral-500 dark:text-neutral-400">
@@ -843,7 +842,7 @@ export default function MySolutionsPage() {
                     data-taskforge-automation-id={`solution-history-${id}`}
                     data-taskforge-agent-role="solution-history-item"
                     data-taskforge-agent-state={getSolutionAutomationState(item)}
-                    data-taskforge-agent-kind={tab}
+                    data-taskforge-agent-kind={item.kind === 'compiler' ? 'compiler' : tab}
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 mb-2">
                       <div className="min-w-0">

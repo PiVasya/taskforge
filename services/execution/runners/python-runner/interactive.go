@@ -22,6 +22,7 @@ import (
 const (
 	interactiveCompileTimeout  = 30 * time.Second
 	interactiveMaxRuntime      = 120 * time.Second
+	interactiveCPULimitSeconds = 5
 	interactiveMaxOutputBytes  = 2 * 1024 * 1024
 	interactiveMaxInputBytes   = 1024 * 1024
 	interactiveMaxMessage      = 128 * 1024
@@ -112,7 +113,13 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 			text = "Компиляция завершилась с ошибкой.\r\n"
 		}
 		_ = writer.send(map[string]any{"type": "output", "stream": "stderr", "data": normalizeTerminalText(text)})
-		_ = writer.send(map[string]any{"type": "exit", "exitCode": compileErr.ExitCode, "reason": firstNonEmpty(compileErr.Status, "compile_error"), "durationMs": 0})
+		reason := firstNonEmpty(compileErr.Status, "compile_error")
+		if reason == "time_limit" || reason == "compile_time_limit" {
+			reason = "compile_time_limit"
+		} else if reason == "runtime_error" {
+			reason = "judge_unavailable"
+		}
+		_ = writer.send(map[string]any{"type": "exit", "exitCode": compileErr.ExitCode, "reason": reason, "durationMs": 0, "compileLimitMs": interactiveCompileTimeout.Milliseconds()})
 		return
 	}
 
@@ -132,9 +139,7 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 	}
 	defer master.Close()
 	defer slave.Close()
-	runtimeCtx, cancelRuntime := context.WithTimeout(context.Background(), time.Duration(runtimeMs)*time.Millisecond)
-	defer cancelRuntime()
-	cmd := exec.CommandContext(runtimeCtx, program.Cmd, program.Args...)
+	cmd := exec.Command(program.Cmd, program.Args...)
 	cmd.Dir = program.Cwd
 	cmd.Env = childEnv
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
@@ -147,22 +152,25 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 	}
 	// Close the parent's copy so EOF/EIO arrives when the submitted process exits.
 	_ = slave.Close()
-	_ = writer.send(map[string]any{"type": "status", "phase": "running", "message": "Программа запущена", "pid": cmd.Process.Pid})
 
-	// Stop is idempotent and uses the os.Process handle (not a potentially
-	// recycled numeric process-group ID). Standard sandboxes prohibit child
-	// processes; threads terminate with the process. Wait below reaps it.
-	var stopOnce sync.Once
+	// Record the cause at the point where the runner requests termination.
+	// A late timer or input error must not relabel an already reaped process.
 	var reasonMutex sync.Mutex
 	stopReason := ""
+	processFinished := false
 	stopProcess := func(reason string) {
-		stopOnce.Do(func() {
-			reasonMutex.Lock()
+		reasonMutex.Lock()
+		defer reasonMutex.Unlock()
+		if processFinished || stopReason != "" {
+			return
+		}
+		if err := cmd.Process.Kill(); err == nil {
 			stopReason = reason
-			reasonMutex.Unlock()
-			_ = cmd.Process.Kill()
-		})
+		}
 	}
+	wallTimer := time.AfterFunc(time.Duration(runtimeMs)*time.Millisecond, func() { stopProcess("time_limit") })
+	defer wallTimer.Stop()
+	_ = writer.send(map[string]any{"type": "status", "phase": "running", "message": "Программа запущена", "pid": cmd.Process.Pid})
 
 	outputDone := make(chan struct{})
 	go func() {
@@ -189,7 +197,6 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 				}
 				if take < n || totalOutput >= interactiveMaxOutputBytes {
 					stopProcess("output_limit")
-					_ = writer.send(map[string]any{"type": "output", "stream": "system", "data": "\r\n[TaskForge] Вывод остановлен: превышено ограничение 2 МБ.\r\n"})
 					return
 				}
 			}
@@ -239,8 +246,12 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 	}()
 
 	waitErr := cmd.Wait()
-	timedOut := runtimeCtx.Err() == context.DeadlineExceeded
-	cancelRuntime()
+	durationMs := time.Since(startedAt).Milliseconds()
+	wallTimer.Stop()
+	reasonMutex.Lock()
+	processFinished = true
+	requestedStop := stopReason
+	reasonMutex.Unlock()
 	// Do not signal a numeric PID after Wait. Allow final PTY
 	// output to drain, but do not let a stuck client hold the job slot forever.
 	_ = master.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -253,51 +264,95 @@ func handleInteractiveConnection(kind string, conn net.Conn) {
 	}
 	_ = master.Close()
 
-	exitCode := 0
-	reason := "completed"
-	if waitErr != nil {
-		reason = "runtime_error"
-		if exitError, ok := waitErr.(*exec.ExitError); ok {
-			exitCode = exitError.ExitCode()
-			if state, ok := exitError.Sys().(syscall.WaitStatus); ok && state.Signaled() {
-				exitCode = 128 + int(state.Signal())
-			}
-		} else {
-			exitCode = 1
-		}
-	}
-	reasonMutex.Lock()
-	requestedStop := stopReason
-	reasonMutex.Unlock()
-	if timedOut {
-		reason, exitCode = "time_limit", 124
-	} else if requestedStop == "output_limit" {
-		reason, exitCode = "output_limit", 125
-	} else if requestedStop != "" && waitErr != nil {
-		reason = requestedStop
-	}
-
+	exitCode, reason, signal, cpuTimeMs := interactiveExitResult(waitErr, cmd.ProcessState, requestedStop)
 	_ = writer.send(map[string]any{
-		"type":       "exit",
-		"exitCode":   exitCode,
-		"reason":     reason,
-		"durationMs": time.Since(startedAt).Milliseconds(),
+		"type":        "exit",
+		"exitCode":    exitCode,
+		"reason":      reason,
+		"durationMs":  durationMs,
+		"cpuTimeMs":   cpuTimeMs,
+		"signal":      signal,
+		"cpuLimitMs":  interactiveCPULimitSeconds * 1000,
+		"timeLimitMs": runtimeMs,
 	})
+}
+
+// Linux sends SIGKILL directly when the soft and hard CPU limits are equal.
+// A bare exit code 137 is not evidence of a CPU limit: use wait status and
+// kernel-accounted CPU consumption, never the submitted program's output.
+func interactiveExitResult(waitErr error, state *os.ProcessState, requestedStop string) (int, string, int, int64) {
+	exitCode, signal, cpuTimeMs := 0, 0, int64(0)
+	if state != nil {
+		cpuTimeMs = (state.UserTime() + state.SystemTime()).Milliseconds()
+		exitCode = state.ExitCode()
+		if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			signal = int(status.Signal())
+			exitCode = 128 + signal
+		}
+	} else if waitErr != nil {
+		exitCode = 1
+	}
+	reason := interactiveExitReason(exitCode, signal, cpuTimeMs, requestedStop)
+	if waitErr != nil && state == nil && requestedStop == "" {
+		reason = "judge_unavailable"
+	}
+	return exitCode, reason, signal, cpuTimeMs
+}
+
+func interactiveExitReason(exitCode, signal int, cpuTimeMs int64, requestedStop string) string {
+	// The runner's explicit stop takes precedence only if the child actually
+	// died from its SIGKILL (a normal exit or another signal may win the race).
+	if requestedStop != "" && signal == int(syscall.SIGKILL) {
+		return requestedStop
+	}
+	switch syscall.Signal(signal) {
+	case syscall.SIGXCPU:
+		return "cpu_limit"
+	case syscall.SIGKILL:
+		// wait4 CPU accounting can differ slightly from the kernel limit clock.
+		// This tolerance affects classification only, never the enforced limit.
+		if cpuTimeMs >= interactiveCPULimitSeconds*1000-100 {
+			return "cpu_limit"
+		}
+		return "killed"
+	case syscall.SIGINT:
+		return "interrupted"
+	case syscall.SIGSEGV:
+		return "segmentation_fault"
+	case syscall.SIGFPE:
+		return "arithmetic_fault"
+	case syscall.SIGILL:
+		return "illegal_instruction"
+	case syscall.SIGABRT:
+		return "aborted"
+	case syscall.SIGSYS:
+		return "bad_system_call"
+	case syscall.SIGXFSZ:
+		return "file_size_limit"
+	case 0:
+		if exitCode == 0 {
+			return "completed"
+		}
+		return "runtime_error"
+	default:
+		return "signal"
+	}
 }
 
 func interactiveEnvironment(kind string, program *preparedProgram, runtimeMs int) ([]string, error) {
 	baseEnv := append(runnerChildEnvironment(), "TERM=xterm-256color", "COLORTERM=truecolor")
 	var sandbox []string
-	if kind == "cpp" {
-		sandbox = append(sandbox, "TASKFORGE_LIMIT_CPU_SECONDS="+strconv.Itoa((runtimeMs+999)/1000+2))
-	} else {
+	if kind != "cpp" {
 		extra, err := sandboxRuntimeEnvironment(runtimeMs)
 		if err != nil {
 			return nil, err
 		}
 		sandbox = append(sandbox, extra...)
 	}
-	return append(append(baseEnv, sandbox...), program.Env...), nil
+	env := append(append(baseEnv, sandbox...), program.Env...)
+	// os/exec keeps the last value for duplicate environment keys. Override
+	// only the interactive CPU budget; the wall-clock timeout is independent.
+	return append(env, "TASKFORGE_LIMIT_CPU_SECONDS="+strconv.Itoa(interactiveCPULimitSeconds)), nil
 }
 
 // ReadSlice bounds allocations even if the peer never sends a newline.

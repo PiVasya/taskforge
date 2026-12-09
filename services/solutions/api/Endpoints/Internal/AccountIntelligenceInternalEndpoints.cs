@@ -18,7 +18,7 @@ internal static partial class SolutionsApiEndpoints
             const int imageSampleLimit = 250_000;
 
             var submissions = await db.Submissions.AsNoTracking()
-                .Where(x => x.UserId.HasValue && x.CreatedAt >= since)
+                .Where(x => x.UserId.HasValue && x.AssignmentId != Guid.Empty && x.CreatedAt >= since)
                 .OrderByDescending(x => x.CreatedAt)
                 .Take(codeSampleLimit)
                 .Select(x => new

@@ -84,6 +84,7 @@ export function getSolutionStatusLabel(solutionOrStatus) {
   const raw = typeof solutionOrStatus === 'string' ? solutionOrStatus : getSolutionStatus(solutionOrStatus);
   const status = normalizeStatus(raw);
   if (!status) return 'Статус неизвестен';
+  if (status === 'compilerlaunched') return 'Запуск зарегистрирован';
   if (status === 'accepted' || status === 'success' || status === 'passed') return 'Принято';
   if (status === 'rejected' || status === 'failed') return 'Не принято';
   if (status === 'compileerror' || status === 'compilationerror') return 'Ошибка компиляции';
@@ -109,6 +110,7 @@ export function getSolutionStatusIntent(solutionOrStatus) {
 }
 
 export function getSolutionAutomationState(solution) {
+  if (solution?.kind === 'compiler') return 'launched';
   if (isPendingSolution(solution)) return 'running';
   return isAcceptedSolution(solution) ? 'accepted' : 'rejected';
 }

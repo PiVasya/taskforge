@@ -58,3 +58,12 @@ test('admin real-time feed keeps SQL separate from code', () => {
   assert.deepEqual(filterLiveItemsByTab(items, 'code').map(x => x.id), ['c1']);
   assert.equal(filterLiveItemsByTab(items, 'live').length, 3);
 });
+
+test('standalone compiler launches stay in code history and the unified timeline', () => {
+  const compiler = { ...attempt('compiler', '2026-10-10T11:00:00Z'), kind: 'compiler', status: 'CompilerLaunched' };
+  const code = { ...attempt('code', '2026-10-10T10:00:00Z'), kind: 'code' };
+  const sql = { ...attempt('sql', '2026-10-10T12:00:00Z'), kind: 'sql' };
+  assert.deepEqual(mergeSolutionTimeline({ code: [compiler, code], sql: [sql] }).map(x => x.item.id), ['sql', 'compiler', 'code']);
+  assert.deepEqual(filterLiveItemsByTab([compiler, code, sql], 'code').map(x => x.id), ['compiler', 'code']);
+  assert.deepEqual(filterLiveItemsByTab([compiler, code, sql], 'sql').map(x => x.id), ['sql']);
+});

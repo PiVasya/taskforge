@@ -17,7 +17,7 @@ import { solutionKindLabel, solutionStatusLabel } from '../adminSolutionLiveMode
 import { CompactEmpty, RunnerOutput, TestAttemptReview } from './AdminSolutionViews';
 
 export function AssignmentLinkButton({ assignmentId }) {
-  if (!assignmentId) return null;
+  if (!assignmentId || assignmentId === '00000000-0000-0000-0000-000000000000') return null;
   return (
     <a
       href={`/assignment/${assignmentId}`}
@@ -36,7 +36,7 @@ function detailActionLabel(kind, expanded) {
   if (expanded) return 'Скрыть';
   const value = String(kind || '').toLowerCase();
   if (value === 'sql') return 'Показать SQL';
-  return value === 'code' ? 'Показать код' : 'Просмотреть';
+  return value === 'code' || value === 'compiler' ? 'Показать код' : 'Просмотреть';
 }
 
 function CodeLiveDetails({ detail, kind = 'code' }) {
@@ -182,7 +182,7 @@ export default function AdminSolutionLiveCard({ item, compact = false }) {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge intent="secondary">{solutionKindLabel(item?.kind)}</Badge>
-          {statusLabel ? <Badge intent={['accepted', 'passed', 'success'].includes(String(item?.status || '').toLowerCase()) ? 'success' : ['queued', 'running', 'pending', 'preparing', 'judging'].includes(String(item?.status || '').toLowerCase()) ? 'secondary' : 'danger'}>{statusLabel}</Badge> : null}
+          {statusLabel ? <Badge intent={['accepted', 'passed', 'success'].includes(String(item?.status || '').toLowerCase()) ? 'success' : ['queued', 'running', 'pending', 'preparing', 'judging'].includes(String(item?.status || '').toLowerCase()) ? 'secondary' : item?.kind === 'compiler' ? 'secondary' : 'danger'}>{statusLabel}</Badge> : null}
           {item?.score != null && Number.isFinite(Number(item.score)) ? (
             <Badge intent="secondary">{Number(item.score)}%</Badge>
           ) : null}

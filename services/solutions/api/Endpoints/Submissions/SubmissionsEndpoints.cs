@@ -67,10 +67,10 @@ internal static partial class SolutionsApiEndpoints
         {
             var s = await db.Submissions.FindAsync([id], ct);
             if (s == null) return Microsoft.AspNetCore.Http.Results.NotFound();
-            if (s.UserId.HasValue) await MarkRatingDirtyAsync(db, s.UserId.Value, "code-solution-deleted", s.AssignmentId, ct);
+            if (s.UserId.HasValue && !s.IsCompilerLaunch()) await MarkRatingDirtyAsync(db, s.UserId.Value, "code-solution-deleted", s.AssignmentId, ct);
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             await db.AdminSolutionFeedEvents.Where(x => x.ItemId == id &&
-                (x.Kind == "code" || x.Kind == "sql")).ExecuteDeleteAsync(ct);
+                (x.Kind == "code" || x.Kind == "sql" || x.Kind == "compiler")).ExecuteDeleteAsync(ct);
             db.Submissions.Remove(s);
             db.AdminSolutionFeedEvents.Add(OwnershipDeletionEvents.ForSubmission(s));
             await db.SaveChangesAsync(ct);
@@ -110,6 +110,8 @@ internal static partial class SolutionsApiEndpoints
                     Score = x.Score,
                     ResultJson = x.ResultJson,
                     SqlSpecVersionId = x.SqlSpecVersionId,
+                    SqlEngineProfileId = x.SqlEngineProfileId,
+                    ExecutionTarget = x.ExecutionTarget,
                     CreatedAt = x.CreatedAt
                 });
             return StreamSolutionHistory(ordered, loadAll ? 0 : System.Math.Max(0, skip),
@@ -133,6 +135,7 @@ internal static partial class SolutionsApiEndpoints
             // same transaction, so Tasks cannot retain ghost attempts.
             await using var transaction = await db.Database.BeginTransactionAsync(ct);
             var deleted = 0;
+            var deletedAssignments = false;
             while (true)
             {
                 var batch = await q.AsNoTracking().OrderBy(x => x.Id)
@@ -140,17 +143,18 @@ internal static partial class SolutionsApiEndpoints
                     {
                         Id = x.Id, UserId = x.UserId, AssignmentId = x.AssignmentId,
                         Language = x.Language, SqlSpecVersionId = x.SqlSpecVersionId,
-                        SqlEngineProfileId = x.SqlEngineProfileId, Score = x.Score
+                        SqlEngineProfileId = x.SqlEngineProfileId, ExecutionTarget = x.ExecutionTarget, Score = x.Score
                     }).ToListAsync(ct);
                 if (batch.Count == 0) break;
+                deletedAssignments |= batch.Any(x => !x.IsCompilerLaunch());
                 var ids = batch.Select(x => x.Id).ToArray();
                 await db.AdminSolutionFeedEvents.Where(x => ids.Contains(x.ItemId) &&
-                    (x.Kind == "code" || x.Kind == "sql")).ExecuteDeleteAsync(ct);
+                    (x.Kind == "code" || x.Kind == "sql" || x.Kind == "compiler")).ExecuteDeleteAsync(ct);
                 deleted += await q.Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync(ct);
                 db.AdminSolutionFeedEvents.AddRange(batch.Select(OwnershipDeletionEvents.ForSubmission));
                 await db.SaveChangesAsync(ct);
             }
-            if (deleted > 0)
+            if (deletedAssignments)
                 await MarkRatingDirtyAsync(db, userId, "solutions-bulk-deleted", assignmentId, ct);
             await transaction.CommitAsync(ct);
             return Microsoft.AspNetCore.Http.Results.Ok(new { deleted, assignmentId, days, kind, userId });
@@ -205,10 +209,13 @@ internal static partial class SolutionsApiEndpoints
     // Filter inside IQueryable (before Count/Skip/Take and deletes).
     internal static bool IsValidSolutionHistoryKind(string? kind)
         => string.IsNullOrWhiteSpace(kind) || string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(kind, "sql", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(kind, "sql", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(kind, "compiler", StringComparison.OrdinalIgnoreCase);
 
     internal static IQueryable<SolutionSubmission> FilterSolutionHistoryKind(IQueryable<SolutionSubmission> source, string? kind)
     {
+        if (string.Equals(kind, "compiler", StringComparison.OrdinalIgnoreCase))
+            return source.Where(x => x.AssignmentId == Guid.Empty && x.ExecutionTarget == SolutionSubmission.CompilerExecutionTarget);
         if (string.Equals(kind, "code", StringComparison.OrdinalIgnoreCase))
             return source.Where(x => x.SqlSpecVersionId == null && x.SqlEngineProfileId == null
                 && x.Language.ToLower() != "sql" && x.Language.ToLower() != "postgresql"

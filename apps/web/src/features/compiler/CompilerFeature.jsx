@@ -1,3 +1,4 @@
+import { compilerExitLabel, compilerExitMessage, compilerExitTone } from '../../utils/executionOutcome';
 import { ShortcutButton } from '../shortcuts/ShortcutControls';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -21,6 +22,8 @@ import InteractiveTerminal from './InteractiveTerminal';
 import './compiler.css';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import useSaveShortcut from '../../hooks/useSaveShortcut';
+import { useQueryClient } from '../../data/QueryClientProvider';
+import { MY_SOLUTIONS_PAGE_STATE_KEY } from '../../utils/solutionTimeline';
 
 const STORAGE_LANGUAGE = 'taskforge.compiler.language.v1';
 const STORAGE_DRAFT_PREFIX = 'taskforge.compiler.draft.v1.';
@@ -118,18 +121,14 @@ function statusText(status, exitInfo) {
   if (status === 'stopping') return 'Остановка';
   if (status === 'error') return 'Ошибка';
   if (status === 'finished') {
-    if (!exitInfo) return 'Сессия закрыта';
-    if (exitInfo.reason === 'time_limit') return 'Лимит времени';
-    if (exitInfo.reason === 'output_limit') return 'Лимит вывода';
-    if (exitInfo.reason === 'input_limit') return 'Лимит ввода';
-    if (exitInfo.reason === 'stopped') return 'Остановлено пользователем';
-    return exitInfo.exitCode === 0 ? 'Завершено' : `Код выхода ${exitInfo.exitCode}`;
+    return compilerExitLabel(exitInfo);
   }
   return 'Готово к запуску';
 }
 
 function CompilerFeature() {
   const notify = useNotify();
+  const queryClient = useQueryClient();
   const [language, setLanguage] = useState(readStoredLanguage);
   const [code, setCode] = useState(() => readDraft(readStoredLanguage()));
   const [status, setStatus] = useState('idle');
@@ -276,6 +275,11 @@ function CompilerFeature() {
         let message;
         try { message = JSON.parse(event.data); } catch { return; }
 
+        if (message.type === 'quota-changed') {
+          queryClient.setQueryData(MY_SOLUTIONS_PAGE_STATE_KEY, (cached) => cached ? { ...cached, savedAt: 0 } : cached);
+          window.dispatchEvent(new Event('quota:changed'));
+          return;
+        }
         if (message.type === 'output') {
           terminalRef.current?.write(message.data || '');
           return;
@@ -297,19 +301,22 @@ function CompilerFeature() {
         if (message.type === 'exit') {
           terminalOutcomeRef.current = true;
           const nextExitInfo = {
-            exitCode: Number(message.exitCode ?? 0),
-            reason: message.reason || 'completed',
+            exitCode: Number.isInteger(message.exitCode) ? message.exitCode : null,
+            reason: message.reason || 'unknown',
             durationMs: Number(message.durationMs || 0),
+            cpuTimeMs: typeof message.cpuTimeMs === 'number' ? message.cpuTimeMs : null,
+            cpuLimitMs: message.cpuLimitMs,
+            timeLimitMs: message.timeLimitMs,
+            compileLimitMs: message.compileLimitMs,
+            signal: message.signal,
           };
           setExitInfo(nextExitInfo);
           setStatus('finished');
-          const duration = nextExitInfo.durationMs > 0 ? ` · ${nextExitInfo.durationMs} мс` : '';
-          terminalRef.current?.writeSystem(
-            `[TaskForge] ${statusText('finished', nextExitInfo)} (код ${nextExitInfo.exitCode}${duration}).`,
-          );
+          terminalRef.current?.writeSystem(`[TaskForge] ${compilerExitMessage(nextExitInfo)}`);
           return;
         }
         if (message.type === 'error') {
+          if (message.code === 'QUOTA_EXHAUSTED') window.dispatchEvent(new Event('quota:changed'));
           terminalOutcomeRef.current = true;
           setStatus('error');
           terminalRef.current?.writeSystem(`[TaskForge] ${message.message || 'Сессия завершилась с ошибкой.'}`);
@@ -329,7 +336,7 @@ function CompilerFeature() {
         setStatus((current) => {
           if (terminalOutcomeRef.current || current === 'finished' || current === 'error' || current === 'idle') return current;
           terminalOutcomeRef.current = true;
-          terminalRef.current?.writeSystem('[TaskForge] Сессия закрылась до запуска программы. Проверьте раннер и ключ безопасности.');
+          terminalRef.current?.writeSystem('[TaskForge] Соединение закрыто без результата выполнения. Причина завершения неизвестна.');
           return 'error';
         });
       });
@@ -338,7 +345,7 @@ function CompilerFeature() {
       setStatus('error');
       terminalRef.current?.writeSystem(`[TaskForge] ${apiMessage(error)}`);
     }
-  }, [closeCurrentSocket, code, dimensions.columns, dimensions.rows, language, selectedLanguage.label, selectedLanguage.runtime]);
+  }, [closeCurrentSocket, code, dimensions.columns, dimensions.rows, language, queryClient, selectedLanguage.label, selectedLanguage.runtime]);
 
   const stop = useCallback(() => {
     if (!active) return;
@@ -434,9 +441,7 @@ function CompilerFeature() {
   const statusLabel = useMemo(() => statusText(status, exitInfo), [exitInfo, status]);
   const statusTone = useMemo(() => {
     if (status !== 'finished' || !exitInfo) return status;
-    if (['time_limit', 'output_limit', 'input_limit'].includes(exitInfo.reason)) return 'limited';
-    if (exitInfo.reason === 'stopped') return 'finished';
-    return exitInfo.exitCode === 0 ? 'finished' : 'failed';
+    return compilerExitTone(exitInfo);
   }, [exitInfo, status]);
 
   return (

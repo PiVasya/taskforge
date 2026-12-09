@@ -1,6 +1,7 @@
 // The five histories are independently paged and each sorted newest-first.
 // Fetching N entries from *each* non-exhausted history is enough to display
 // the true newest N entries of their union, without silently skipping a kind.
+export const MY_SOLUTIONS_PAGE_STATE_KEY = ['page-state', 'my-solutions', 'v2'];
 export const SOLUTION_TIMELINE_KINDS = ['code', 'sql', 'tests', 'images', 'math'];
 
 export function solutionTimelineDate(kind, item) {

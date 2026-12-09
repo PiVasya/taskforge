@@ -24,6 +24,8 @@ if len(items)!=1 or len(ready)!=1:
     sys.exit('ERROR: this lab installs only on exactly ONE Ready K3s node. Detected '+str(len(items))+' nodes')
 print('Single node:',ready[0]['metadata']['name'])
 PY
+# Verify live membership before any Helm mutation, not after it.
+"$THIS/guard-rf1-db.sh"
 # Any existing release from Stage 5 is left untouched; distinct name/namespace.
 kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl label namespace "$NAMESPACE" 'taskforge.io/use=k3s-isolated-db' --overwrite >/dev/null

@@ -470,9 +470,10 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                     || (hasResults && results!.Value.EnumerateArray().Any(IsCompileErrorResult)));
                 var timeLimit = IsTimeLimitRoot(root)
                     || (hasResults && results!.Value.EnumerateArray().Any(IsTimeLimitResult));
-                var outputLimit = hasResults && results!.Value.EnumerateArray().Any(IsOutputLimitResult);
+                var outputLimit = IsOutputLimitResult(root) || (hasResults && results!.Value.EnumerateArray().Any(IsOutputLimitResult));
+                var runtimeError = IsRuntimeErrorResult(root) || (hasResults && results!.Value.EnumerateArray().Any(IsRuntimeErrorResult));
                 // An explicit runner failure outranks a vacuous all-passed summary.
-                var verdict = policyError ? "PolicyFailed" : timeLimit ? "TimeLimitExceeded" : outputLimit ? "OutputLimitExceeded" : compileError ? "CompileError" : allPassed ? "Accepted" : "Rejected";
+                var verdict = policyError ? "PolicyFailed" : timeLimit ? "TimeLimitExceeded" : outputLimit ? "OutputLimitExceeded" : compileError ? "CompileError" : runtimeError ? "RuntimeError" : allPassed ? "Accepted" : "Rejected";
                 logger.LogInformation(
                     "[TFJUDGE OUTCOME] job={JobId} submission={SubmissionId} language={Language} attempt={Attempt} requested_tests={RequestedTests} completed_tests={CompletedTests} passed_tests={PassedTests} runner_duration_ms={RunnerDurationMs} configured_time_limit_ms={TimeLimitMs} configured_memory_limit_mb={MemoryLimitMb} response_bytes={ResponseBytes} verdict={Verdict} case_statuses={CaseStatuses}",
                     job.Id, job.SubmissionId, language, attempt, tests.Length, total, passed,
@@ -480,7 +481,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                     Encoding.UTF8.GetByteCount(text), verdict, RunnerCaseStatusSummary(results));
                 var score = ComputeRunnerScore(passed, tests.Length);
                 var policyMessage = policyError ? "\u0420\u0435\u0448\u0435\u043d\u0438\u0435 \u043e\u0442\u043a\u043b\u043e\u043d\u0435\u043d\u043e \u0441\u0438\u0441\u0442\u0435\u043c\u043e\u0439 \u0431\u0435\u0437\u043e\u043f\u0430\u0441\u043d\u043e\u0441\u0442\u0438." : null;
-                return new RunnerResult(verdict, score, allPassed, root, results, null, policyMessage, null, compileError);
+                return new RunnerResult(verdict, score, verdict == "Accepted", root, results, null, policyMessage, null, compileError);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

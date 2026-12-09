@@ -147,7 +147,7 @@ internal static partial class ExecutionApiEndpoints
             }
 
             if (request.Status is not ("Accepted" or "Rejected" or "CompileError" or "PolicyFailed"
-                or "TimeLimitExceeded" or "OutputLimitExceeded" or "NoTestsConfigured" or "JudgeUnavailable"))
+                or "TimeLimitExceeded" or "OutputLimitExceeded" or "RuntimeError" or "NoTestsConfigured" or "JudgeUnavailable"))
                 return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "INVALID_EXECUTION_VERDICT" });
             job.Status = request.Status;
             job.CompletedAt = now;

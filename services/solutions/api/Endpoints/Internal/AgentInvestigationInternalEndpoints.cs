@@ -26,7 +26,7 @@ internal static partial class SolutionsApiEndpoints
             var limit = System.Math.Clamp(take <= 0 ? 200 : take, 1, 500);
 
             var codeQuery = db.Submissions.AsNoTracking()
-                .Where(x => x.UserId == userId && x.CreatedAt >= from && x.CreatedAt <= to);
+                .Where(x => x.UserId == userId && x.AssignmentId != Guid.Empty && x.CreatedAt >= from && x.CreatedAt <= to);
             var imageQuery = db.ImageSolutions.AsNoTracking()
                 .Where(x => x.UserId == userId && x.CreatedAt >= from && x.CreatedAt <= to);
             if (assignmentId.HasValue)
@@ -118,7 +118,7 @@ internal static partial class SolutionsApiEndpoints
             var normalized = (kind ?? string.Empty).Trim().ToLowerInvariant();
             if (normalized is "code" or "sql")
             {
-                var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id, ct);
+                var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.AssignmentId != Guid.Empty, ct);
                 if (row == null)
                     return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Решение не найдено.", code = "SOLUTION_NOT_FOUND" });
                 var metadata = await LoadAssignmentMetadataAsync(new[] { row.AssignmentId }, cfg, httpFactory, ct);

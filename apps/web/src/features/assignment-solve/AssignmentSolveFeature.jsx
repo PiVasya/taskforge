@@ -1,3 +1,4 @@
+import { executionCaseLabel, solutionExecutionFailure } from '../../utils/executionOutcome';
 import { ShortcutAnchor } from '../shortcuts/ShortcutControls';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
@@ -688,6 +689,8 @@ export default function AssignmentSolvePage() {
           notify.error(`Отклонено по правилам задания${short}`);
         } else if (r?.compileError || statusKey === 'compileerror') {
           notify.error('Ошибка компиляции');
+        } else if (solutionExecutionFailure(statusKey)) {
+          notify.error(solutionExecutionFailure(statusKey).title);
         } else if (statusKey === 'notestsconfigured') {
           notify.error('Для задания не настроены тесты');
         } else if (statusKey === 'judgeunavailable') {
@@ -851,7 +854,7 @@ export default function AssignmentSolvePage() {
                       {isHiddenTestCase(c) && <Badge intent="warning">Скрытый тест</Badge>}
                     </div>
                     <span className={`solve-test-verdict ${passed ? 'is-passed' : 'is-failed'} rounded-full px-2 py-0.5 text-xs`}>
-                      {passed ? 'OK' : 'FAIL'}
+                      {executionCaseLabel(c, passed)}
                     </span>
                   </div>
 

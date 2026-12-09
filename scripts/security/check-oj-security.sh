@@ -237,6 +237,7 @@ if command -v gcc >/dev/null 2>&1; then
         ;;
     esac
   done < <(find services/execution/runners -path '*/security/*.c' -type f | sort)
+  python3 scripts/security/test-csharp-process-status.py
 else
   printf '[oj-security] gcc unavailable; C sandbox compilation skipped\n'
 fi

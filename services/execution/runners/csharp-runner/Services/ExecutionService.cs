@@ -58,6 +58,10 @@ public sealed class ExecutionService : IExecutionService
         {
             preloadPath = "/app/libtaskforge_sandbox.so";
         }
+        if (!File.Exists(ProcessTermination.SupervisorPath))
+        {
+            return (false, "", "Runner process resources are temporarily unavailable.", "judge_unavailable");
+        }
         if (!File.Exists(preloadPath) || (File.GetAttributes(preloadPath) & FileAttributes.Directory) != 0)
         {
             return (false, "", "Решение отклонено системой безопасности.", "policy_error");
@@ -76,7 +80,7 @@ public sealed class ExecutionService : IExecutionService
 
             var processStartInfo = new ProcessStartInfo
             {
-                FileName = "dotnet",
+                FileName = ProcessTermination.SupervisorPath,
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -84,10 +88,12 @@ public sealed class ExecutionService : IExecutionService
                 CreateNoWindow = true,
                 WorkingDirectory = workDirectory
             };
+            processStartInfo.ArgumentList.Add(preloadPath);
+            processStartInfo.ArgumentList.Add("dotnet");
             processStartInfo.ArgumentList.Add(entryDll);
             processStartInfo.ArgumentList.Add("--exec");
 
-            PopulateSandboxEnvironment(processStartInfo, preloadPath, workDirectory, timeLimitMs, memoryLimitMb);
+            PopulateSandboxEnvironment(processStartInfo, workDirectory, timeLimitMs, memoryLimitMb);
 
             using var process = new Process { StartInfo = processStartInfo, EnableRaisingEvents = false };
             try
@@ -123,10 +129,17 @@ public sealed class ExecutionService : IExecutionService
                 var childStdout = await stdoutTask;
                 var childStderr = await stderrTask;
 
-                if (process.ExitCode == 126)
+                var termination = ProcessTermination.Decode(process.ExitCode);
+                if (termination.Reason == "policy_error")
                 {
                     return (false, "", "Решение отклонено системой безопасности.", "policy_error");
                 }
+                if (termination.Reason == "cpu_limit")
+                    return (false, "", ProcessTermination.Diagnostic(termination.Reason), "cpu_limit");
+                if (termination.Reason == "judge_unavailable")
+                    return (false, "", ProcessTermination.Diagnostic(termination.Reason), "judge_unavailable");
+                if (termination.Reason is not ("completed" or "runtime_error"))
+                    return (false, "", ProcessTermination.Diagnostic(termination.Reason), "runtime_error");
                 if (string.IsNullOrWhiteSpace(childStdout))
                 {
                     var error = string.IsNullOrWhiteSpace(childStderr) ? "Execution failed." : childStderr;
@@ -221,7 +234,7 @@ public sealed class ExecutionService : IExecutionService
             || value.Contains("ENFILE", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void PopulateSandboxEnvironment(ProcessStartInfo startInfo, string preloadPath, string workDirectory, int timeLimitMs, int memoryLimitMb)
+    private static void PopulateSandboxEnvironment(ProcessStartInfo startInfo, string workDirectory, int timeLimitMs, int memoryLimitMb)
     {
         var inheritedPath = Environment.GetEnvironmentVariable("PATH");
         var dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
@@ -250,7 +263,6 @@ public sealed class ExecutionService : IExecutionService
         startInfo.Environment["TASKFORGE_LIMIT_CPU_SECONDS"] = cpuSeconds.ToString(CultureInfo.InvariantCulture);
         startInfo.Environment["TASKFORGE_LIMIT_FSIZE_MB"] = "16";
         startInfo.Environment["TASKFORGE_LIMIT_NOFILE"] = "128";
-        startInfo.Environment["LD_PRELOAD"] = preloadPath;
         startInfo.Environment["DOTNET_EnableDiagnostics"] = "0";
         startInfo.Environment["DOTNET_EnableDiagnostics_IPC"] = "0";
         startInfo.Environment["DOTNET_EnableDiagnostics_Debugger"] = "0";

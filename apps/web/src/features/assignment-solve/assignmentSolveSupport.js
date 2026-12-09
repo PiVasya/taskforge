@@ -1,3 +1,4 @@
+import { solutionExecutionFailure } from '../../utils/executionOutcome';
 import React from 'react';
 import { getCodeSubmission } from '../../api/codeSolutions';
 
@@ -186,6 +187,8 @@ export function getResultSummary(resObj) {
       description: 'Решение принято. Результат сохранён в истории.',
     };
   }
+  const executionFailure = solutionExecutionFailure(status);
+  if (executionFailure) return { tone: 'danger', ...executionFailure };
   if (status === 'compileerror') {
     return {
       tone: 'danger',

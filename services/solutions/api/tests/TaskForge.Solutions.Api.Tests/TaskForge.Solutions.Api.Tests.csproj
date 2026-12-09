@@ -23,6 +23,7 @@
     <ProjectReference Include="../../TaskForge.Solutions.Api.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../../../shared/testing/PostgresFactAttribute.cs" Link="Shared/Testing/PostgresFactAttribute.cs" />
     <Compile Include="../../../../shared/testing/RequestSecurityBehaviorTests.cs" Link="Shared/Testing/RequestSecurityBehaviorTests.cs" />
   </ItemGroup>
 </Project>

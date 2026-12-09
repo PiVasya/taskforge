@@ -30,7 +30,7 @@ public sealed class SolutionsDbContext(DbContextOptions<SolutionsDbContext> opti
         {
             if (entry.State is not (EntityState.Added or EntityState.Modified)) continue;
             var row = entry.Entity;
-            if (!row.UserId.HasValue || row.UserId == Guid.Empty || row.AssignmentId == Guid.Empty) continue;
+            if (!row.UserId.HasValue || row.UserId == Guid.Empty || (row.AssignmentId == Guid.Empty && !row.IsCompilerLaunch())) continue;
             if (entry.State == EntityState.Modified &&
                 !entry.Property(x => x.Status).IsModified &&
                 !entry.Property(x => x.Score).IsModified &&
@@ -39,12 +39,12 @@ public sealed class SolutionsDbContext(DbContextOptions<SolutionsDbContext> opti
             var kind = TaskForge.Solutions.Api.Services.Results.OwnershipDeletionEvents.SubmissionKind(row);
             if (ChangeTracker.Entries<AdminSolutionFeedEntry>().Any(e => e.State == EntityState.Added &&
                 e.Entity.ItemId == row.Id && e.Entity.Kind == kind && e.Entity.UserId == row.UserId &&
-                e.Entity.Status == row.Status && e.Entity.Score == row.Score)) continue;
+                e.Entity.Status == row.Status && e.Entity.Score == (row.IsCompilerLaunch() ? null : (int?)row.Score))) continue;
             AdminSolutionFeedEvents.Add(new AdminSolutionFeedEntry
             {
                 Kind = kind,
                 ItemId = row.Id, UserId = row.UserId.Value, AssignmentId = row.AssignmentId,
-                Status = row.Status, Score = row.Score
+                Status = row.Status, Score = row.IsCompilerLaunch() ? null : row.Score
             });
         }
         foreach (var entry in ChangeTracker.Entries<UserImageTaskSolution>().ToArray())

@@ -228,7 +228,8 @@ internal static class SolutionsApiMappingService
                     {
                         var dto = adminHistory
                             ? ToAdminHistoryDto(row, metadata.GetValueOrDefault(row.AssignmentId))
-                            : ToDto(row, includeSensitiveResult, metadata.GetValueOrDefault(row.AssignmentId));
+                            : row.IsCompilerLaunch() ? CompilerLaunchDto(row, includeCode: false)
+                                : ToDto(row, includeSensitiveResult, metadata.GetValueOrDefault(row.AssignmentId));
                         JsonSerializer.Serialize(writer, dto, JsonOptions());
                     }
                     await flushBatchAsync(cancellationToken);
@@ -245,6 +246,7 @@ internal static class SolutionsApiMappingService
 
     internal static object ToAdminHistoryDto(SolutionSubmission x, AssignmentMetadata? metadata = null)
     {
+        if (x.IsCompilerLaunch()) return CompilerLaunchDto(x, includeCode: false);
         var counts = CountCasesFromRawJson(x.ResultJson);
         var acceptedStatus = string.Equals(x.Status, "Accepted", StringComparison.OrdinalIgnoreCase);
         var accepted = acceptedStatus && (counts.total == 0 || counts.failed == 0);
@@ -278,6 +280,7 @@ internal static class SolutionsApiMappingService
 
     internal static object ToDto(SolutionSubmission x, bool includeSensitiveResult = false, AssignmentMetadata? metadata = null)
     {
+        if (x.IsCompilerLaunch()) return CompilerLaunchDto(x, includeCode: true);
         var result = SanitizeSolutionResult(ParseJsonElement(x.ResultJson), includeSensitiveResult);
         var counts = CountCases(result);
         var acceptedStatus = string.Equals(x.Status, "Accepted", StringComparison.OrdinalIgnoreCase);
@@ -315,6 +318,15 @@ internal static class SolutionsApiMappingService
             submittedAt = x.CreatedAt
         };
     }
+
+    private static object CompilerLaunchDto(SolutionSubmission x, bool includeCode) => new
+    {
+        x.Id, assignmentId = (Guid?)null,
+        assignmentTitle = "Запуск компилятора", title = "Запуск компилятора",
+        x.UserId, x.Language, kind = "compiler", status = x.Status, verdict = x.Status,
+        code = includeCode ? x.Code : null,
+        isPending = false, x.CreatedAt, createdAtUtc = x.CreatedAt, submittedAt = x.CreatedAt
+    };
 
     internal static (int passed, int failed, int total) CountCasesFromRawJson(string? json)
     {

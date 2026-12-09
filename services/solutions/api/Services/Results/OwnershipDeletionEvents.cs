@@ -9,6 +9,7 @@ namespace TaskForge.Solutions.Api.Services.Results;
 internal static class OwnershipDeletionEvents
 {
     internal static string SubmissionKind(SolutionSubmission row) =>
+        row.IsCompilerLaunch() ? "compiler" :
         row.SqlSpecVersionId.HasValue || row.SqlEngineProfileId.HasValue ||
         string.Equals(row.Language, "sql", StringComparison.OrdinalIgnoreCase) ||
         string.Equals(row.Language, "postgresql", StringComparison.OrdinalIgnoreCase) ||
@@ -21,7 +22,7 @@ internal static class OwnershipDeletionEvents
         {
             Kind = SubmissionKind(row), ItemId = row.Id,
             UserId = row.UserId ?? Guid.Empty, AssignmentId = row.AssignmentId,
-            Status = "Deleted", Score = row.Score
+            Status = "Deleted", Score = row.IsCompilerLaunch() ? null : row.Score
         };
 
     internal static AdminSolutionFeedEntry ForAccountDeletedSubmission(SolutionSubmission row)

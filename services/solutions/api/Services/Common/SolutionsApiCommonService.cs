@@ -23,7 +23,6 @@ internal static class SolutionsApiCommonService
     // Fixed lock stripes avoid retaining one SemaphoreSlim for every user ever seen.
     // Each key always maps to the same stripe while the process is running; no lock
     // can be evicted while an operation is waiting for or holding it.
-    private static readonly SemaphoreSlim[] QuotaGates = CreateGates();
     private static readonly SemaphoreSlim[] LeaderboardViewGates = CreateGates();
     private static readonly MemoryCache LeaderboardViewFallback = new(new MemoryCacheOptions
     {
@@ -33,9 +32,6 @@ internal static class SolutionsApiCommonService
 
     private static SemaphoreSlim[] CreateGates()
         => Enumerable.Range(0, 256).Select(static _ => new SemaphoreSlim(1, 1)).ToArray();
-
-    private static SemaphoreSlim QuotaGate(Guid userId, string bucket)
-        => QuotaGates[(int)((uint)HashCode.Combine(userId, bucket) % (uint)QuotaGates.Length)];
 
     private static SemaphoreSlim LeaderboardViewGate(Guid userId)
         => LeaderboardViewGates[(int)((uint)userId.GetHashCode() % (uint)LeaderboardViewGates.Length)];
@@ -268,41 +264,50 @@ internal static class SolutionsApiCommonService
         return new QuotaView(normalized, capacity, capacity, 0, DateTimeOffset.UtcNow, true, true);
     }
 
+    // Every ordinary quota writer (including assignment submission, compiler,
+    // refunds and refill-on-read) must lock the same durable row. A local
+    // SemaphoreSlim cannot protect shared YSQL balances across API replicas.
+    private static async Task<UserQuotaBucket> LockQuotaRowAsync(SolutionsDbContext db,
+        Guid userId, string bucket, int capacity, CancellationToken ct)
+    {
+        var row = await db.UserQuotaBuckets
+            .FromSqlInterpolated($"SELECT * FROM \"UserQuotaBuckets\" WHERE \"UserId\" = {userId} AND \"BucketType\" = {bucket} FOR UPDATE")
+            .AsNoTracking().SingleOrDefaultAsync(ct);
+        if (row is null)
+        {
+            var now = DateTimeOffset.UtcNow;
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO "UserQuotaBuckets" ("Id", "UserId", "BucketType", "Tokens", "LastRefillAtUtc", "CreatedAtUtc", "UpdatedAtUtc")
+                VALUES ({Guid.NewGuid()}, {userId}, {bucket}, {capacity}, {now}, {now}, {now})
+                ON CONFLICT ("UserId", "BucketType") DO NOTHING
+                """, ct);
+            row = await db.UserQuotaBuckets
+                .FromSqlInterpolated($"SELECT * FROM \"UserQuotaBuckets\" WHERE \"UserId\" = {userId} AND \"BucketType\" = {bucket} FOR UPDATE")
+                .AsNoTracking().SingleAsync(ct);
+        }
+        // A caller may already have read the bucket in this DbContext.
+        var tracked = db.UserQuotaBuckets.Local.FirstOrDefault(x => x.Id == row.Id);
+        if (tracked is not null)
+        {
+            var entry = db.Entry(tracked);
+            entry.CurrentValues.SetValues(row);
+            entry.OriginalValues.SetValues(row);
+            entry.State = EntityState.Unchanged;
+            return tracked;
+        }
+        db.UserQuotaBuckets.Attach(row);
+        return row;
+    }
+
     internal static async Task<QuotaView> StatusFor(SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval, CancellationToken ct = default)
     {
         var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
-        var gate = QuotaGate(userId, normalized);
-        await gate.WaitAsync(ct);
-        try
-        {
-            var now = DateTimeOffset.UtcNow;
-            var row = await db.UserQuotaBuckets.FirstOrDefaultAsync(x => x.UserId == userId && x.BucketType == normalized, ct);
-            if (row == null)
-            {
-                row = new UserQuotaBucket
-                {
-                    UserId = userId,
-                    BucketType = normalized,
-                    Tokens = capacity,
-                    LastRefillAtUtc = now,
-                    CreatedAtUtc = now,
-                    UpdatedAtUtc = now
-                };
-                db.UserQuotaBuckets.Add(row);
-                await db.SaveChangesAsync(ct);
-            }
-
-            if (ApplyQuotaRefill(row, capacity, interval, now))
-            {
-                await db.SaveChangesAsync(ct);
-            }
-
-            return BuildQuotaView(row, normalized, capacity, interval, now);
-        }
-        finally
-        {
-            gate.Release();
-        }
+        await using var tx = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(ct) : null;
+        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
+        var now = DateTimeOffset.UtcNow;
+        if (ApplyQuotaRefill(row, capacity, interval, now)) await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
+        return BuildQuotaView(row, normalized, capacity, interval, now);
     }
 
     internal static async Task<QuotaMutationResult> ConsumeLeaderboardViewQuotaAsync(
@@ -379,108 +384,92 @@ internal static class SolutionsApiCommonService
         }
     }
 
+    private static QuotaMutationResult DebitQuota(UserQuotaBucket row, string bucket,
+        int capacity, TimeSpan interval, int amount, DateTimeOffset now)
+    {
+        ApplyQuotaRefill(row, capacity, interval, now);
+        var consumed = row.Tokens >= amount;
+        if (consumed)
+        {
+            if (row.Tokens >= capacity) row.LastRefillAtUtc = now;
+            row.Tokens -= amount;
+        }
+        row.UpdatedAtUtc = now;
+        return new QuotaMutationResult(consumed, BuildQuotaView(row, bucket, capacity, interval, now));
+    }
+
     internal static async Task<QuotaMutationResult> ConsumeQuotaAsync(
-        SolutionsDbContext db,
-        Guid userId,
-        string bucket,
-        int capacity,
-        TimeSpan interval,
-        int amount = 1,
-        CancellationToken ct = default)
+        SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval,
+        int amount = 1, CancellationToken ct = default)
     {
         var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
         amount = System.Math.Clamp(amount, 1, capacity);
-        var gate = QuotaGate(userId, normalized);
-        await gate.WaitAsync(ct);
-        try
-        {
-            var now = DateTimeOffset.UtcNow;
-            var row = await db.UserQuotaBuckets.FirstOrDefaultAsync(x => x.UserId == userId && x.BucketType == normalized, ct);
-            if (row == null)
-            {
-                row = new UserQuotaBucket
-                {
-                    UserId = userId,
-                    BucketType = normalized,
-                    Tokens = capacity,
-                    LastRefillAtUtc = now,
-                    CreatedAtUtc = now,
-                    UpdatedAtUtc = now
-                };
-                db.UserQuotaBuckets.Add(row);
-            }
-            else
-            {
-                ApplyQuotaRefill(row, capacity, interval, now);
-            }
-
-            if (row.Tokens < amount)
-            {
-                row.UpdatedAtUtc = now;
-                await db.SaveChangesAsync(ct);
-                return new QuotaMutationResult(false, BuildQuotaView(row, normalized, capacity, interval, now));
-            }
-
-            var wasFull = row.Tokens >= capacity;
-            row.Tokens -= amount;
-            if (wasFull)
-            {
-                row.LastRefillAtUtc = now;
-            }
-            row.UpdatedAtUtc = now;
-            await db.SaveChangesAsync(ct);
-            return new QuotaMutationResult(true, BuildQuotaView(row, normalized, capacity, interval, now));
-        }
-        finally
-        {
-            gate.Release();
-        }
+        await using var tx = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(ct) : null;
+        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
+        var result = DebitQuota(row, normalized, capacity, interval, amount, DateTimeOffset.UtcNow);
+        await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
+        return result;
     }
 
     internal static async Task<QuotaView> RefundQuotaAsync(
-        SolutionsDbContext db,
-        Guid userId,
-        string bucket,
-        int capacity,
-        TimeSpan interval,
-        int amount = 1,
-        CancellationToken ct = default)
+        SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval,
+        int amount = 1, CancellationToken ct = default)
     {
         var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
         amount = System.Math.Clamp(amount, 1, capacity);
-        var gate = QuotaGate(userId, normalized);
-        await gate.WaitAsync(ct);
-        try
-        {
-            var now = DateTimeOffset.UtcNow;
-            var row = await db.UserQuotaBuckets.FirstOrDefaultAsync(x => x.UserId == userId && x.BucketType == normalized, ct);
-            if (row == null)
-            {
-                row = new UserQuotaBucket
-                {
-                    UserId = userId,
-                    BucketType = normalized,
-                    Tokens = capacity,
-                    LastRefillAtUtc = now,
-                    CreatedAtUtc = now,
-                    UpdatedAtUtc = now
-                };
-                db.UserQuotaBuckets.Add(row);
-            }
-            else
-            {
-                ApplyQuotaRefill(row, capacity, interval, now);
-                row.Tokens = System.Math.Min(capacity, row.Tokens + amount);
-                row.UpdatedAtUtc = now;
-            }
+        await using var tx = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(ct) : null;
+        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
+        var now = DateTimeOffset.UtcNow;
+        ApplyQuotaRefill(row, capacity, interval, now);
+        row.Tokens = System.Math.Min(capacity, row.Tokens + amount);
+        row.UpdatedAtUtc = now;
+        await db.SaveChangesAsync(ct);
+        if (tx is not null) await tx.CommitAsync(ct);
+        return BuildQuotaView(row, normalized, capacity, interval, now);
+    }
 
-            await db.SaveChangesAsync(ct);
-            return BuildQuotaView(row, normalized, capacity, interval, now);
-        }
-        finally
+    // One session ID = one admission. Debit, history and the admin outbox are
+    // committed together, before Execution may send user code to a runner.
+    internal static async Task<(bool Accepted, bool Conflict, QuotaView? Quota)> RecordCompilerLaunchAsync(
+        SolutionsDbContext db, IConfiguration cfg, Guid sessionId, Guid userId,
+        string language, string code, bool unlimited, CancellationToken ct)
+    {
+        var policy = QuotaPolicy(cfg, "tasks");
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var row = unlimited ? null : await LockQuotaRowAsync(db, userId, "tasks", policy.Capacity, ct);
+        var now = DateTimeOffset.UtcNow;
+        var existing = await db.Submissions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == sessionId, ct);
+        if (existing is not null)
         {
-            gate.Release();
+            if (!existing.IsCompilerLaunch() || existing.UserId != userId || existing.Language != language || existing.Code != code)
+                return (false, true, null);
+            if (row is not null && ApplyQuotaRefill(row, policy.Capacity, policy.Interval, now))
+                await db.SaveChangesAsync(ct);
+            var current = row is null ? UnlimitedQuotaView("tasks", policy.Capacity)
+                : BuildQuotaView(row, "tasks", policy.Capacity, policy.Interval, now);
+            await tx.CommitAsync(ct);
+            return (true, false, current);
         }
+
+        var quota = row is null ? new QuotaMutationResult(true, UnlimitedQuotaView("tasks", policy.Capacity))
+            : DebitQuota(row, "tasks", policy.Capacity, policy.Interval, 1, now);
+        if (quota.consumed)
+        {
+            db.Submissions.Add(new SolutionSubmission
+            {
+                Id = sessionId, UserId = userId, AssignmentId = Guid.Empty,
+                ExecutionTarget = SolutionSubmission.CompilerExecutionTarget,
+                Status = SolutionSubmission.CompilerLaunchStatus,
+                Language = language, CreatedAt = now,
+                // Keep the exact launched source, just like a code solution.
+                // No stdin, output or grading data in launch history.
+                Code = code, Score = 0
+            });
+        }
+        await db.SaveChangesAsync(ct);
+        await tx.CommitAsync(ct);
+        return (quota.consumed, false, quota.quota);
     }
 
     internal static void WriteQuotaHeaders(HttpResponse response, QuotaView quota)

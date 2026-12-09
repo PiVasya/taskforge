@@ -27,6 +27,7 @@ internal static partial class SolutionsApiEndpoints
         MapCodeSolutionsEndpoints(app);
         MapSqlSolutionsEndpoints(app);
         MapInternalEndpoints(app);
+        MapCompilerLaunchInternalEndpoints(app);
         MapTaskAttemptOwnershipEndpoints(app);
         MapAgentInvestigationInternalEndpoints(app);
         MapAccountIntelligenceInternalEndpoints(app);

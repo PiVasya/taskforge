@@ -83,7 +83,7 @@ export default function useAdminSolutionLiveFeed(assignmentId = null) {
         upsert({
           ...event, key,
           userLabel: String(userId).slice(0, 8),
-          assignmentTitle: assignmentTitle(null, event.assignmentId),
+          assignmentTitle: event.kind === 'compiler' ? 'Запуск компилятора' : assignmentTitle(null, event.assignmentId),
         });
 
         // A later notification for the same solution supersedes older status
@@ -112,7 +112,7 @@ export default function useAdminSolutionLiveFeed(assignmentId = null) {
               user: loadedUser,
               userLabel: userLabel(loadedUser, userId),
               detail,
-              assignmentTitle: assignmentTitle(detail, event.assignmentId),
+              assignmentTitle: event.kind === 'compiler' ? 'Запуск компилятора' : assignmentTitle(detail, event.assignmentId),
               status: detail?.status || detail?.verdict || event.status || null,
               score: detail?.score ?? detail?.scorePercent ?? detail?.similarityPercent ?? event.score ?? null,
             });

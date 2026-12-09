@@ -20,7 +20,10 @@ any future import of their metadata must also have a deliberate object policy.
 The Fedora lab uses SeaweedFS 4.56 (mini, a single local PVC, authenticated S3),
 with independent `s3-credentials.env`, S3-only service and data-plane checks.
 The legacy storage service is not a dependency, and no existing host resources
-are cleaned up. RF3/multi-region remains a separate future deployment design.
+are cleaned up. The existing three-site Helm RF3 universe has its own adoption workflow in
+`infrastructure/k8s/taskforge-yugabyte/distributed/`. Never run the RF1
+installer against it. Its scope is existing database configuration and auth,
+not legacy production migration or automatic remote application deployment.
 
 ## Data ownership
 

@@ -98,6 +98,7 @@ internal static partial class SolutionsApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Решение не найдено.", code = "SOLUTION_NOT_FOUND" });
             }
 
+            if (sub.IsCompilerLaunch()) return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "COMPILER_LAUNCH_NOT_GRADED" });
             if (sub.SqlSpecVersionId.HasValue) return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "SQL_VERDICT_REQUIRES_BINDING" });
             var previous = sub.Status;
             var incomingVerdict = CleanVerdict(request.Verdict);
@@ -306,7 +307,7 @@ internal static partial class SolutionsApiEndpoints
             // every submission in the date range. Large historical judge
             // results can be many megabytes each.
             var codeRows = await db.Submissions.AsNoTracking()
-                .Where(x => x.CreatedAt >= from && x.CreatedAt <= to)
+                .Where(x => x.AssignmentId != Guid.Empty && x.CreatedAt >= from && x.CreatedAt <= to)
                 .Select(x => new { x.AssignmentId, x.UserId, x.Language, x.Status,
                     x.Score, x.CreatedAt })
                 .ToListAsync(ct);
@@ -468,7 +469,7 @@ internal static partial class SolutionsApiEndpoints
                 .CountAsync(x => x.UserId == userId
                     && ((x.Language == "sql" || x.Language == "SQL" || x.Language == "Sql") || x.SqlSpecVersionId != null || x.SqlEngineProfileId != null), ct);
             var codeSolutions = await db.Submissions.AsNoTracking()
-                .CountAsync(x => x.UserId == userId
+                .CountAsync(x => x.UserId == userId && x.AssignmentId != Guid.Empty
                     && (x.Language != "sql" && x.Language != "SQL" && x.Language != "Sql") && x.SqlSpecVersionId == null && x.SqlEngineProfileId == null, ct);
             var imageSolutions = await db.ImageSolutions.AsNoTracking()
                 .CountAsync(x => x.UserId == userId, ct);

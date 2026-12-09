@@ -4,6 +4,7 @@ set -Eeuo pipefail
 # Fail closed if this kubeconfig points outside the dedicated LOCAL K3s.
 THIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 "$THIS/guard-local-context.sh"
+"$THIS/guard-rf1-db.sh"
 # Actual YSQL write + independent read, safely isolated from TaskForge business tables.
 NS="taskforge-k3s-lab-db"
 POD=taskforge-k3s-lab-yb-yb-tserver-0

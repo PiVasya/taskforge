@@ -17,6 +17,12 @@ python3 "$SOURCE/scripts/ci/check-database-table-ownership.py" || {
   exit 2
 }
 THIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+DB_MODE="${TASKFORGE_DB_MODE:-rf1}"
+case "$DB_MODE" in
+  rf1) "$THIS/guard-rf1-db.sh" ;;
+  distributed-existing) python3 "$THIS/../distributed/manage.py" check-local ;;
+  *) echo 'BLOCKED: unknown TASKFORGE_DB_MODE' >&2; exit 2 ;;
+esac
 # Resolve the current broker before changing its Pod template. Preserve its
 # existing quorum-node name/PVC; an unavailable legacy identity fails closed.
 TASKFORGE_RABBITMQ_NODENAME="$(python3 "$THIS/prepare-rabbitmq-identity.py")"
@@ -66,9 +72,11 @@ fi
 # Check the actual CRI cache, not the earlier Docker/import success message.
 python3 "$THIS/check-image-cache.py" --storage --inventory "$RENDER/inventory.json"
 # Never silently apply manifests from stale directories.
-"$THIS/install-db.sh"
-"$THIS/create-databases.sh"
-"$THIS/smoke-write.sh"
+if [[ "$DB_MODE" == rf1 ]]; then
+  "$THIS/install-db.sh"
+  "$THIS/create-databases.sh"
+  "$THIS/smoke-write.sh"
+fi
 "$THIS/init-secrets.sh"
 if [[ "$PROFILE" == all-api ]]; then
   python3 "$THIS/init-execution-keys.py"
@@ -92,7 +100,11 @@ done
 "$THIS/verify-storage.sh" direct
 # Image GC can run during DB/infra startup. Check again before deleting any Jobs.
 python3 "$THIS/check-image-cache.py" --storage --inventory "$RENDER/inventory.json"
-echo 'Applying one-shot EF migrations (isolated local YSQL; existing data preserved).'
+# For a shared database, migrations must be performed once by the designated
+# site/operator, not independently by every app deployment. The existing Job
+# workflow is available only after an explicit coordination acknowledgment.
+if [[ "$DB_MODE" == rf1 || "${TASKFORGE_DISTRIBUTED_MIGRATIONS_ACK:-}" == single-coordinator ]]; then
+echo 'Applying one-shot EF migrations (existing data preserved).'
 # Job pod templates are immutable. Recreate only COMPLETED sandbox migration Jobs
 # on re-deploy so a new local image runs its latest EF migrations.
 for db in identity education tasks solutions execution ai support minecraft files notifications observability; do
@@ -137,6 +149,9 @@ PYDB
   done
   echo "PASS: migration Job $job completed"
 done
+else
+  echo 'Shared YSQL: skipping migration Jobs; schema must already match this release.'
+fi
 python3 "$THIS/check-image-cache.py" --storage --inventory "$RENDER/inventory.json"
 kubectl -n taskforge-k3s-lab apply -f "$RENDER/03-apis.json.yaml"
 kubectl -n taskforge-k3s-lab apply -f "$RENDER/04-web.json.yaml"
@@ -194,5 +209,4 @@ echo
 printf '%s\n' 'K3s starter deployed. In a new terminal run:' \
   '  kubectl -n taskforge-k3s-lab port-forward --address 127.0.0.1 svc/local-gateway 18080:8080' \
   'Open http://127.0.0.1:18080' \
-  'DB check: kubectl -n taskforge-k3s-lab-db exec taskforge-k3s-lab-yb-yb-tserver-0 -- ysqlsh -h 127.0.0.1 -p 5433 -U yugabyte -d taskforge_k3s_tasks -c '\''SELECT count(*) FROM "Assignments";'\''' \
-  'This single-node RF1 environment is NOT production or fault-tolerant.'
+  "Database mode: $DB_MODE"

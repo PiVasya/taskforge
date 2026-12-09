@@ -27,7 +27,7 @@ internal static partial class SolutionsApiEndpoints
         {
             var uid = CurrentUserId(http, cfg);
             if (uid == null) return Unauthorized();
-            var q = db.Submissions.AsNoTracking().Where(x => x.UserId == uid.Value && x.SqlSpecVersionId == null);
+            var q = db.Submissions.AsNoTracking().Where(x => x.UserId == uid.Value && x.AssignmentId != Guid.Empty && x.SqlSpecVersionId == null);
             if (assignmentId.HasValue) q = q.Where(x => x.AssignmentId == assignmentId.Value);
             if (days.HasValue && days.Value > 0)
             {
@@ -43,7 +43,7 @@ internal static partial class SolutionsApiEndpoints
         {
             var uid = CurrentUserId(http, cfg);
             if (uid == null) return Unauthorized();
-            var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.SqlSpecVersionId == null, ct);
+            var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.AssignmentId != Guid.Empty && x.SqlSpecVersionId == null, ct);
             if (row == null) return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Решение не найдено.", code = "SOLUTION_NOT_FOUND" });
             if (row.UserId != uid.Value) return Microsoft.AspNetCore.Http.Results.Json(new { message = "Нет доступа к этому решению.", code = "SOLUTION_FORBIDDEN" }, statusCode: 403);
             var metadata = await LoadAssignmentMetadataAsync(new[] { row.AssignmentId }, cfg, httpFactory, ct);

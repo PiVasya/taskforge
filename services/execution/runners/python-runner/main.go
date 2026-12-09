@@ -173,6 +173,8 @@ type commandResult struct {
 	Stderr        string
 	TimedOut      bool
 	OutputLimited bool
+	Signal        syscall.Signal
+	CPUTimeMs     int64
 }
 
 type preparedProgram struct {
@@ -409,7 +411,10 @@ func runCommandWithEnvContext(parent context.Context, name string, args []string
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, name, args...)
+	if ctx.Err() != nil {
+		return commandResult{ExitCode: 124, Stderr: "Time limit exceeded", TimedOut: true}
+	}
+	cmd := exec.Command(name, args...)
 	cmd.Dir = cwd
 	cmd.Env = append(runnerChildEnvironment(), extraEnv...)
 	cmd.Stdin = strings.NewReader(input)
@@ -440,7 +445,7 @@ func runCommandWithEnvContext(parent context.Context, name string, args []string
 	case waitErr = <-done:
 	case <-outputLimit:
 		if cmd.Process != nil {
-			log.Printf("[TFJUDGE PROCESS TERMINATION] reason=output_limit pid=%d elapsed_ms=%d stdout_bytes=%d stderr_bytes=%d", cmd.Process.Pid, time.Since(processStarted).Milliseconds(), stdout.buf.Len(), stderr.buf.Len())
+			log.Printf("[TFJUDGE PROCESS TERMINATION] reason=output_limit pid=%d elapsed_ms=%d", cmd.Process.Pid, time.Since(processStarted).Milliseconds())
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Process.Kill()
 		}
@@ -470,7 +475,19 @@ func runCommandWithEnvContext(parent context.Context, name string, args []string
 		}
 	}
 
-	return commandResult{ExitCode: exitCode, Stdout: stdout.String(), Stderr: sanitizeRunnerText(stderr.String())}
+	if stdout.exceeded || stderr.exceeded {
+		return commandResult{ExitCode: 125, Stdout: stdout.String(), Stderr: "Output limit exceeded", OutputLimited: true}
+	}
+	var signal syscall.Signal
+	var cpuTimeMs int64
+	if state := cmd.ProcessState; state != nil {
+		cpuTimeMs = (state.UserTime() + state.SystemTime()).Milliseconds()
+		if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			signal = status.Signal()
+			exitCode = 128 + int(signal)
+		}
+	}
+	return commandResult{ExitCode: exitCode, Stdout: stdout.String(), Stderr: sanitizeRunnerText(stderr.String()), Signal: signal, CPUTimeMs: cpuTimeMs}
 }
 
 func javaHeapMb(memMb int) int {
@@ -509,7 +526,7 @@ func compileTimedOutResult(command commandResult) *processResult {
 		return nil
 	}
 	return &processResult{
-		Status: "time_limit", ExitCode: 124,
+		Status: "compile_time_limit", ExitCode: 124,
 		Stderr: "Compilation time limit exceeded",
 	}
 }
@@ -655,15 +672,62 @@ func executeProgramContext(parent context.Context, kind string, p *preparedProgr
 	}
 	extraEnv = append(extraEnv, p.Env...)
 	res := runCommandWithEnvContext(parent, p.Cmd, p.Args, p.Cwd, input, time.Duration(timeMs)*time.Millisecond, extraEnv)
-	status := "ok"
-	if res.OutputLimited {
-		status = "output_limit"
-	} else if res.TimedOut || res.ExitCode == 124 {
-		status = "time_limit"
-	} else if res.ExitCode != 0 {
-		status = "runtime_error"
+	cpuSeconds := (timeMs+999)/1000 + 2
+	for _, entry := range extraEnv {
+		if value, found := strings.CutPrefix(entry, "TASKFORGE_LIMIT_CPU_SECONDS="); found {
+			if parsed, err := strconv.Atoi(value); err == nil && parsed > 0 {
+				cpuSeconds = parsed
+			}
+		}
+	}
+	status, diagnostic := programTermination(res, cpuSeconds, parent.Err() == context.DeadlineExceeded)
+	if diagnostic != "" {
+		if res.Stderr != "" {
+			res.Stderr += "\n"
+		}
+		res.Stderr += diagnostic
 	}
 	return processResult{Status: status, ExitCode: res.ExitCode, Stdout: res.Stdout, Stderr: friendlyRunnerError(res.Stderr), CompileStderr: nil}
+}
+
+// A student's numeric exit code (including 124 or 137) is not a timeout.
+// Only the runner's deadline or kernel wait status can establish the cause.
+func programTermination(res commandResult, cpuSeconds int, batchExpired bool) (string, string) {
+	if res.OutputLimited {
+		return "output_limit", ""
+	}
+	if res.TimedOut {
+		if batchExpired {
+			return "batch_time_limit", "Batch time limit exceeded"
+		}
+		return "time_limit", ""
+	}
+	if res.Signal == syscall.SIGXCPU || (res.Signal == syscall.SIGKILL && res.CPUTimeMs >= int64(cpuSeconds)*1000-100) {
+		return "cpu_limit", "CPU time limit exceeded"
+	}
+	switch res.Signal {
+	case syscall.SIGSEGV:
+		return "runtime_error", "Segmentation fault (SIGSEGV)"
+	case syscall.SIGFPE:
+		return "runtime_error", "Arithmetic fault (SIGFPE)"
+	case syscall.SIGABRT:
+		return "runtime_error", "Program aborted (SIGABRT)"
+	case syscall.SIGILL:
+		return "runtime_error", "Illegal instruction (SIGILL)"
+	case syscall.SIGXFSZ:
+		return "runtime_error", "File size limit exceeded (SIGXFSZ)"
+	case syscall.SIGSYS:
+		return "runtime_error", "Disallowed system call (SIGSYS)"
+	case syscall.SIGKILL:
+		return "runtime_error", "Process killed (SIGKILL); cause unknown"
+	case 0:
+		if res.ExitCode == 0 {
+			return "ok", ""
+		}
+		return "runtime_error", fmt.Sprintf("Program exited with code %d", res.ExitCode)
+	default:
+		return "runtime_error", fmt.Sprintf("Process terminated by signal %d", res.Signal)
+	}
 }
 
 func sendJSON(w http.ResponseWriter, status int, v any) {
@@ -869,12 +933,12 @@ func main() {
 				given := strValue(t.Input)
 				expected := strValue(t.ExpectedOutput)
 				if batchContext.Err() != nil {
-					results = append(results, scrubHiddenResult(testResult{Input: previewCaseTextWithLimit(given, previewLimit), ExpectedOutput: previewCaseTextWithLimit(expected, previewLimit), ActualOutput: "", Passed: false, Status: "time_limit", ExitCode: 124, Stderr: "Batch time limit exceeded", CompileStderr: nil, Hidden: t.IsHidden}))
+					results = append(results, scrubHiddenResult(testResult{Input: previewCaseTextWithLimit(given, previewLimit), ExpectedOutput: previewCaseTextWithLimit(expected, previewLimit), ActualOutput: "", Passed: false, Status: "batch_time_limit", ExitCode: 124, Stderr: "Batch time limit exceeded", CompileStderr: nil, Hidden: t.IsHidden}))
 					break
 				}
 				caseStarted := time.Now()
 				run := executeProgramContext(batchContext, kind, program, given, timeMs)
-				passed := run.ExitCode == 0 && normalizeOutputForComparison(run.Stdout) == normalizeOutputForComparison(expected)
+				passed := run.Status == "ok" && run.ExitCode == 0 && normalizeOutputForComparison(run.Stdout) == normalizeOutputForComparison(expected)
 				results = append(results, scrubHiddenResult(testResult{Input: previewCaseTextWithLimit(given, previewLimit), ExpectedOutput: previewCaseTextWithLimit(expected, previewLimit), ActualOutput: previewCaseTextWithLimit(run.Stdout, previewLimit), Passed: passed, Status: run.Status, ExitCode: run.ExitCode, Stderr: previewCaseTextWithLimit(run.Stderr, previewLimit), CompileStderr: run.CompileStderr, Hidden: t.IsHidden}))
 				log.Printf("[TFJUDGE CASE END] runner=%s test_index=%d status=%s exit_code=%d duration_ms=%d stdout_bytes=%d stderr_bytes=%d passed=%t", kind, testIndex, run.Status, run.ExitCode, time.Since(caseStarted).Milliseconds(), len(run.Stdout), len(run.Stderr), passed)
 				if batchContext.Err() != nil {

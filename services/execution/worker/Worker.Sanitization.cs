@@ -152,7 +152,36 @@ public sealed partial class Worker
     private static bool IsTimeLimitStatus(string? status)
         => string.Equals(status, "time_limit", StringComparison.OrdinalIgnoreCase)
             || string.Equals(status, "time_limit_exceeded", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(status, "TimeLimitExceeded", StringComparison.OrdinalIgnoreCase);
+            || string.Equals(status, "TimeLimitExceeded", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "cpu_limit", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "compile_time_limit", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, "batch_time_limit", StringComparison.OrdinalIgnoreCase);
+
+    // The safe top-level reason survives removal of hidden test payloads by
+    // Solutions. Never derive it from user stdout/stderr or hidden input.
+    internal static string TimeLimitMessage(JsonElement? root, JsonElement? results)
+    {
+        var statuses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(JsonElement item)
+        {
+            if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("status", out var status))
+                statuses.Add(status.ToString());
+        }
+        if (root.HasValue) Add(root.Value);
+        if (results.HasValue && results.Value.ValueKind == JsonValueKind.Array)
+            foreach (var item in results.Value.EnumerateArray()) Add(item);
+        if (statuses.Contains("compile_time_limit")) return "Превышен лимит времени компиляции.";
+        if (statuses.Contains("cpu_limit")) return "Программа превысила лимит процессорного времени.";
+        if (statuses.Contains("time_limit") || statuses.Contains("time_limit_exceeded") || statuses.Contains("TimeLimitExceeded"))
+            return "Программа не завершилась за отведённое время выполнения теста. Проверьте циклы и ожидание ввода.";
+        if (statuses.Contains("batch_time_limit")) return "Превышен общий лимит времени проверки тестов.";
+        return "Программа превысила лимит времени выполнения.";
+    }
+
+    internal static bool IsRuntimeErrorResult(JsonElement item)
+        => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("status", out var status)
+            && (string.Equals(status.ToString(), "runtime_error", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status.ToString(), "RuntimeError", StringComparison.OrdinalIgnoreCase));
 
     internal static bool IsOutputLimitResult(JsonElement item)
     {
@@ -173,7 +202,7 @@ public sealed partial class Worker
     internal static bool IsCompileErrorRoot(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object) return false;
-        if (IsTimeLimitRoot(root)) return false;
+        if (IsTimeLimitRoot(root) || IsRuntimeErrorResult(root) || IsOutputLimitResult(root)) return false;
         if (root.TryGetProperty("status", out var status))
         {
             var value = status.ToString();

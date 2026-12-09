@@ -159,7 +159,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
                 catch (OperationCanceledException)
                 {
                     await SendAsync(new { type = "output", stream = "stderr", data = "Компиляция превысила лимит времени.\r\n" }, stoppingToken);
-                    await SendAsync(new { type = "exit", exitCode = 124, reason = "compile_time_limit", durationMs = 0 }, stoppingToken);
+                    await SendAsync(new { type = "exit", exitCode = 124, reason = "compile_time_limit", durationMs = 0, compileLimitMs = (int)CompilationTimeout.TotalMilliseconds }, stoppingToken);
                     return;
                 }
             }
@@ -246,7 +246,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
             return;
         }
         var preload = Environment.GetEnvironmentVariable("TASKFORGE_SANDBOX_PRELOAD") ?? "/app/libtaskforge_sandbox.so";
-        if (!File.Exists(preload))
+        if (!File.Exists(preload) || !File.Exists(ProcessTermination.SupervisorPath))
         {
             await sendAsync(new { type = "error", message = "Защищённая среда C# временно недоступна." }, stoppingToken);
             return;
@@ -257,7 +257,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
         var requestedMs = start.TimeLimitMs <= 0 ? (int)MaximumRuntime.TotalMilliseconds : start.TimeLimitMs;
         var runtimeMs = Math.Clamp(requestedMs, 1000, (int)MaximumRuntime.TotalMilliseconds);
         var memoryMb = Math.Clamp(start.MemoryLimitMb <= 0 ? 256 : start.MemoryLimitMb, 64, 512);
-        var cpuSeconds = Math.Max(2, (runtimeMs + 999) / 1000 + 2);
+        const int cpuSeconds = 5; // CPU time, independent of the interactive wall-clock timeout.
         var heapBytes = Math.Clamp((long)memoryMb * 1024 * 1024 * 3 / 4, 32L * 1024 * 1024, 384L * 1024 * 1024);
 
         var exports = new Dictionary<string, string>
@@ -273,7 +273,6 @@ public sealed class InteractiveConsoleServer : BackgroundService
             ["TASKFORGE_LIMIT_CPU_SECONDS"] = cpuSeconds.ToString(CultureInfo.InvariantCulture),
             ["TASKFORGE_LIMIT_FSIZE_MB"] = "16",
             ["TASKFORGE_LIMIT_NOFILE"] = "128",
-            ["LD_PRELOAD"] = preload,
             ["DOTNET_EnableDiagnostics"] = "0",
             ["DOTNET_EnableDiagnostics_IPC"] = "0",
             ["DOTNET_EnableDiagnostics_Debugger"] = "0",
@@ -287,7 +286,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
 
         var parts = new List<string> { $"stty cols {columns} rows {rows}" };
         parts.AddRange(exports.Select(pair => $"export {pair.Key}={ShellQuote(pair.Value)}"));
-        var command = $"dotnet {ShellQuote(entryAssembly)} --interactive-exec {ShellQuote(assemblyPath)}";
+        var command = $"{ShellQuote(ProcessTermination.SupervisorPath)} {ShellQuote(preload)} dotnet {ShellQuote(entryAssembly)} --interactive-exec {ShellQuote(assemblyPath)}";
         if (!string.IsNullOrWhiteSpace(pdbPath)) command += " " + ShellQuote(pdbPath);
         parts.Add("exec " + command);
 
@@ -323,9 +322,20 @@ public sealed class InteractiveConsoleServer : BackgroundService
         var outputBytes = 0L;
         var outputLimit = false;
         var outputLock = new object();
-        void StopProcess()
+        var stopLock = new object();
+        string? stopReason = null;
+        void StopProcess(string reason)
         {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch { }
+            lock (stopLock)
+            {
+                try
+                {
+                    if (stopReason is not null || process.HasExited) return;
+                    process.Kill(entireProcessTree: true);
+                    stopReason = reason;
+                }
+                catch { }
+            }
         }
 
         async Task CopyOutputAsync(Stream source, string streamName, CancellationToken token)
@@ -340,7 +350,6 @@ public sealed class InteractiveConsoleServer : BackgroundService
                     var read = await source.ReadAsync(buffer, token);
                     if (read <= 0) break;
                     var sendCount = read;
-                    var announceOutputLimit = false;
                     var limitReached = false;
                     lock (outputLock)
                     {
@@ -351,7 +360,6 @@ public sealed class InteractiveConsoleServer : BackgroundService
                         if (outputBytes >= MaxOutputBytes && !outputLimit)
                         {
                             outputLimit = true;
-                            announceOutputLimit = true;
                         }
                         limitReached = outputLimit;
                     }
@@ -365,14 +373,14 @@ public sealed class InteractiveConsoleServer : BackgroundService
                     }
                     if (limitReached)
                     {
-                        if (announceOutputLimit)
-                        {
-                            await sendAsync(new { type = "output", stream = "system", data = "\r\n[TaskForge] Вывод остановлен: превышено ограничение 2 МБ.\r\n" }, token);
-                        }
-                        StopProcess();
+                        StopProcess("output_limit");
                         break;
                     }
                 }
+            }
+            catch when (!token.IsCancellationRequested)
+            {
+                StopProcess("disconnected");
             }
             finally
             {
@@ -391,7 +399,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
         }
 
         using var runtimeCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        runtimeCts.CancelAfter(TimeSpan.FromMilliseconds(runtimeMs + 3000));
+        runtimeCts.CancelAfter(TimeSpan.FromMilliseconds(runtimeMs));
         var stdoutTask = CopyOutputAsync(process.StandardOutput.BaseStream, "stdout", runtimeCts.Token);
         var stderrTask = CopyOutputAsync(process.StandardError.BaseStream, "stderr", runtimeCts.Token);
         var inputTask = Task.Run(async () =>
@@ -402,7 +410,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
                 var line = await reader.ReadLineAsync(runtimeCts.Token);
                 if (line is null || line.Length > MaxMessageChars)
                 {
-                    StopProcess();
+                    StopProcess(line is null ? "disconnected" : "input_limit");
                     break;
                 }
                 InteractiveMessage? message;
@@ -415,8 +423,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
                         inputBytes += Encoding.UTF8.GetByteCount(message.Data ?? string.Empty);
                         if (inputBytes > MaxInputBytes)
                         {
-                            await sendAsync(new { type = "output", stream = "system", data = "\r\n[TaskForge] Ввод остановлен: превышено ограничение 1 МБ.\r\n" }, runtimeCts.Token);
-                            StopProcess();
+                            StopProcess("input_limit");
                             return;
                         }
                         await process.StandardInput.WriteAsync((message.Data ?? string.Empty).AsMemory(), runtimeCts.Token);
@@ -427,7 +434,7 @@ public sealed class InteractiveConsoleServer : BackgroundService
                         await process.StandardInput.FlushAsync(runtimeCts.Token);
                         break;
                     case "stop":
-                        StopProcess();
+                        StopProcess("stopped");
                         return;
                 }
             }
@@ -439,27 +446,33 @@ public sealed class InteractiveConsoleServer : BackgroundService
         }
         catch (OperationCanceledException)
         {
-            StopProcess();
+            StopProcess(stoppingToken.IsCancellationRequested ? "disconnected" : "time_limit");
+            try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2)); } catch { }
         }
+        var durationMs = startedAt.ElapsedMilliseconds;
         try { await Task.WhenAll(stdoutTask, stderrTask); } catch { }
         runtimeCts.Cancel();
         try { await inputTask; } catch { }
 
-        var exitCode = 0;
-        try { exitCode = process.HasExited ? process.ExitCode : 1; } catch { exitCode = 1; }
-        var reason = exitCode == 0 ? "completed" : "runtime_error";
-        if (outputLimit)
+        var rawCode = -1;
+        try { if (process.HasExited) rawCode = process.ExitCode; } catch { }
+        var (reason, exitCode) = ProcessTermination.Decode(rawCode);
+        lock (stopLock)
+        {
+            if (stopReason is not null && reason == "killed")
+            {
+                reason = stopReason;
+                exitCode = reason switch { "time_limit" => 124, "output_limit" => 125, _ => 137 };
+            }
+        }
+        // A fast exit after emitting the entire limit is still an output-limit event.
+        if (outputLimit && (reason is "completed" or "runtime_error"))
         {
             reason = "output_limit";
             exitCode = 125;
         }
-        else if (startedAt.ElapsedMilliseconds >= runtimeMs || !process.HasExited)
-        {
-            reason = "time_limit";
-            exitCode = 124;
-            await sendAsync(new { type = "output", stream = "system", data = "\r\n[TaskForge] Процесс завершён по тайм-ауту.\r\n" }, stoppingToken);
-        }
-        await sendAsync(new { type = "exit", exitCode, reason, durationMs = startedAt.ElapsedMilliseconds }, stoppingToken);
+        await sendAsync(new { type = "exit", exitCode, reason, durationMs,
+            cpuLimitMs = cpuSeconds * 1000, timeLimitMs = runtimeMs }, stoppingToken);
     }
 
     private static void CopyEnvironment(ProcessStartInfo startInfo, string name)

@@ -49,6 +49,7 @@ _ = app.Services.GetRequiredService<PolicyAttestationVerifier>();
 app.UseTaskForgeDebugRequestLogging("csharp-runner");
 app.MapGet("/health", () => Results.Ok(new { status = "ok", service = "csharp-runner" }));
 app.MapGet("/ready", (PolicyAttestationVerifier _) => File.Exists(Environment.GetEnvironmentVariable("TASKFORGE_SANDBOX_PRELOAD") ?? "/app/libtaskforge_sandbox.so")
+    && File.Exists(ProcessTermination.SupervisorPath)
     ? Results.Ok(new { status = "ready" })
     : Results.StatusCode(StatusCodes.Status503ServiceUnavailable));
 app.MapControllers();

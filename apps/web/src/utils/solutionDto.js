@@ -1,4 +1,5 @@
 const STATUS_LABELS = {
+  compilerlaunched: 'Запуск зарегистрирован',
   preparing: 'Готовится',
   queued: 'В очереди',
   running: 'Проверяется',
@@ -228,6 +229,7 @@ export function formatDateTime(value) {
 
 
 export function getAssignmentId(solution) {
+  if (solution?.kind === 'compiler') return '';
   const value = firstPresent(
     solution?.assignmentId,
     solution?.AssignmentId,

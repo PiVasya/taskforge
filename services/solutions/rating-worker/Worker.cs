@@ -163,7 +163,7 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration configuration,
         await using (var cmd = new NpgsqlCommand("""
             SELECT DISTINCT "UserId"
             FROM "SolutionSubmissions"
-            WHERE "UserId" IS NOT NULL
+            WHERE "UserId" IS NOT NULL AND "AssignmentId" <> '00000000-0000-0000-0000-000000000000'
             UNION
             SELECT DISTINCT "UserId" FROM "UserImageTaskSolutions"
             UNION

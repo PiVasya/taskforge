@@ -1,0 +1,12 @@
+{
+  "universeUuid": "REPLACE_WITH_VERIFIED_UNIVERSE_UUID",
+  "chartVersion": "2026.1.2",
+  "clusterDomain": "cluster.local",
+  "sites": [
+    {"id": "pc", "nodeName": "fedora", "namespace": "taskforge-k3s-lab-db", "release": "tf-k3s-lab-yb", "prefix": "taskforge-k3s-lab-yb", "appNamespace": "taskforge-k3s-lab", "zone": "rack1", "vpnIp": "10.80.0.4", "podCidr": "10.42.0.0/16", "serviceCidr": "10.43.0.0/16", "dnsIp": "10.43.0.10"},
+    {"id": "site-b", "nodeName": "taskforge-91", "namespace": "taskforge-yb-91", "release": "tf-yb-91", "prefix": "tf-yb-91", "appNamespace": "taskforge-k3s-lab", "zone": "rack91", "vpnIp": "10.80.0.1", "podCidr": "10.44.0.0/16", "serviceCidr": "10.45.0.0/16", "dnsIp": "10.45.0.10"},
+    {"id": "site-c", "nodeName": "taskforge-176", "namespace": "taskforge-yb-176", "release": "tf-yb-176", "prefix": "tf-yb-176", "appNamespace": "taskforge-k3s-lab", "zone": "rack176", "vpnIp": "10.80.0.2", "podCidr": "10.46.0.0/16", "serviceCidr": "10.47.0.0/16", "dnsIp": "10.47.0.10"}
+  ],
+  "cloud": "cloud1",
+  "region": "datacenter1"
+}

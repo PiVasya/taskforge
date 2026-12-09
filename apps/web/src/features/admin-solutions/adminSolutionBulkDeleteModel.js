@@ -1,5 +1,5 @@
 export const BULK_DELETE_TABS = Object.freeze({
-  code: { label: 'решения по коду', query: 'code-history' },
+  code: { label: 'решения по коду и запуски компилятора', query: 'code-history' },
   sql: { label: 'SQL-решения', query: 'sql-history' },
   tests: { label: 'завершённые попытки тестов', query: 'tests' },
   images: { label: 'решения по картинкам', query: 'images' },

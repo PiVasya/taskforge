@@ -11,6 +11,12 @@ BASE="${HOME}/.config/taskforge-k3s-lab"
 FILE="$BASE/credentials.env" # ~/.config/taskforge-k3s-lab/credentials.env
 THIS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [[ $# == 0 || ( $# == 1 && "$1" == --check-only ) ]] || { echo 'Usage: init-secrets.sh [--check-only]' >&2; exit 2; }
+DB_MODE="${TASKFORGE_DB_MODE:-rf1}"
+case "$DB_MODE" in
+  rf1) "$THIS/guard-rf1-db.sh" ;;
+  distributed-existing) python3 "$THIS/../distributed/manage.py" check-local ;;
+  *) echo 'BLOCKED: unknown TASKFORGE_DB_MODE' >&2; exit 2 ;;
+esac
 python3 "$THIS/check-local-credentials.py" "$FILE"
 if [[ "${1:-}" == --check-only ]]; then exit 0; fi
 mkdir -p "$BASE"
@@ -77,6 +83,10 @@ CFG
 printf 'S3_ACCESS_KEY=%s\nS3_SECRET_KEY=%s\nS3_ADMIN_PASSWORD=%s\n' "$S3_ACCESS" "$S3_SECRET" "$S3_ADMIN" > "$TMP/s3.env"
 kubectl -n taskforge-k3s-lab create secret generic taskforge-s3-secrets --from-env-file="$TMP/s3.env" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 kubectl -n taskforge-k3s-lab create secret generic taskforge-app-secrets --from-env-file="$TMP/app.env" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+if [[ "$DB_MODE" == distributed-existing ]]; then
+  echo 'Shared YSQL: existing authenticated taskforge-db-connections preserved.'
+  exit 0
+fi
 # No authentication/TLS in the SINGLE-NODE Yugabyte lab. The password below is
 # deliberately dummy (YSQL's auth is disabled), not a production credential.
 DBS=(identity education tasks solutions execution ai support minecraft files notifications observability)
