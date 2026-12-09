@@ -5,6 +5,10 @@ import sys
 
 ROOT=Path(__file__).resolve().parents[2]
 REQUIRED=(
+    'devops/cluster/tf',
+    'devops/cluster/tf.py',
+    'tools/k3s/cluster/generate.mjs',
+    'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py',
     'infrastructure/k8s/taskforge-yugabyte/local/run-local.sh',
     'tools/k3s/local/generate.mjs',
     'infrastructure/k8s/taskforge-yugabyte/db/create-databases.sql',
@@ -43,7 +47,7 @@ def check():
         print('Uploading or copying a ZIP over a branch does not delete old Git-tracked files.',file=sys.stderr)
         print('Remove the obsolete tracked files from the Git repository before running CI.',file=sys.stderr)
         return 1
-    print('PASS: branch has complete K3s source and NO legacy CT, LLM worker, or production deployment paths')
+    print('PASS: single-cluster deployment and lab source; NO legacy CT, LLM worker, or production deployment paths')
     return 0
 
 if __name__=='__main__':

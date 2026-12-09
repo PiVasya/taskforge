@@ -58,8 +58,12 @@ def check():
     assert 'needs.changes.outputs.tooling_changed' in text
     gate = (ROOT / 'scripts/tests/repository-k3s.sh').read_text(encoding='utf-8')
     for check_name in ('test-yugabyte-smoke', 'test-k3s-image-impact', 'test-k3s-docker-context',
-                       'test-fedora-installer', 'test-retire-language-workloads'):
+                       'test-fedora-installer', 'test-retire-language-workloads', 'test-single-cluster-yugabyte'):
         assert check_name in gate, f'Missing tooling safety regression: {check_name}'
+    assert 'tools/k3s/cluster/cluster.test.mjs' in gate, 'Unified-cluster resources must be tested'
+    assert 'unittest discover -s devops/cluster/tests' in gate, 'Single-cluster lifecycle safety tests must run'
+    assert "tooling_prefixes=('devops/'," in text, 'Deploy tooling changes must trigger the regression gate'
+    assert 'name: Upload deployment tools for taskforge-deploy' in text, 'Missing standalone deploy tools artifact'
     assert 'python3 scripts/ci/check-ef-migrations.py --targets all' in text, 'All DbContext migrations must be covered'
     assert 'dotnet_matrix: ${{ steps.impact.outputs.dotnet_matrix }}' in text, 'Affected .NET jobs must follow the image matrix'
     assert 'matrix: ${{ fromJson(needs.changes.outputs.matrix) }}' in text, 'Build only affected OCI images'

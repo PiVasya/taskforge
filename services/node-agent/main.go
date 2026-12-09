@@ -98,7 +98,7 @@ func run() error {
 	// Use the canonical service DNS name and its trusted CA, never skip TLS
 	// verification, follow redirects, or pick an HTTP proxy from the environment.
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	a := &agent{nodeID: nodeID, nodeName: nodeName, namespace: namespace, dbNamespace: dbNamespace, kube: &kubeClient{base: "https://kubernetes.default.svc", client: client, token: func() (string, error) {
+	a := &agent{nodeID: nodeID, nodeName: nodeName, namespace: namespace, dbNamespace: dbNamespace, singleCluster: os.Getenv("SINGLE_CLUSTER") == "true", kube: &kubeClient{base: "https://kubernetes.default.svc", client: client, token: func() (string, error) {
 		b, e := os.ReadFile(tokenDir + "token")
 		return strings.TrimSpace(string(b)), e
 	}}}

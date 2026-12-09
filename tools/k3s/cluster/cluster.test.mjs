@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import {buildClusterManifests,writeClusterFiles,workloadName} from './generate.mjs';
+import {DATABASE_SERVICES} from '../manifest.mjs';
+import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX} from '../local/generate.mjs';
+
+const images=Object.fromEntries(localImageNames('all-api').map(name=>[name,`${LOCAL_IMAGE_PREFIX}/${name}:${'a'.repeat(40)}`]));
+function config(){return {schemaVersion:1,clusterId:'11111111-2222-3333-4444-555555555555',clusterName:'taskforge',namespace:'taskforge-v2',dbNamespace:'taskforge-v2-db',releaseId:'r-test',clusterDomain:'cluster.local',
+ publicUrl:'https://stage.taskforge.example',storageNode:'node-a',apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
+ sqlImages:{postgres:`postgres@sha256:${'b'.repeat(64)}`,mysql:`mysql@sha256:${'c'.repeat(64)}`},
+ nodes:[{name:'node-a',roles:{server:true,fullApi:true,compute:true,database:true}},
+ {name:'node-b',roles:{server:true,fullApi:true,compute:true,database:true},computeReplicas:{'cpp-runner':4}},
+ {name:'node-c',roles:{server:true,fullApi:false,compute:true,database:true}}]};}
+const all=f=>[...f.infra,...f.jobs,...f.apps,...f.web];
+const pod=o=>o.spec?.template?.spec;
+const onlyNode=o=>pod(o).affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchFields[0].values;
+
+test('all APIs and public site run as a full group on every full-api node',()=>{
+ const m=buildClusterManifests(config(),images);
+ const api=m.apps.filter(o=>o.kind==='DaemonSet'&&!o.metadata.name.startsWith('taskforge-node-agent'));
+ assert.deepEqual(new Set(api.map(o=>o.metadata.name)),new Set(DATABASE_SERVICES.map(s=>s.name)));
+ for(const o of [...api,...m.web.filter(o=>o.kind==='DaemonSet')]){
+  assert.deepEqual(pod(o).nodeSelector,{'taskforge.io/member':'true','taskforge.io/full-api':'true','taskforge.io/cluster-id':config().clusterId});
+  assert.equal(o.spec.updateStrategy.rollingUpdate.maxSurge,0);
+  assert.equal(o.spec.replicas,undefined);
+ }
+ assert.equal(m.web.filter(o=>o.kind==='DaemonSet').length,2);
+ assert.equal(m.jobs.length,11);
+ assert.ok(m.jobs.every(o=>o.metadata.name.endsWith('-r-test')));
+});
+test('compute-only nodes join the same queues and headless pool; slot ownership is per physical node',()=>{
+ const m=buildClusterManifests(config(),images);
+ const computes=m.apps.filter(o=>o.kind==='Deployment'&&o.metadata.labels?.['taskforge.io/component']);
+ assert.equal(computes.length,3*EXECUTION_IMAGES.length);
+ for(const n of config().nodes)for(const base of EXECUTION_IMAGES){
+  const d=computes.find(o=>o.metadata.name===workloadName(base,n.name));
+  assert.ok(d);assert.deepEqual(onlyNode(d),[n.name]);
+  assert.equal(d.spec.template.metadata.labels.app,base);
+  assert.equal(d.spec.selector.matchLabels['taskforge.io/node'],n.name);
+ }
+ const cpp=computes.find(o=>o.metadata.name==='cpp-runner--node-b');assert.equal(cpp.spec.replicas,4);
+ const pool=m.apps.find(o=>o.kind==='Service'&&o.metadata.name==='cpp-runner-pool');
+ assert.equal(pool.spec.clusterIP,'None');assert.deepEqual(pool.spec.selector,{app:'cpp-runner'});
+ for(const o of computes.filter(o=>o.metadata.name.startsWith('execution-worker--'))){
+  assert.equal(pod(o).containers[0].env.find(e=>e.name==='RabbitMq__Host').value,'rabbitmq');
+  assert.equal(pod(o).containers[0].env.find(e=>e.name==='Services__ExecutionApi').value,'http://execution-api:8080');
+ }
+ assert.equal(all(m).filter(o=>o.kind==='Namespace').length,1);
+ assert.ok(all(m).every(o=>!o.metadata.namespace||['taskforge-v2','taskforge-v2-db'].includes(o.metadata.namespace)));
+});
+test('node agents have one physical owner and can mutate only that nodes compute inventory',()=>{
+ const c=config(),m=buildClusterManifests(c,images);
+ for(const n of c.nodes){
+  const name=workloadName('taskforge-node-agent',n.name);
+  const d=m.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name===name);
+  assert.deepEqual(onlyNode(d),[n.name]);
+  assert.equal(pod(d).serviceAccountName,name);
+  assert.equal(pod(d).containers[0].env.find(e=>e.name==='NODE_ID').value,n.name);
+  const role=m.infra.find(o=>o.kind==='Role'&&o.metadata.name===name&&o.metadata.namespace===c.namespace);
+  const writes=role.rules.filter(r=>r.verbs.includes('patch'));
+  assert.equal(writes.length,1);
+  assert.deepEqual(new Set(writes[0].resourceNames),new Set(EXECUTION_IMAGES.map(base=>workloadName(base,n.name))));
+  assert.ok(!role.rules.some(r=>r.resources.some(x=>['secrets','pods/exec','nodes'].includes(x))));
+  assert.equal(pod(d).volumes.find(v=>v.name==='agent-credentials').projected.sources[0].secret.name,name);
+ }
+});
+test('single cluster retains isolated runner security and does not give runtimes broker or Kubernetes credentials',()=>{
+ const m=buildClusterManifests(config(),images);
+ for(const d of m.apps.filter(o=>o.kind==='Deployment'&&o.spec.template.metadata.labels['taskforge.io/execution-isolated']==='true')){
+  const p=pod(d),c=p.containers[0];
+  assert.equal(p.automountServiceAccountToken,false);assert.equal(c.securityContext.readOnlyRootFilesystem,true);
+  assert.equal(c.securityContext.allowPrivilegeEscalation,false);assert.deepEqual(c.securityContext.capabilities.drop,['ALL']);
+  assert.ok(!JSON.stringify(p).includes('taskforge-app-secrets'));
+  assert.ok(!JSON.stringify(p).includes('taskforge-db-connections'));
+  assert.ok(!JSON.stringify(p).includes('kube-api-access'));
+  if(d.metadata.name.includes('runner'))assert.ok(p.volumes.some(v=>v.secret?.secretName==='taskforge-code-analyzer-public'));
+ }
+ const deny=m.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='execution-runtime-isolation');
+ assert.deepEqual(deny.spec.egress,[]);
+ assert.equal(deny.spec.ingress[1].ports[0].port,9090);
+ assert.equal(deny.spec.ingress[1].from[0].podSelector.matchLabels.app,'execution-api');
+});
+test('all nodes pull exact release images, including init containers; gateway DNS and checksum are rebased',()=>{
+ const c=config();c.clusterDomain='internal.example';
+ const m=buildClusterManifests(c,images);
+ for(const o of all(m).filter(pod))for(const image of [...pod(o).containers,...(pod(o).initContainers||[])]){
+  assert.equal(image.imagePullPolicy,'IfNotPresent');
+  if(image.image.startsWith('ghcr.io/'))assert.ok(Object.values(images).includes(image.image));
+ }
+ const gateway=m.web.find(o=>o.kind==='ConfigMap').data['site.conf'];
+ assert.ok(gateway.includes('identity-api.taskforge-v2.svc.internal.example'));
+ assert.ok(!gateway.includes('taskforge-k3s-lab'));
+ const app=m.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config');
+ assert.equal(app.data.S3__PublicEndpoint,c.publicUrl);assert.equal(app.data.Cluster__Namespace,c.namespace);
+ for(const d of m.infra.filter(o=>['redis','rabbitmq','seaweedfs'].includes(o.metadata.name)&&o.kind==='Deployment')){
+  assert.deepEqual(onlyNode(d),['node-a']);assert.ok(pod(d).volumes.some(v=>v.persistentVolumeClaim));
+ }
+});
+test('optional ingress accepts traffic only through a local full-api gateway; default stays private',()=>{
+ const c=config();assert.ok(!all(buildClusterManifests(c,images)).some(o=>o.kind==='Service'&&o.spec.type==='NodePort'));
+ c.gatewayNodePort=30080;const m=buildClusterManifests(c,images);
+ const s=m.web.find(o=>o.kind==='Service'&&o.metadata.name==='local-gateway');
+ assert.equal(s.spec.externalTrafficPolicy,'Local');assert.equal(s.spec.ports[0].nodePort,30080);
+});
+test('rejects partial releases, mutable refs, missing full-api or compute pools and legacy namespace reuse',()=>{
+ const c=config();
+ const missing={...images};delete missing['cpp-runner'];assert.throws(()=>buildClusterManifests(c,missing),/inventory/);
+ assert.throws(()=>buildClusterManifests(c,{...images,'cpp-runner':`${LOCAL_IMAGE_PREFIX}/cpp-runner:latest`}),/immutable/);
+ assert.throws(()=>buildClusterManifests(c,{...images,'cpp-runner':`${LOCAL_IMAGE_PREFIX}/cpp-runner-evil:${'a'.repeat(40)}`}),/immutable/);
+ for(const role of ['fullApi','compute']){
+  const invalid=config();invalid.nodes.forEach(n=>{n.roles[role]=false;delete n.computeReplicas;});
+  assert.throws(()=>buildClusterManifests(invalid,images));
+ }
+ assert.throws(()=>buildClusterManifests({...c,namespace:'taskforge-k3s-lab'},images),/overwrite/);
+ assert.throws(()=>buildClusterManifests({...c,publicUrl:'http://example.com'},images),/HTTPS/);
+ assert.throws(()=>buildClusterManifests({...c,sqlImages:{postgres:'postgres:latest'}},images),/digests/);
+});
+test('rendered resources are deterministic and cannot silently overwrite a reviewed bundle',()=>{
+ const dir=mkdtempSync(path.join(tmpdir(),'tf-cluster-'));
+ try{
+  writeClusterFiles(config(),images,path.join(dir,'one'));writeClusterFiles(config(),images,path.join(dir,'two'));
+  for(const name of ['01-infra.json.yaml','02-migrations.json.yaml','03-apis.json.yaml','04-web.json.yaml','inventory.json'])
+   assert.equal(readFileSync(path.join(dir,'one',name),'utf8'),readFileSync(path.join(dir,'two',name),'utf8'));
+  assert.throws(()=>writeClusterFiles(config(),images,path.join(dir,'one')),/nonempty/);
+  const inv=JSON.parse(readFileSync(path.join(dir,'one','inventory.json'),'utf8'));
+  assert.equal(inv.profile,'single-cluster');assert.ok(inv.limitations[0].includes('not highly available'));
+ }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('public HTTPS and loopback HTTP preserve the configured origin for cookies, CSRF and signed S3 paths',()=>{
+ for(const publicUrl of ['https://stage.taskforge.example','http://127.0.0.1:18080']){
+  const c={...config(),publicUrl};const m=buildClusterManifests(c,images);
+  const source=m.web.find(o=>o.kind==='ConfigMap').data['site.conf'];
+  const expected=new URL(publicUrl),scheme=expected.protocol.slice(0,-1);
+  assert.ok(source.includes(`default "${expected.host}";`));
+  assert.ok(source.includes(`proxy_set_header X-Forwarded-Proto ${scheme};`));
+  assert.ok(!source.includes('proxy_set_header X-Forwarded-Proto $scheme;'));
+  assert.ok(!source.includes('$http_x_forwarded_proto'));
+  assert.ok(source.includes('proxy_set_header CF-Connecting-IP "";'));
+  assert.ok(source.includes('proxy_set_header Forwarded "";'));
+  assert.ok(source.includes('location ^~ /taskforge-v2-files/'));
+ }
+});
+
+test('optional registry credentials are kubelet imagePullSecrets, never sandbox environment or mounted tokens',()=>{
+ const m=buildClusterManifests({...config(),imagePullSecret:'taskforge-ghcr-pull'},images);
+ for(const o of all(m).filter(pod)){
+  assert.deepEqual(pod(o).imagePullSecrets,[{name:'taskforge-ghcr-pull'}]);
+  assert.ok(!(pod(o).volumes||[]).some(v=>v.secret?.secretName==='taskforge-ghcr-pull'));
+  for(const c of [...pod(o).containers,...(pod(o).initContainers||[])]){
+   assert.ok(!(c.env||[]).some(e=>e.valueFrom?.secretKeyRef?.name==='taskforge-ghcr-pull'));
+   assert.ok(!(c.envFrom||[]).some(e=>e.secretRef?.name==='taskforge-ghcr-pull'));
+  }
+ }
+ assert.throws(()=>buildClusterManifests({...config(),imagePullSecret:'foreign/secret'},images),/imagePullSecret/);
+});

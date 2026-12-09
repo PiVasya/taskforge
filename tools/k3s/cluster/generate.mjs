@@ -1,0 +1,234 @@
+#!/usr/bin/env node
+// One Kubernetes API, namespace and service network. Reuse the reviewed runtime
+// templates so the single-cluster path does not fork sandbox/security settings.
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {isIP} from 'node:net';
+import {fileURLToPath} from 'node:url';
+import {DATABASE_SERVICES,toYaml} from '../manifest.mjs';
+import {buildLocalManifests,localImageNames,LOCAL_NAMESPACE,LOCAL_IMAGE_PREFIX,
+  LOCAL_IMAGE_TAG,EXECUTION_IMAGES,LANGUAGE_RUNNERS} from '../local/generate.mjs';
+
+const member='taskforge.io/member', owner='taskforge.io/node', workload='taskforge.io/workload';
+const apiNames=new Set(DATABASE_SERVICES.map(s=>s.name));
+const computeNames=new Set(EXECUTION_IMAGES);
+const interactive=new Set(LANGUAGE_RUNNERS.filter(name=>name!=='javascript-runner'));
+const clone=value=>structuredClone(value);
+const dns=value=>typeof value==='string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
+const assert=(ok,message)=>{if(!ok)throw new Error(message);};
+const immutable=image=>typeof image==='string' && /^ghcr\.io\/pivasya\/taskforge-k3s-lab\/[a-z0-9-]+(?::[a-f0-9]{40}|@sha256:[a-f0-9]{64})$/.test(image);
+
+export function workloadName(name,node){
+ const full=`${name}--${node}`;
+ return full.length<=63?full:`${name}--${createHash('sha256').update(node).digest('hex').slice(0,12)}`;
+}
+export function validateClusterOptions(c,images){
+ assert(c && c.schemaVersion===1 && !('sites' in c),'Expected single-cluster schemaVersion 1 (no per-site clusters)');
+ assert(dns(c.clusterName),'clusterName must be a DNS label');
+ assert(typeof c.clusterId==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(c.clusterId),'clusterId must be a UUID');
+ for(const field of ['namespace','dbNamespace'])assert(dns(c[field])&&c[field].length<=47,`${field} must be a DNS label up to 47 characters`);
+ assert(c.namespace!==c.dbNamespace,'Application and database namespaces must differ');
+ assert(c.namespace!=='taskforge-k3s-lab' && c.dbNamespace!=='taskforge-k3s-lab-db','The unified cluster must not overwrite the old lab namespaces');
+ assert(dns(c.releaseId)&&c.releaseId.length<=24,'releaseId must be a DNS label up to 24 characters');
+ assert(c.imagePullSecret===undefined||c.imagePullSecret===''||dns(c.imagePullSecret),'imagePullSecret must be an existing Secret DNS label');
+ assert(typeof c.clusterDomain==='string' && /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+$/.test(c.clusterDomain),'Invalid clusterDomain');
+ assert(Array.isArray(c.nodes)&&c.nodes.length>=1&&c.nodes.length<=100,'Expected a node inventory');
+ const names=new Set();
+ for(const n of c.nodes){
+  assert(dns(n.name)&&!names.has(n.name),'Node names must be distinct DNS labels');names.add(n.name);
+  assert(n.roles && ['server','fullApi','compute','database'].every(k=>typeof n.roles[k]==='boolean'),'Each node needs explicit boolean roles');
+  if(n.computeReplicas!==undefined){
+   assert(n.roles.compute && n.computeReplicas && !Array.isArray(n.computeReplicas),'computeReplicas requires a compute node');
+   for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=1&&count<=16,'Invalid per-node compute replicas');
+  }
+ }
+ assert(c.nodes.some(n=>n.roles.fullApi),'At least one full API node is required');
+ assert(c.nodes.some(n=>n.roles.compute),'At least one compute node is required');
+ assert(names.has(c.storageNode),'storageNode must exist in the inventory');
+ assert(Array.isArray(c.apiAccess)&&c.apiAccess.length>0&&c.apiAccess.length<=10,'Exact API service and endpoint addresses are required');
+ for(const a of c.apiAccess)assert(isIP(a.ip)!==0 && !['0.0.0.0','::'].includes(a.ip)&&Number.isInteger(a.port)&&a.port>0&&a.port<=65535,'Invalid API address');
+ let url;try{url=new URL(c.publicUrl);}catch{throw new Error('publicUrl must be an origin');}
+ assert(!url.username&&!url.password&&!url.search&&!url.hash&&url.pathname==='/'&&
+  (url.protocol==='https:' || (url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))),'publicUrl must be HTTPS (HTTP only for loopback)');
+ for(const name of ['postgres','mysql'])assert(new RegExp(`^(?:docker.io/library/)?${name}@sha256:[a-f0-9]{64}$`).test(c.sqlImages?.[name]||''),'Student SQL images must be immutable digests');
+ const expected=localImageNames('all-api');
+ assert(images&&typeof images==='object'&&!Array.isArray(images)&&JSON.stringify(Object.keys(images).sort())===JSON.stringify(expected),'Release image inventory must contain the complete application set');
+ for(const name of expected)assert(immutable(images[name])&&[`${LOCAL_IMAGE_PREFIX}/${name}:`,`${LOCAL_IMAGE_PREFIX}/${name}@`].some(prefix=>images[name].startsWith(prefix)),'Invalid immutable application image: '+name);
+}
+
+function rebase(value,c,key=''){
+ if(Array.isArray(value))return value.map(v=>rebase(v,c,key));
+ if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([k,v])=>[k,rebase(v,c,k)]));
+ if(typeof value!=='string'||key==='image')return value;
+ return value.replaceAll('taskforge-k3s-lab-db',c.dbNamespace).replaceAll(LOCAL_NAMESPACE,c.namespace)
+  .replaceAll('.svc.cluster.local',`.svc.${c.clusterDomain}`)
+  .replaceAll('taskforge-lab-observability',`${c.namespace}-observability`);
+}
+function pin(pod,node){
+ pod.nodeSelector={...(pod.nodeSelector||{}),[member]:'true'};
+ pod.affinity={...(pod.affinity||{}),nodeAffinity:{requiredDuringSchedulingIgnoredDuringExecution:{nodeSelectorTerms:[{
+  matchFields:[{key:'metadata.name',operator:'In',values:[node]}]
+ }]}}};
+}
+function podOf(object){return object.spec?.template?.spec;}
+function asDaemonSet(deployment){
+ const result=clone(deployment);
+ result.kind='DaemonSet';
+ delete result.spec.replicas;delete result.spec.strategy;
+ result.spec.updateStrategy={type:'RollingUpdate',rollingUpdate:{maxUnavailable:1,maxSurge:0}};
+ result.spec.template.spec.nodeSelector={...(result.spec.template.spec.nodeSelector||{}),[member]:'true','taskforge.io/full-api':'true'};
+ return result;
+}
+function namedCompute(deployment,node){
+ const d=clone(deployment),base=d.metadata.name;
+ d.metadata.name=workloadName(base,node.name);
+ d.metadata.labels={...(d.metadata.labels||{}),[owner]:node.name,'taskforge.io/component':base};
+ delete d.metadata.labels['taskforge.io/local-runtime'];
+ d.spec.selector.matchLabels={...d.spec.selector.matchLabels,[owner]:node.name};
+ d.spec.template.metadata.labels={...d.spec.template.metadata.labels,[owner]:node.name};
+ d.spec.replicas=node.computeReplicas?.[base]??(interactive.has(base)?2:1);
+ pin(d.spec.template.spec,node.name);
+ d.spec.template.spec.nodeSelector['taskforge.io/compute']='true';
+ return d;
+}
+
+function nodeAgent(objects,c){
+ const oldAgent=objects.apps.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='taskforge-node-agent');
+ assert(oldAgent,'Shared runtime templates must contain the node agent');
+ // The shared NetworkPolicies remain label-based and cover every local agent.
+ // Each physical node gets its own SA/Role and token projection, not credentials
+ // and mutating permissions for all other agents in the cluster.
+ objects.apps=objects.apps.filter(x=>x!==oldAgent);
+ objects.infra=objects.infra.filter(x=>!(x.kind!=='NetworkPolicy' &&
+  (x.metadata.name.includes('node-agent') || x.subjects?.some(s=>s.name==='taskforge-lab-node-agent'))));
+ const rbac='rbac.authorization.k8s.io/v1';
+ for(const node of c.nodes){
+  const name=workloadName('taskforge-node-agent',node.name);
+  const account=name,subject={kind:'ServiceAccount',name:account,namespace:c.namespace};
+  const role=(kind,roleName,namespace,rules)=>[
+   {apiVersion:rbac,kind,metadata:{name:roleName,...(namespace?{namespace}:{})},rules},
+   {apiVersion:rbac,kind:kind+'Binding',metadata:{name:roleName,...(namespace?{namespace}:{})},roleRef:{apiGroup:rbac.split('/')[0],kind,name:roleName},subjects:[subject]}
+  ];
+  const read=[{apiGroups:[''],resources:['pods'],verbs:['get','list']},
+   {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],verbs:['get','list']}];
+  const ownCompute=EXECUTION_IMAGES.map(base=>workloadName(base,node.name));
+  const controls=node.roles.compute?[{apiGroups:['apps'],resources:['deployments','deployments/scale'],resourceNames:ownCompute,verbs:['patch']}]:[];
+  objects.infra.push({apiVersion:'v1',kind:'ServiceAccount',metadata:{name:account,namespace:c.namespace},automountServiceAccountToken:false},
+   ...role('ClusterRole',`${c.namespace}-${name}`,null,[{apiGroups:[''],resources:['nodes'],resourceNames:[node.name],verbs:['get']}]),
+   ...role('Role',name,c.namespace,[...read,...controls]),...role('Role',name,c.dbNamespace,read));
+  const agent=clone(oldAgent);agent.metadata.name=name;agent.metadata.labels={[owner]:node.name};
+  agent.spec.selector.matchLabels[owner]=node.name;
+  agent.spec.template.metadata.labels[owner]=node.name;
+  const pod=podOf(agent);pod.serviceAccountName=account;pin(pod,node.name);
+  const container=pod.containers[0];
+  container.env=container.env.filter(e=>!['NODE_ID','CLUSTER_CONTROL_URLS','CLUSTER_TRAFFIC_PROBES','CLUSTER_AGENT_TOKEN_FILE'].includes(e.name));
+  container.env.push({name:'NODE_ID',value:node.name},{name:'SINGLE_CLUSTER',value:'true'},
+   {name:'CLUSTER_CONTROL_URLS',valueFrom:{configMapKeyRef:{name,key:'CLUSTER_CONTROL_URLS',optional:true}}},
+   {name:'CLUSTER_TRAFFIC_PROBES',valueFrom:{configMapKeyRef:{name,key:'CLUSTER_TRAFFIC_PROBES',optional:true}}},
+   {name:'CLUSTER_AGENT_TOKEN_FILE',value:'/var/run/secrets/taskforge-node-agent/agent-token'});
+  pod.volumes.find(v=>v.name==='agent-credentials').projected.sources[0].secret.name=name;
+  objects.apps.push(agent);
+ }
+}
+
+function configuredGateway(source, publicUrl){
+ const origin=new URL(publicUrl),https=origin.protocol==='https:',port=origin.port||(https?'443':'80');
+ // The public origin is operator configuration, never a request-supplied
+ // forwarding header. This works behind TLS termination and over loopback HTTP.
+ const map=(name,value)=>`map $host ${name} {\n  default "${value}";\n}`;
+ return source.replace('# One-node K3s direct HTTP edge. Never trust client-supplied forwarding headers.',
+   '# Single-cluster edge. Public origin comes from cluster.json, never forwarding headers.')
+  .replace(/map \$http_host \$tf_public_host \{[\s\S]*?\n\}/,map('$tf_public_host',origin.host))
+  .replace(/map \$scheme \$tf_default_port \{[\s\S]*?\n\}/,map('$tf_default_port',port))
+  .replace(/map \$http_host \$tf_public_port \{[\s\S]*?\n\}/,map('$tf_public_port',port))
+  .replace(/map \$scheme \$tf_forwarded_ssl \{[\s\S]*?\n\}/,map('$tf_forwarded_ssl',https?'on':'off'))
+  .replaceAll('proxy_set_header X-Forwarded-Proto $scheme;',`proxy_set_header X-Forwarded-Proto ${https?'https':'http'};`);
+}
+
+export function buildClusterManifests(config,imageMap){
+ validateClusterOptions(config,imageMap);
+ // The same builder supplies split RSA secrets, deny-egress student runtimes,
+ // immutable SQL profiles, fixed HTTP endpoints and normal Kubernetes Services.
+ const files=rebase(buildLocalManifests('all-api',config.apiAccess,config.sqlImages),config);
+ files.profile='single-cluster';
+ files.dbNames=DATABASE_SERVICES.map(service=>'taskforge_k3s_'+service.name.replace(/-api$/,''));
+ const ns=files.infra.find(x=>x.kind==='Namespace');ns.metadata.labels={'taskforge.io/use':'k3s-v2','taskforge.io/cluster':config.clusterName};
+ ns.metadata.annotations={'taskforge.io/cluster-id':config.clusterId};
+ const appConfig=files.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config');
+ Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'0',Cluster__Namespace:config.namespace,
+  KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,
+  S3__PublicEndpoint:config.publicUrl.replace(/\/$/,''),Jwt__Issuer:`TaskForge/${config.clusterName}`,Jwt__Audience:`TaskForge/${config.clusterName}`});
+ files.apps=files.apps.flatMap(obj=>{
+  if(obj.kind!=='Deployment')return [obj];
+  if(apiNames.has(obj.metadata.name))return [asDaemonSet(obj)];
+  if(computeNames.has(obj.metadata.name))return config.nodes.filter(n=>n.roles.compute).map(n=>namedCompute(obj,n));
+  // Rating projects one durable stream; its existing singleton semantics stay.
+  const item=clone(obj);pin(podOf(item),config.storageNode);return [item];
+ });
+ files.web=files.web.map(obj=>obj.kind==='Deployment'?asDaemonSet(obj):obj);
+ for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
+ const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
+ const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
+ const site=configuredGateway(gatewayConfig.data['site.conf'],config.publicUrl);
+ gatewayConfig.data['site.conf']=site;
+ gateway.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256']=createHash('sha256').update(site).digest('hex');
+ // Explicit ingress is opt-in. The default is reachable by port-forward only.
+ // If enabled, NodePort sends users only to the local full-API node's gateway.
+ if(config.gatewayNodePort!==undefined){
+  assert(Number.isInteger(config.gatewayNodePort)&&config.gatewayNodePort>=30000&&config.gatewayNodePort<=32767,'Invalid gatewayNodePort');
+  const service=files.web.find(x=>x.kind==='Service'&&x.metadata.name==='local-gateway');
+  service.spec.type='NodePort';service.spec.externalTrafficPolicy='Local';service.spec.ports[0].nodePort=config.gatewayNodePort;
+  files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'gateway-http-ingress',namespace:config.namespace},
+   spec:{podSelector:{matchLabels:{app:'local-gateway'}},policyTypes:['Ingress'],ingress:[{ports:[{protocol:'TCP',port:8080}]}]}});
+ }
+ nodeAgent(files,config);
+ // Observability must see DaemonSets and local Pods in the shared namespaces.
+ for(const r of files.infra.filter(r=>r.kind==='Role'&&r.metadata.name.endsWith('observability-read')))
+  for(const rule of r.rules)if(rule.apiGroups.includes('apps')&&!rule.resources.includes('daemonsets'))rule.resources.push('daemonsets');
+ for(const job of files.jobs){
+  job.metadata.name=job.metadata.name.replace(/-lab1$/,`-${config.releaseId}`);
+  job.spec.template.spec.nodeSelector={[member]:'true','taskforge.io/full-api':'true'};
+ }
+ for(const object of [...files.infra,...files.jobs,...files.apps,...files.web]){
+  object.metadata.labels={...(object.metadata.labels||{}),'taskforge.io/cluster':config.clusterName};
+  if(object.metadata.labels['taskforge.io/release'])object.metadata.labels['taskforge.io/release']=config.releaseId;
+  const pod=podOf(object);if(!pod)continue;
+  pod.nodeSelector={...(pod.nodeSelector||{}),'taskforge.io/cluster-id':config.clusterId};
+  if(config.imagePullSecret)pod.imagePullSecrets=[{name:config.imagePullSecret}];
+  object.spec.template.metadata.labels[workload]=object.metadata.name;
+  if(object.spec.template.metadata.labels['taskforge.io/release'])object.spec.template.metadata.labels['taskforge.io/release']=config.releaseId;
+  for(const container of [...pod.containers,...(pod.initContainers||[])]){
+   if(container.image.startsWith(`${LOCAL_IMAGE_PREFIX}/`)){
+    const name=container.image.slice(LOCAL_IMAGE_PREFIX.length+1,-(`:${LOCAL_IMAGE_TAG}`).length);
+    assert(imageMap[name],'Application image not in release map: '+name);container.image=imageMap[name];
+   }
+   container.imagePullPolicy='IfNotPresent';
+   for(const env of container.env||[])if(env.name==='TASKFORGE_DEBUG_LOGS')env.value='0';
+  }
+ }
+ return files;
+}
+
+export function writeClusterFiles(config,imageMap,outdir){
+ const files=buildClusterManifests(config,imageMap);
+ assert(!fs.existsSync(outdir)||fs.readdirSync(outdir).length===0,'Refusing to overwrite a nonempty output directory');
+ fs.mkdirSync(outdir,{recursive:true});
+ const stages={'01-infra.json.yaml':files.infra,'02-migrations.json.yaml':files.jobs,'03-apis.json.yaml':files.apps,'04-web.json.yaml':files.web};
+ for(const [name,objects] of Object.entries(stages))fs.writeFileSync(path.join(outdir,name),toYaml(objects));
+ const all=Object.values(stages).flat();
+ const inventory={schemaVersion:1,profile:files.profile,clusterName:config.clusterName,namespace:config.namespace,dbNamespace:config.dbNamespace,
+  releaseId:config.releaseId,databases:files.dbNames,images:[...new Set(all.flatMap(o=>podOf(o)?[...podOf(o).containers,...(podOf(o).initContainers||[])].map(c=>c.image):[]))].sort(),
+  resources:all.map(o=>({kind:o.kind,name:o.metadata.name,namespace:o.metadata.namespace||null})),
+  limitations:['Redis, RabbitMQ and SeaweedFS each have one persistent member pinned to storageNode. They are not highly available.'],
+  nodes:config.nodes.map(n=>({name:n.name,roles:n.roles}))};
+ fs.writeFileSync(path.join(outdir,'inventory.json'),JSON.stringify(inventory,null,2)+'\n');
+ return files;
+}
+if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
+ try{
+  const args=process.argv.slice(2);assert(args.length===3,'Usage: node tools/k3s/cluster/generate.mjs CONFIG IMAGE_MAP OUTPUT_EMPTY_DIR');
+  const files=writeClusterFiles(JSON.parse(fs.readFileSync(args[0],'utf8')),JSON.parse(fs.readFileSync(args[1],'utf8')),path.resolve(args[2]));
+  console.log(`SINGLE K3S CLUSTER: ${files.apps.filter(x=>x.kind==='DaemonSet').length} node-scoped DaemonSets, ${files.apps.filter(x=>x.kind==='Deployment').length} compute/background Deployments, one shared service network.`);
+ }catch(error){console.error(`ERROR: ${error.message}`);process.exitCode=2;}
+}

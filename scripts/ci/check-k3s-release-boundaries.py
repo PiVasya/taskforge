@@ -53,7 +53,7 @@ def inspect_profile(profile: str) -> None:
                     if kind == 'ClusterRole' else [
                     {'apiGroups': [''], 'resources': ['pods', 'events'], 'verbs': ['get', 'list']},
                     {'apiGroups': [''], 'resources': ['pods/log'], 'verbs': ['get']},
-                    {'apiGroups': ['apps'], 'resources': ['deployments', 'statefulsets'], 'verbs': ['get', 'list']}])
+                    {'apiGroups': ['apps'], 'resources': ['deployments', 'statefulsets', 'daemonsets'], 'verbs': ['get', 'list']}])
                 if name == LAB_NAMESPACE + '-node-agent-control':
                     read = {'apiGroups': ['apps'], 'resources': ['deployments', 'statefulsets'], 'verbs': ['get', 'list']}
                     compute = sorted(['execution-worker', 'sql-worker', 'code-analyzer', 'image-analyzer',

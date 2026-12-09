@@ -2,9 +2,11 @@
 
 ## Status of the implementation
 
-This is the first compute transport cutover, not a production multi-site release.
-The existing RabbitMQ is used; there is no NATS, extra VPN, global Kubernetes
-control plane, etcd election, paid Cloudflare balancing, or API proxy node.
+The deployment target is ONE K3s cluster with a shared control plane, Pod/Service
+network and DNS. `devops/cluster/tf` is the operator entrypoint. Existing RabbitMQ
+transports and isolated runtimes are reused across nodes. There is no NATS or
+second VPN. Kubernetes/etcd leadership is independent of the manually appointed
+application DNS controller. See `SINGLE_CLUSTER_RU.md` for the deployment contract.
 
 Implemented in this patch:
 
@@ -22,11 +24,11 @@ Implemented in this patch:
 The cluster-control patch adds an opt-in shared node registry, authenticated agent
 reports and a manually assigned DNS controller; see `CLUSTER_CONTROL.md`. The
 local agent enrollment and DNS writes require explicit configuration and are off
-by default. Cross-site deployment and failover remain unverified. Direct AMQP
+by default. Live multi-node recovery still requires deployment verification. Direct AMQP
 adapters for language runners and analyzers are not implemented. Interactive
-sessions now reserve an isolated Pod from the local headless runner Service;
-private cross-site discovery and interactive routing remain unverified. The
-existing code orchestrator calls site-local isolated runner/analyzer HTTP services; do not make
+sessions reserve an isolated Pod from one shared headless runner Service. In the
+unified cluster its ready endpoints span all compute nodes. The existing code
+orchestrator calls shared isolated runner/analyzer HTTP Services; do not make
 those untrusted processes AMQP clients or give them broker/internal/DB secrets.
 `RunnerHeartbeats` has no runtime reader/writer, but its EF model and table are
 retained in this patch. Remove with a separately generated EF migration, never by
@@ -134,18 +136,20 @@ reachable from Execution API Pods only. Existing Redis session tickets remain
 single-use and user-bound across API replicas. Ordinary HTTP Services remain
 available for the existing signed compile/batch/image paths.
 
-This provides concurrent isolated sessions within a K3s site. Two API replicas
-and DNS discovery on one site do not prove WAN routing or cross-site recovery.
+The unified generator exposes one headless pool across all compute nodes.
+Offline renderer tests do not prove WAN routing or cross-node session recovery.
 The real TCP tests exercise reservation, busy-to-free selection, independent
 release and signature enforcement; live simultaneous users in K3s remain a
 required deployment verification.
 
 ## Private networking and configuration
 
-One existing planned WireGuard full mesh; no additional overlay. Per-site K3s
-DNS resolves local APIs and local sandbox Services. Shared infrastructure uses
-private endpoints. Until private cross-site endpoints and multi-host API client
-failover are configured, this patch is a local-lab transport cutover only.
+One existing WireGuard network carries the cluster's CNI traffic. K3s uses one
+Pod CIDR, one Service CIDR and one CoreDNS domain. There are no independent site
+DNS forwarders or per-site queues in the target. Node ports and firewall rules
+must be checked over the existing VPN. Bootstrap does not replace host VPN or
+firewall configuration. Shared Redis/RabbitMQ/SeaweedFS currently have persistent
+single members pinned to the configured storage node; this is not infrastructure HA.
 
 .NET clients: `RabbitMq__Host`, `RabbitMq__Hosts` (comma-separated private DNS
 names, optional), `RabbitMq__Port`, `RabbitMq__VirtualHost`,
@@ -159,9 +163,10 @@ and expose neither AMQP nor management ports to the Internet.
 ## Node Agent: one `taskforge-node-agent` container per physical node
 
 The agent is the identity and control point of the **whole physical node**, not
-an API replica, worker, or scheduler. Deploy exactly one instance per site in
-independent K3s, with a stable operator-assigned `nodeId` (not a Pod UID). A future
-multi-machine site must use one instance per physical node, not one per API Pod.
+an API replica, worker, or scheduler. Deploy exactly one instance per physical Kubernetes node with a stable node name
+(not a Pod UID). The unified renderer gives each node its own pinned DaemonSet
+and ServiceAccount, keeping its write permissions limited to its own compute
+Deployments in the shared cluster.
 The local all-api lab deploys the agent. The intentionally incomplete core lab
 profile is not a production full-API node and does not deploy the agent. No
 Cloudflare credential is installed.
@@ -265,9 +270,10 @@ protection and manual handover.
 ### Local Agent implementation and operator contract
 
 `services/node-agent` is a small standalone Go module (standard library only),
-with its own image in the existing selective CI inventory. The all-api generator
-adds a single DaemonSet with `maxSurge: 0`; the installer builds/imports its image,
-rolls it out and checks readiness. The agent reads the local Kubernetes API
+with its own image in the existing selective CI inventory. The unified generator
+adds one pinned DaemonSet per physical node with separate RBAC and `maxSurge: 0`.
+The deployment command uses published images and waits for those DaemonSets.
+The RF1 development fixture retains its single DaemonSet. The agent reads the shared Kubernetes API
 using an explicitly projected, rotating ServiceAccount token and the cluster CA.
 It is not cluster-admin, has no DB credentials or host mounts, and cannot read
 Secrets through Kubernetes. Its scoped Deployment patch permission is trusted
@@ -282,8 +288,8 @@ resources, node readiness and Deployment/StatefulSet desired/ready counts from
 the application and optional database namespaces (`DB_NAMESPACE` may be empty
 on a compute-only site). `fullApiWorkloadsReady` checks the
 entire API group plus front/gateway, not just one microservice. This is NOT a
-traffic readiness signal or proof of DB/auth/storage availability. Actual CPU/RAM
-usage, cross-site reports and remote administration are later work.
+traffic readiness signal or proof of DB/auth/storage availability. Actual CPU/RAM usage needs a metrics integration. Node reports remain opt-in;
+central Kubernetes inventory and CLI deployment use the one cluster immediately.
 
 Use the existing dedicated local kubeconfig and guard. After `all-api` rollout:
 
@@ -309,8 +315,10 @@ HTTP 202 means the Kubernetes API accepted the mutation, not that rollout
 completed. A conflicting revision returns 409. Verify rollout and capacity before
 issuing another action. No DB, RabbitMQ, API group, systemd or host lifecycle
 mutations are exposed in this version. No automatic updates, no arbitrary shell,
-no generic patch input. The agent refuses control in a multi-node local K3s
-cluster: the present site-wide Deployments do not belong to one physical machine.
+no generic patch input. With `SINGLE_CLUSTER=true` the agent reads its own Node
+and node-filtered Pods, and requires compute workloads to match its node identity
+and required placement. The old lab mode keeps its single-node guard; changing
+the flag alone cannot authorize control of unpinned legacy Deployments.
 The agent is a container inside K3s; systemd/bootstrap still owns recovery if K3s
 itself is down. Full-API enable/disable, infrastructure changes and host upgrades
 need separate explicit lifecycle and drain contracts, not individual API toggles.

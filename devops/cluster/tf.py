@@ -1,0 +1,578 @@
+#!/usr/bin/env python3
+"""Operate one TaskForge Kubernetes cluster from one persistent configuration."""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+from config import CLUSTER_LABEL, OWNER, OWNER_LABEL, api_access, image_map, load, node_labels, release_id, require
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+DEFAULT = Path.home() / '.config/taskforge-cluster/cluster.json'
+GENERATOR = ROOT / 'tools/k3s/cluster/generate.mjs'
+DATABASE = ROOT / 'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py'
+STAGES = ('01-infra.json.yaml', '02-migrations.json.yaml', '03-apis.json.yaml', '04-web.json.yaml')
+
+
+def private_file(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
+            f'{path.name} must be a regular private file owned by the operator (0600)')
+
+
+def write_new(path, content):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as temp:
+        candidate = Path(temp.name)
+        try:
+            temp.write(content)
+            temp.flush()
+            os.fsync(temp.fileno())
+            os.link(candidate, path)  # Atomic no-clobber, even on concurrent init.
+        finally:
+            candidate.unlink()
+
+
+def json_new(path, value):
+    write_new(path, json.dumps(value, ensure_ascii=False, indent=2) + '\n')
+
+
+def environment(c):
+    # A cached local-lab export must not alter a single-cluster deployment.
+    env = {k: v for k, v in os.environ.items() if not k.startswith('TASKFORGE_')}
+    env['KUBECONFIG'] = c['kubeconfig']
+    return env
+
+
+class Kube:
+    def __init__(self, c):
+        self.c = c
+
+    def run(self, *args, data=None, timeout=60, silent=False, request_timeout='20s'):
+        # Never pass credentials as argv or let kubectl echo submitted secrets.
+        result = subprocess.run(['kubectl', '--kubeconfig', self.c['kubeconfig'], '--request-timeout=' + request_timeout,
+                                 *args], input=json.dumps(data) if data is not None else None,
+                                text=True, capture_output=True, timeout=timeout, env=environment(self.c))
+        if result.returncode:
+            if not silent and data is None:
+                print(result.stderr.strip(), file=sys.stderr)
+            raise ValueError('Kubernetes operation failed: ' + args[0])
+        return result.stdout.strip()
+
+    def get(self, kind, name=None, namespace=None):
+        args = [*(('-n', namespace) if namespace else ()), 'get', kind, *([name] if name else []), '-o', 'json']
+        if name:
+            args.append('--ignore-not-found')
+        output = self.run(*args, silent=kind.lower() == 'secret')
+        return json.loads(output) if output else None
+
+    def create(self, value):
+        return self.run('create', '-f', '-', data=value, silent=True)
+
+    def apply(self, value):
+        return self.run('apply', '-f', '-', data=value, timeout=120, request_timeout='60s')
+
+
+def owned(c, resource):
+    metadata = resource.get('metadata', {})
+    return metadata.get('annotations', {}).get(CLUSTER_LABEL) == c['clusterId']
+
+
+def namespace(c, name):
+    return {'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': {'name': name,
+            'labels': {OWNER_LABEL: OWNER}, 'annotations': {CLUSTER_LABEL: c['clusterId']}}}
+
+
+def verify_nodes(c, nodes):
+    actual = {n['metadata']['name']: n for n in nodes['items']}
+    expected = {n['name']: n for n in c['nodes']}
+    require(set(actual) == set(expected), 'Kubernetes node inventory differs from this one-cluster configuration')
+    for name, spec in expected.items():
+        node = actual[name]
+        labels = node['metadata'].get('labels', {})
+        require(labels.get(CLUSTER_LABEL) == c['clusterId'], 'Node belongs to a different or unregistered cluster: ' + name)
+        require(spec['vpnAddress'] in {a['address'] for a in node['status'].get('addresses', []) if a['type'] == 'InternalIP'},
+                'VPN InternalIP mismatch: ' + name)
+        is_server = 'node-role.kubernetes.io/control-plane' in labels or 'node-role.kubernetes.io/master' in labels
+        require(is_server == spec['roles']['server'], 'Control-plane membership differs: ' + name)
+    return actual
+
+
+def guard(c, state, kube, initialize=False, allow_unbound=False):
+    private_file(Path(c['kubeconfig']))
+    context = json.loads(kube.run('config', 'view', '--minify', '-o', 'json'))
+    clusters = context.get('clusters', [])
+    require(len(clusters) == 1, 'Expected exactly one selected Kubernetes cluster')
+    connection = clusters[0]['cluster']
+    require(connection.get('server', '').rstrip('/') == c['apiEndpoint'].rstrip('/'), 'kubeconfig API endpoint differs from cluster.json')
+    require(not connection.get('insecure-skip-tls-verify'), 'Kubernetes TLS verification must remain enabled')
+    nodes = verify_nodes(c, kube.get('nodes'))
+    system = kube.get('namespace', 'kube-system')
+    binding = {'clusterId': c['clusterId'], 'kubeSystemUid': system['metadata']['uid']}
+    saved = state / 'cluster-binding.json'
+    binding_exists = saved.exists()
+    if binding_exists:
+        private_file(saved)
+        require(json.loads(saved.read_text()) == binding, 'Kubernetes cluster UID changed; refusing the new target')
+    else:
+        require(initialize or allow_unbound, 'No saved cluster binding; bootstrap the configured nodes before tf up')
+        # Bootstrap stamped each node; old independent clusters cannot satisfy
+        # the complete inventory, private node IP, and clusterId checks above.
+    for ns in (c['namespace'], c['dbNamespace']):
+        existing = kube.get('namespace', ns)
+        if existing:
+            require(owned(c, existing) and existing['metadata'].get('labels', {}).get(OWNER_LABEL) == OWNER,
+                    'Refusing to adopt an existing namespace: ' + ns)
+    if not binding_exists and initialize:
+        json_new(saved, binding)
+    if initialize:
+        for ns in (c['namespace'], c['dbNamespace']):
+            if kube.get('namespace', ns) is None:
+                kube.create(namespace(c, ns))
+    return nodes
+
+
+def live_api_access(c, kube):
+    service = kube.get('service', 'kubernetes', 'default')
+    require(service['spec'].get('type', 'ClusterIP') == 'ClusterIP', 'Unexpected Kubernetes Service type')
+    expected_service = api_access(c)[0]['ip']
+    require(service['spec']['clusterIP'] == expected_service, 'Service CIDR does not match the configured cluster')
+    endpoints = kube.get('endpoints', 'kubernetes', 'default')
+    servers = {n['vpnAddress'] for n in c['nodes'] if n['roles']['server']}
+    result = {(expected_service, 443)}
+    for subset in endpoints.get('subsets', []):
+        for item in subset.get('addresses', []):
+            require(item['ip'] in servers, 'Kubernetes API endpoint is outside the configured control plane')
+            for port in subset.get('ports', []):
+                require(port.get('name') == 'https' and port['port'] == 6443 and port.get('protocol', 'TCP') == 'TCP',
+                        'Unexpected Kubernetes API endpoint port')
+                result.add((item['ip'], 6443))
+    require(len(result) > 1, 'No ready Kubernetes API endpoint')
+    # Include all configured servers: policy stays valid across an etcd/server
+    # failure and recovery, rather than only allowing today's ready subset.
+    result.update((ip, 6443) for ip in servers)
+    return [{'ip': ip, 'port': port} for ip, port in sorted(result)]
+
+
+def secret_values(c, raw):
+    require(set(raw) == {'jwt', 'internal', 'redis', 'rabbit', 's3Access', 's3Secret', 's3Admin', 'sqlPostgres', 'sqlMysql', 'sqlMarker'},
+            'Application credentials file has missing or extra fields')
+    require(all(isinstance(value, str) and len(value) >= 48 and all(ch in '0123456789abcdef' for ch in value) for value in raw.values()),
+            'Invalid private credential format')
+    redis = 'redis:6379,password=' + raw['redis'] + ',abortConnect=false'
+    return {
+        'taskforge-app-secrets': {'Jwt__Key': raw['jwt'], 'Jwt__SigningKey': raw['jwt'],
+            'InternalApi__Key': raw['internal'], 'TaskForgeInternalApi__ApiKey': raw['internal'], 'TaskForge__InternalKey': raw['internal'],
+            'ConnectionStrings__Redis': redis, 'Redis__ConnectionString': redis, 'RabbitMq__Password': raw['rabbit'],
+            'REDIS_PASSWORD': raw['redis'], 'RABBITMQ_PASSWORD': raw['rabbit'], 'S3__AccessKey': raw['s3Access'], 'S3__SecretKey': raw['s3Secret']},
+        'taskforge-s3-secrets': {'S3_ACCESS_KEY': raw['s3Access'], 'S3_SECRET_KEY': raw['s3Secret'], 'S3_ADMIN_PASSWORD': raw['s3Admin']},
+        'taskforge-sql-secrets': {'SQL_POSTGRES_PASSWORD': raw['sqlPostgres'], 'SQL_MYSQL_PASSWORD': raw['sqlMysql'],
+            'SQL_SANDBOX_MARKER': raw['sqlMarker'], 'SQL_POSTGRES_RUNTIME_DIGEST': c['sqlImages']['postgres'].split('@')[1],
+            'SQL_MYSQL_RUNTIME_DIGEST': c['sqlImages']['mysql'].split('@')[1]}}
+
+
+def ensure_secret(c, kube, name, values):
+    encoded = {key: base64.b64encode(value.encode()).decode() for key, value in values.items()}
+    old = kube.get('secret', name, c['namespace'])
+    if old:
+        require(owned(c, old) and old.get('data', {}) == encoded, 'Existing secret differs; no automatic rotation: ' + name)
+    else:
+        kube.create({'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {'name': name, 'namespace': c['namespace'],
+                     'annotations': {CLUSTER_LABEL: c['clusterId']}}, 'type': 'Opaque', 'data': encoded})
+
+
+def ensure_secrets(c, state, kube):
+    path = state / 'application-credentials.json'
+    if not path.exists():
+        existing = [kube.get('secret', name, c['namespace']) for name in ('taskforge-app-secrets', 'taskforge-s3-secrets', 'taskforge-sql-secrets')]
+        require(not any(existing), 'Existing credentials require the original private application-credentials.json; no regeneration')
+        json_new(path, {key: secrets.token_hex(48 if key == 'jwt' else 32) for key in
+                       ('jwt', 'internal', 'redis', 'rabbit', 's3Access', 's3Secret', 's3Admin', 'sqlPostgres', 'sqlMysql', 'sqlMarker')})
+    private_file(path)
+    for name, values in secret_values(c, json.loads(path.read_text())).items():
+        ensure_secret(c, kube, name, values)
+    key = state / 'code-analyzer-private.pem'
+    if not key.exists():
+        require(not kube.get('secret', 'taskforge-code-analyzer-private', c['namespace'])
+                and not kube.get('secret', 'taskforge-code-analyzer-public', c['namespace']),
+                'Restore the original execution signing key; no automatic key rotation')
+        with tempfile.TemporaryDirectory(dir=state) as temporary:
+            candidate = Path(temporary) / 'key.pem'
+            subprocess.run(['openssl', 'genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:3072', '-out', str(candidate)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            candidate.chmod(0o600)
+            os.link(candidate, key)
+    private_file(key)
+    subprocess.run(['openssl', 'pkey', '-in', str(key), '-check', '-noout'], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    public = subprocess.check_output(['openssl', 'pkey', '-in', str(key), '-pubout'], stderr=subprocess.DEVNULL).decode()
+    import re
+    description = subprocess.check_output(['openssl', 'pkey', '-pubin', '-text', '-noout'], input=public.encode(), stderr=subprocess.DEVNULL)
+    bits = re.search(rb'Public-Key: \((\d+) bit\)', description)
+    require(bits and int(bits[1]) >= 3072 and b'Modulus:' in description, 'Execution signing key must be RSA >=3072 bits')
+    ensure_secret(c, kube, 'taskforge-code-analyzer-private', {'private.pem': key.read_text()})
+    ensure_secret(c, kube, 'taskforge-code-analyzer-public', {'public.pem': public})
+
+
+def resources(path):
+    return [json.loads(part) for part in path.read_text().strip().split('\n---\n') if part.strip()]
+
+
+def render(c, images_path, out, kube=None):
+    images = image_map(images_path)
+    config = copy.deepcopy(c)
+    config['releaseId'] = release_id(images)
+    config['apiAccess'] = live_api_access(c, kube) if kube else api_access(c)
+    require(not out.exists() or not any(out.iterdir()), 'Render destination must be empty')
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as temporary:
+        runtime = Path(temporary) / 'cluster.json'
+        runtime.write_text(json.dumps(config))
+        subprocess.run(['node', str(GENERATOR), str(runtime), str(images_path), str(out)], check=True, env=environment(c))
+    # Scope every object (including cluster RBAC) to the same installation.
+    for filename in STAGES:
+        values = resources(out / filename)
+        for value in values:
+            value['metadata'].setdefault('annotations', {})[CLUSTER_LABEL] = c['clusterId']
+            if value['kind'] == 'Namespace':
+                value['metadata'].setdefault('labels', {})[OWNER_LABEL] = OWNER
+        (out / filename).write_text('\n---\n'.join(json.dumps(v, indent=2) for v in values) + '\n')
+    subprocess.run([sys.executable, str(DATABASE), 'render', str(write_render_config(c, out)), str(out / 'database')], check=True, env=environment(c))
+    return config
+
+
+def write_render_config(c, out):
+    path = out / 'cluster.json'
+    path.write_text(json.dumps(c, ensure_ascii=False, indent=2) + '\n')
+    return path
+
+
+def reconcile_labels(c, kube):
+    for node in c['nodes']:
+        kube.run('label', 'node', node['name'], *[f'{k}={v}' for k, v in node_labels(c, node).items()], '--overwrite')
+
+
+def check_pull_secret(c, kube):
+    name = c.get('imagePullSecret')
+    if not name:
+        return
+    require(kube.get('namespace', c['namespace']), 'Prepare the owned namespace with database-init and provision the configured registry Secret before up')
+    value = kube.get('secret', name, c['namespace'])
+    require(value and value.get('type') == 'kubernetes.io/dockerconfigjson'
+            and '.dockerconfigjson' in value.get('data', {}), 'Configured imagePullSecret is missing or not a Docker registry Secret')
+
+
+def check_object_owner(c, kube, value):
+    old = kube.get(value['kind'], value['metadata']['name'], value['metadata'].get('namespace'))
+    if old:
+        require(owned(c, old), 'Resource is not owned by this cluster: ' + value['kind'] + '/' + value['metadata']['name'])
+    return old
+
+
+def apply_stage(c, kube, path):
+    values = resources(path)
+    for value in values:
+        check_object_owner(c, kube, value)
+    kube.apply({'apiVersion': 'v1', 'kind': 'List', 'items': values})
+    for value in values:
+        if value['kind'] in ('Deployment', 'StatefulSet', 'DaemonSet'):
+            target = value['kind'].lower() + '/' + value['metadata']['name']
+            print('Waiting for ' + target, flush=True)
+            kube.run('-n', value['metadata']['namespace'], 'rollout', 'status', target, '--timeout=600s', timeout=620, request_timeout='0')
+            if value['kind'] == 'DaemonSet':
+                active = kube.get('daemonset', value['metadata']['name'], value['metadata']['namespace'])
+                require(active.get('status', {}).get('desiredNumberScheduled', 0) > 0, 'DaemonSet has no eligible node: ' + target)
+
+
+def migrate(c, kube, path):
+    # Release-specific Jobs run once in ONE cluster. A completed Job is retained,
+    # never deleted on every API-node deployment. Failed Jobs require inspection.
+    for value in resources(path):
+        require(value['kind'] == 'Job', 'Unexpected migration stage resource')
+        name = value['metadata']['name']
+        old = check_object_owner(c, kube, value)
+        if old:
+            require(not old.get('status', {}).get('failed'), 'Migration Job failed; inspect before retrying: ' + name)
+            if old.get('status', {}).get('succeeded'):
+                print('Already migrated: ' + name, flush=True)
+                continue
+        else:
+            kube.create(value)
+        print('Migrating: ' + name, flush=True)
+        kube.run('-n', c['namespace'], 'wait', '--for=condition=complete', 'job/' + name, '--timeout=900s', timeout=920, request_timeout='0')
+
+
+def prune_workloads(c, kube, directory):
+    desired = {(v['kind'], v['metadata']['name']) for path in STAGES for v in resources(directory / path)
+               if v['kind'] in ('Deployment', 'DaemonSet')}
+    current = kube.get('deployments,daemonsets', namespace=c['namespace'])
+    for value in current['items']:
+        identity = value['kind'], value['metadata']['name']
+        if identity not in desired and owned(c, value):
+            print('Removing retired owned workload: ' + '/'.join(identity), flush=True)
+            kube.run('-n', c['namespace'], 'delete', '/'.join(identity), '--wait=true', timeout=120)
+
+
+def up(c, config_path, state, images_path):
+    for name in ('kubectl', 'helm', 'node', 'openssl'):
+        require(shutil.which(name), 'Missing operator tool: ' + name)
+    images = image_map(images_path)
+    require(all('sha256:' + '0' * 64 not in value for value in c['sqlImages'].values()), 'Resolve student SQL image digests with tf release before deployment')
+    kube = Kube(c)
+    with tempfile.TemporaryDirectory(prefix='render-', dir=state) as temporary:
+        directory = Path(temporary)
+        # Validate the complete release and rendered resources before creating
+        # namespaces, labels, secrets or database state on the target.
+        render(c, images_path, directory)
+        guard(c, state, kube, allow_unbound=True)
+        live_api_access(c, kube)
+        check_pull_secret(c, kube)
+        guard(c, state, kube, initialize=True)
+        reconcile_labels(c, kube)
+        ensure_secrets(c, state, kube)
+        subprocess.run([sys.executable, str(DATABASE), 'ensure', str(config_path), str(state / 'db-credentials.json')],
+                       check=True, env=environment(c))
+        apply_stage(c, kube, directory / STAGES[0])
+        migrate(c, kube, directory / STAGES[1])
+        apply_stage(c, kube, directory / STAGES[2])
+        apply_stage(c, kube, directory / STAGES[3])
+        prune_workloads(c, kube, directory)
+        subprocess.run([sys.executable, str(DATABASE), 'verify', str(config_path), str(state / 'db-credentials.json')],
+                       check=True, env=environment(c))
+        record = {'releaseId': release_id(images), 'images': images}
+        old = kube.get('configmap', 'taskforge-release', c['namespace'])
+        if old:
+            require(owned(c, old), 'Release record belongs to another installation')
+        kube.apply({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'taskforge-release', 'namespace': c['namespace'],
+                    'annotations': {CLUSTER_LABEL: c['clusterId']}}, 'data': {'release.json': json.dumps(record, sort_keys=True)}})
+    print('Release applied to ONE Kubernetes cluster. Application rollouts and database logins passed.')
+    print('Functional user journeys and node-loss recovery remain separate live checks.')
+
+
+def registry_digest(repository, reference):
+    token_url = 'https://auth.docker.io/token?' + urlencode({'service': 'registry.docker.io', 'scope': f'repository:library/{repository}:pull'})
+    with urlopen(token_url, timeout=30) as response:
+        token = json.load(response)['token']
+    request = Request(f'https://registry-1.docker.io/v2/library/{repository}/manifests/{reference}', method='HEAD',
+                      headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'})
+    with urlopen(request, timeout=30) as response:
+        digest = response.headers.get('Docker-Content-Digest', '')
+    import re
+    require(re.fullmatch(r'sha256:[a-f0-9]{64}', digest), 'Registry did not return an immutable image digest')
+    return repository + '@' + digest
+
+
+def resolve_release(c, config_path, images_path):
+    resolver = ROOT / 'infrastructure/k8s/taskforge-yugabyte/local/resolve-release-images.py'
+    require((ROOT / '.git').exists() and resolver.exists(), 'Resolve releases from the current source Git checkout, then export to taskforge-deploy')
+    raw = subprocess.check_output([sys.executable, str(resolver), 'all-api'], cwd=ROOT, env=environment(c))
+    images = {name: 'ghcr.io/pivasya/taskforge-k3s-lab/' + name + ':' + sha for name, sha in json.loads(raw).items()}
+    image_tmp = images_path.with_name('.images-' + secrets.token_hex(8))
+    json_new(image_tmp, images)
+    try:
+        image_map(image_tmp)
+        # SQL runtime identities are preserved on reruns, never moved by a
+        # new application release. Placeholder values exist only before init.
+        original = json.loads(config_path.read_text())
+        changed = False
+        for engine, tag in (('postgres', '18-bookworm'), ('mysql', 'sha256:f7a8e140a7d6d1e6e0c99eeb0489c50a186ee4ac44ff55323a176529b9a43d33')):
+            if 'sha256:' + '0' * 64 in original['sqlImages'][engine]:
+                original['sqlImages'][engine] = registry_digest(engine, tag)
+                changed = True
+        if changed:
+            temp = config_path.with_name('.cluster-' + secrets.token_hex(8))
+            json_new(temp, original)
+            os.replace(temp, config_path)
+        os.replace(image_tmp, images_path)
+    finally:
+        image_tmp.unlink(missing_ok=True)
+    print(f'Resolved {len(images)} images from successful compatible CI jobs. Release {release_id(images)}')
+
+
+def export_bundle(c, config_path, images_path, destination, code_only=False):
+    require(not destination.exists(), 'Export destination already exists')
+    if not code_only:
+        image_map(images_path)
+    destination.mkdir(parents=True)
+    # Export an explicit runtime allowlist, never an entire operator directory.
+    # A misplaced config, kubeconfig, lock, credential file or rendered Secret
+    # must not enter a published deploy bundle, even from a dirty source tree.
+    paths = ['devops/cluster/' + name for name in
+             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md')]
+    paths += ['tools/k3s/manifest.mjs', 'tools/k3s/local/generate.mjs', 'tools/k3s/cluster/generate.mjs',
+             'infrastructure/sql/postgres-init/10-sandbox-guard.sh', 'infrastructure/sql/mysql-init/10-sandbox-guard.sh',
+             'infrastructure/k8s/taskforge-yugabyte/local/rabbitmq-volume-guard.sh',
+             'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py',
+             'infrastructure/k8s/taskforge-yugabyte/cluster/migrate.py',
+             'infrastructure/k8s/taskforge-yugabyte/cluster/README.md',
+             'infrastructure/k8s/taskforge-yugabyte/ysql_security.py',
+             'infrastructure/k8s/taskforge-yugabyte/distributed/manage.py',
+             'tools/database-splitter/table-ownership-map.json']
+    for relative in paths:
+        source, target = ROOT / relative, destination / relative
+        require(source.is_file() and not source.is_symlink(), 'Missing regular export dependency: ' + relative)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    if not code_only:
+        shutil.copyfile(images_path, destination / 'images.json')
+    else:
+        (destination / 'RELEASE_REQUIRED.txt').write_text('This is deployment tooling only. Resolve and export a successful compatible image release from the source Git checkout before deployment. No images.json is fabricated.\n')
+    # Topology has no secrets; private credentials, kubeconfig and state remain
+    # outside the deploy repository. Operators install this reviewed config once.
+    portable = json.loads(config_path.read_text())
+    portable['kubeconfig'] = '~/.kube/taskforge.yaml'
+    (destination / 'cluster.json').write_text(json.dumps(portable, ensure_ascii=False, indent=2) + '\n')
+    (destination / 'tf').write_text('#!/usr/bin/env bash\nset -Eeuo pipefail\nexec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/devops/cluster/tf" "$@"\n')
+    (destination / 'tf').chmod(0o755)
+    manifest = {str(p.relative_to(destination)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(destination.rglob('*')) if p.is_file()}
+    (destination / 'bundle-manifest.json').write_text(json.dumps({'schemaVersion': 1, 'files': manifest}, indent=2) + '\n')
+    print('Standalone deploy bundle: ' + str(destination))
+
+
+def open_site(c):
+    public = urlsplit(c['publicUrl'])
+    require(public.scheme == 'http' and public.hostname in ('127.0.0.1', 'localhost'),
+            'Local serving requires publicUrl=http://127.0.0.1:PORT; external ingress is configured separately')
+    port = public.port or 80
+    require(1024 <= port <= 65535, 'Use an unprivileged local HTTP port')
+    print(f'Opening {c["publicUrl"]}; keep this terminal open. Ctrl+C stops only the port-forward.', flush=True)
+    subprocess.run(['kubectl', '--kubeconfig', c['kubeconfig'], '-n', c['namespace'], 'port-forward',
+                    '--address=127.0.0.1', 'service/local-gateway', f'{port}:8080'], check=True, env=environment(c))
+
+
+def main(argv=None):
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, default=DEFAULT)
+    parser.add_argument('--images', type=Path)
+    commands = parser.add_subparsers(dest='command', required=True)
+    init = commands.add_parser('init', help='create persistent config once; no server changes')
+    init.add_argument('--from', dest='source', type=Path, default=HERE / 'cluster.example.json')
+    commands.add_parser('plan', help='show one-cluster topology without contacting hosts')
+    show = commands.add_parser('render', help='render reviewable resources, no deployment')
+    show.add_argument('out', type=Path)
+    commands.add_parser('release', help='resolve compatible CI images in a source checkout')
+    start = commands.add_parser('up', help='deploy to the already enrolled one-cluster target')
+    start.add_argument('--serve', action='store_true', help='after rollout, expose the configured loopback site in this terminal')
+    commands.add_parser('open', help='open the already deployed site through the one cluster API')
+    commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
+    commands.add_parser('database-init', help='prepare only the owned RF3 database before an explicit data restore')
+    restore = commands.add_parser('database-restore', help='restore an inspected backup into the empty owned RF3 target')
+    restore.add_argument('backup', type=Path)
+    restore.add_argument('--ack', required=True, choices=('empty-target-writers-stopped',))
+    bootstrap = commands.add_parser('bootstrap', help='install/join only clean hosts; never merge current clusters')
+    bootstrap.add_argument('--node', help='join one new node from the same inventory')
+    bundle = commands.add_parser('export', help='export a deploy-only directory for taskforge-deploy/k3s')
+    bundle.add_argument('out', type=Path)
+    bundle.add_argument('--code-only', action='store_true', help='CI tooling artifact only; no fabricated image release')
+    args = parser.parse_args(argv)
+    args.config = args.config.expanduser().resolve()
+    state = args.config.parent
+    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore'):
+        require(not state.is_relative_to(ROOT), 'Keep the active configuration and credentials outside the source/deploy repository')
+    require(not state.is_symlink(), 'Refusing a symlinked state directory')
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(state.stat().st_uid == os.getuid() and not state.stat().st_mode & 0o022, 'Configuration directory must be owned and not group/world writable')
+    with (state / '.operator.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Another TaskForge operation is active for this configuration')
+        if args.command == 'init':
+            import uuid
+            data = json.loads(args.source.read_text())
+            if args.source.resolve() == (HERE / 'cluster.example.json').resolve():
+                data['clusterId'] = str(uuid.uuid4())
+            # Validate BEFORE publishing persistent state. Exported config keeps
+            # its identity so another management device reaches the same cluster.
+            from config import validate
+            validate(data)
+            json_new(args.config, data)
+            sibling_images = args.source.parent / 'images.json'
+            if sibling_images.exists():
+                json_new(state / 'images.json', image_map(sibling_images))
+            print('Created ' + str(args.config) + '. Review node roles and addresses before bootstrap.')
+            return 0
+        c = load(args.config)
+        images = (args.images or state / 'images.json').expanduser().resolve()
+        if args.command == 'plan':
+            print(f"ONE Kubernetes cluster: {c['clusterName']} -> {c['apiEndpoint']}")
+            print(f"Namespaces: {c['namespace']} / {c['dbNamespace']}")
+            for node in c['nodes']:
+                print(node['name'] + ' ' + node['vpnAddress'] + ' ' + ','.join(k for k, v in node['roles'].items() if v))
+            print('Persistent Redis/RabbitMQ/SeaweedFS node: ' + c['storageNode'])
+            print('Existing independent clusters are not merged or uninstalled by these commands.')
+            print('Geographically separated embedded-etcd servers need a separate latency/failure assessment; K3s recommends servers in one location.')
+        elif args.command == 'render':
+            render(c, images, args.out.resolve())
+        elif args.command == 'release':
+            resolve_release(c, args.config, images)
+        elif args.command == 'bootstrap':
+            from bootstrap import bootstrap_server, install
+            require(not Path(c['kubeconfig']).exists() or args.node, 'Existing kubeconfig is preserved; bootstrap a named new node only')
+            require(Path(c['kubeconfig']).exists() or not (state / 'cluster-binding.json').exists(),
+                    'Restore the bound kubeconfig before enrolling nodes; an existing cluster must not be reinitialized')
+            if args.node and Path(c['kubeconfig']).exists():
+                # A new node must join the already pinned parent cluster, never
+                # an unrelated API that happens to know a similarly named token.
+                prior = copy.deepcopy(c)
+                actual_names = {n['metadata']['name'] for n in Kube(c).get('nodes')['items']}
+                require(actual_names and args.node not in actual_names and actual_names <= {n['name'] for n in c['nodes']},
+                        'New node is already registered, or Kubernetes contains unknown nodes')
+                prior['nodes'] = [n for n in prior['nodes'] if n['name'] in actual_names]
+                guard(prior, state, Kube(prior), allow_unbound=True)
+            install(c, state, args.node)
+        elif args.command == 'up':
+            up(c, args.config, state, images)
+        elif args.command == 'status':
+            kube = Kube(c)
+            guard(c, state, kube, initialize=False, allow_unbound=True)
+            print(kube.run('get', 'nodes', '-o', 'wide'))
+            for ns in (c['namespace'], c['dbNamespace']):
+                print('\n' + ns)
+                print(kube.run('-n', ns, 'get', 'pods', '-o', 'wide') if kube.get('namespace', ns) else 'Not deployed yet')
+        elif args.command == 'open':
+            guard(c, state, Kube(c), initialize=False)
+        elif args.command in ('database-init', 'database-restore'):
+            kube = Kube(c)
+            guard(c, state, kube, initialize=args.command == 'database-init')
+            if args.command == 'database-init':
+                reconcile_labels(c, kube)
+                subprocess.run([sys.executable, str(DATABASE), 'ensure', str(args.config), str(state / 'db-credentials.json')],
+                               check=True, env=environment(c))
+            else:
+                subprocess.run([sys.executable, str(DATABASE.with_name('migrate.py')), 'restore', str(args.config),
+                                str(state / 'db-credentials.json'), str(args.backup.expanduser().resolve()), '--ack', args.ack],
+                               check=True, env=environment(c))
+        elif args.command == 'export':
+            export_bundle(c, args.config, images, args.out.resolve(), args.code_only)
+    # Release the operator lock before a foreground long-lived port-forward.
+    if args.command == 'open' or args.command == 'up' and args.serve:
+        open_site(c)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        # Subprocess output may include user secrets; only our validated stage
+        # messages and return codes reach the terminal here.
+        message = str(error) if isinstance(error, ValueError) else type(error).__name__
+        print('BLOCKED: ' + message, file=sys.stderr)
+        raise SystemExit(2)

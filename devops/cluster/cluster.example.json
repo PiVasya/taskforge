@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "clusterId": "1d98c365-c3ee-4bbd-957d-60238d193959",
+  "clusterName": "taskforge",
+  "namespace": "taskforge-v2",
+  "dbNamespace": "taskforge-v2-db",
+  "kubeconfig": "~/.kube/taskforge.yaml",
+  "apiEndpoint": "https://10.80.0.1:6443",
+  "publicUrl": "http://127.0.0.1:18080",
+  "k3sVersion": "v1.37.2+k3s1",
+  "vpnInterface": "wg-taskforge",
+  "clusterDomain": "cluster.local",
+  "podCIDR": "10.52.0.0/16",
+  "serviceCIDR": "10.53.0.0/16",
+  "clusterDNS": "10.53.0.10",
+  "storageNode": "taskforge-91",
+  "nodes": [
+    {"name": "taskforge-91", "vpnAddress": "10.80.0.1", "sshHost": "pivasya@10.80.0.1", "roles": {"server": true, "fullApi": true, "compute": true, "database": true}},
+    {"name": "taskforge-176", "vpnAddress": "10.80.0.2", "sshHost": "pivasya@10.80.0.2", "roles": {"server": true, "fullApi": true, "compute": true, "database": true}},
+    {"name": "fedora", "vpnAddress": "10.80.0.4", "sshHost": "pivasya@10.80.0.4", "roles": {"server": true, "fullApi": true, "compute": true, "database": true}}
+  ],
+  "database": {"mode": "new", "release": "tf-yugabyte-v2", "prefix": "taskforge-v2-yb", "chartVersion": "2026.1.2", "storageClass": "local-path", "masterStorage": "10Gi", "tserverStorage": "50Gi"},
+  "sqlImages": {
+    "postgres": "postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "mysql": "mysql@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

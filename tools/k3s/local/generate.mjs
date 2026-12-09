@@ -355,7 +355,7 @@ export function kubernetesTelemetryResources(apiAccess=null){
   resources.push({apiVersion:rbac,kind:'Role',metadata:{name,namespace},rules:[
    {apiGroups:[''],resources:['pods','events'],verbs:['get','list']},
    {apiGroups:[''],resources:['pods/log'],verbs:['get']},
-   {apiGroups:['apps'],resources:['deployments','statefulsets'],verbs:['get','list']}
+   {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],verbs:['get','list']}
   ]},{apiVersion:rbac,kind:'RoleBinding',metadata:{name,namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name},subjects:[subject]});
  }
  if(apiAccess!==null){

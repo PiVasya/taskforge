@@ -1,6 +1,6 @@
 name: TaskForge K3s | Quality Gate & Container Release
 
-# Builds the isolated K3s lab branch (currently cluster-v2), never develop/main.
+# Builds the single-cluster K3s branch (currently cluster-v2), never develop/main.
 # It never deploys onto TaskForge production hosts and never publishes :develop/:latest.
 on:
   push:
@@ -108,7 +108,7 @@ jobs:
               output.write(f'dotnet_count={dotnet_count}\n')
           # Tool regression suites only need to rerun when their inputs change.
           paths=open(sys.argv[3]).read().splitlines()
-          tooling_prefixes=('scripts/', 'tools/', 'infrastructure/', '.github/', '.config/', 'apps/gateway/', 'services/shared/')
+          tooling_prefixes=('devops/', 'scripts/', 'tools/', 'infrastructure/', '.github/', '.config/', 'apps/gateway/', 'services/shared/')
           tooling_changed=sys.argv[4]=='true' or any(
               p.startswith(tooling_prefixes) or p.endswith(('/Dockerfile', '.csproj', '.dockerignore'))
               or p in ('Directory.Build.props', 'global.json', '.dockerignore', '.gitignore', '00_AI_READ_THIS_FIRST.md')
@@ -156,6 +156,17 @@ jobs:
         env:
           TF_GATEWAY_TEST_DOCKER: '1'
         run: python3 scripts/ci/test-local-gateway.py
+      - name: Export unified cluster deployment tools
+        run: |
+          set -Eeuo pipefail
+          cp devops/cluster/cluster.example.json "$RUNNER_TEMP/cluster.json"
+          devops/cluster/tf --config "$RUNNER_TEMP/cluster.json" export "$RUNNER_TEMP/taskforge-deploy-k3s" --code-only
+      - name: Upload deployment tools for taskforge-deploy
+        uses: actions/upload-artifact@v6
+        with:
+          name: taskforge-deploy-k3s-${{ github.sha }}
+          path: ${{ runner.temp }}/taskforge-deploy-k3s
+          if-no-files-found: error
       - uses: actions/setup-python@v6
         if: needs.changes.outputs.tooling_changed != 'false'
         with:

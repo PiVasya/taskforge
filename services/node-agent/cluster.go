@@ -167,6 +167,15 @@ func (a *agent) report(ctx context.Context, client *http.Client, probes []string
 		r.Health = "Unhealthy"
 		return r
 	}
+	// A shared ClusterIP can answer from another physical node. In a unified
+	// cluster probe only this node's ready Pod addresses, otherwise another
+	// healthy gateway could conceal a broken local origin.
+	if a.singleCluster {
+		probes, err = a.localTrafficProbes(ctx)
+		if err != nil {
+			return r
+		}
+	}
 	// Independent service health checks run in parallel, bounded by the cycle deadline.
 	results := make(chan bool, len(probes))
 	for _, probe := range probes {

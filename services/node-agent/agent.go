@@ -72,6 +72,14 @@ type metadata struct {
 	Name            string `json:"name"`
 	ResourceVersion string `json:"resourceVersion"`
 	Generation      int64  `json:"generation"`
+	UID               string            `json:"uid"`
+	Labels            map[string]string `json:"labels"`
+	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
+	OwnerReferences   []struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"`
+		UID  string `json:"uid"`
+	} `json:"ownerReferences,omitempty"`
 }
 type node struct {
 	Metadata metadata `json:"metadata"`
@@ -94,6 +102,7 @@ type workload struct {
 	Metadata metadata `json:"metadata"`
 	Spec     struct {
 		Replicas *int `json:"replicas"`
+		Template podTemplate `json:"template"`
 	} `json:"spec"`
 	Status struct {
 		ReadyReplicas      int   `json:"readyReplicas"`
@@ -123,12 +132,23 @@ type snapshot struct {
 type agent struct {
 	nodeID, nodeName, namespace, dbNamespace string
 	kube                                     *kubeClient
+	singleCluster bool
 }
 
 func (a *agent) localNode(ctx context.Context) (node, error) {
-	// The current deployment model is independent single-machine K3s sites.
-	// Do not allow this agent to mutate site-wide Deployments in a multi-node
-	// Kubernetes cluster, where a Deployment isn't owned by one machine.
+	if a.singleCluster {
+		var n node
+		if err := a.kube.request(ctx, "GET", "/api/v1/nodes/"+a.nodeName, nil, &n); err != nil {
+			return node{}, err
+		}
+		if n.Metadata.Name != a.nodeName {
+			return node{}, errors.New("node identity mismatch")
+		}
+		return n, nil
+	}
+	// Compatibility for the isolated RF1 development profile only. Its
+	// unsuffixed Deployments are not node-scoped. The main single-cluster
+	// profile uses the explicit physical-node contract above.
 	var list kubeList[node]
 	e := a.kube.request(ctx, "GET", "/api/v1/nodes", nil, &list)
 	if e != nil {
@@ -140,6 +160,9 @@ func (a *agent) localNode(ctx context.Context) (node, error) {
 	return list.Items[0], nil
 }
 func (a *agent) observe(ctx context.Context) (snapshot, error) {
+	if a.singleCluster {
+		return a.observeNode(ctx)
+	}
 	n, e := a.localNode(ctx)
 	if e != nil {
 		return snapshot{}, e
@@ -211,6 +234,9 @@ type action struct {
 }
 
 func (a *agent) control(ctx context.Context, r action) error {
+	if a.singleCluster {
+		return a.controlNode(ctx, r)
+	}
 	if !computeNames[r.Workload] || r.ExpectedResourceVersion == "" || len(r.ExpectedResourceVersion) > 128 {
 		return kubeError{400}
 	}

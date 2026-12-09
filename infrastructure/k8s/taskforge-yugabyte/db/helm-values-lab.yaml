@@ -1,6 +1,6 @@
 # ONE K3s CLUSTER / THREE DISTINCT PHYSICAL STORAGE NODES.
 # LAB ONLY: local-path PVC and unencrypted default YSQL aren't suitable for internet-facing production.
-# For multi-country K3s, deploy ONE YB universe using YBA provider/operator and private multi-cluster networking.
+# The unified deployment uses ../cluster/manage.py in ONE K3s; these are low-level lab values.
 # Chart version pinned by install-lab.sh: yugabytedb/yugabyte 2026.1.3.
 # Stable, explicit naming under the current Helm chart naming model.
 fullnameOverride: taskforge-v2-yb

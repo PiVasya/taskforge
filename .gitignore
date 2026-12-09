@@ -690,3 +690,10 @@ seaweedfs-data/
 seaweedfs_data/
 s3-credentials.env
 credentials.env
+
+# Unified-cluster operator state and private export/restore material.
+devops/cluster/cluster.json
+devops/cluster/images.json
+devops/cluster/secrets.json
+devops/cluster/rendered/
+devops/cluster/state/

@@ -1,8 +1,12 @@
-# TaskForge — локальная K3s/YugabyteDB ветка
+# TaskForge — единый K3s-кластер
 
-Это исходники **изолированной `cluster-v2`** для запуска на компьютере
-разработчика. В этом дереве **нет** старых production/dev Compose-сборок.
-Работающий TaskForge на VPS не является частью этой среды.
+Это исходники `cluster-v2` для одного Kubernetes-кластера с общим API,
+вычислительными ресурсами и YugabyteDB RF3. Управление находится в
+`devops/cluster/` и экспортируется для отдельного `taskforge-deploy`.
+Старый production/Compose остаётся отдельной установкой.
+
+Начните с [единого кластера](operations/SINGLE_CLUSTER_RU.md).
+Одновузловой локальный стенд сохранён для разработки и тестов.
 
 ## Архитектура
 
@@ -26,7 +30,7 @@ python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,educati
 
 Новые миграции генерируются только при изменении модели. Не очищайте существующую локальную БД.
 
-Справочник: [локальная установка K3s](operations/README_K3S_BRANCH.md),
+Справочник: [единый кластер](operations/SINGLE_CLUSTER_RU.md), [локальный стенд K3s](operations/README_K3S_BRANCH.md),
 [CI и диагностика](operations/K3S_CI_RUNBOOK.md).
 
 ## Проверки
@@ -38,4 +42,4 @@ bash scripts/tests/all.sh         # Плюс фронтенд-бандл и од
 ```
 
 Тесты по исходникам и мокам не заменяют интеграционные проверки в настоящей
-YugabyteDB. До генерации EF-миграций проверка ownership snapshots должна падать.
+YugabyteDB. Новые EF-миграции создаются только при изменении модели; перенос топологии сам по себе их не требует.

@@ -1,10 +1,15 @@
-# TaskForge — isolated K3s source
+# TaskForge — one K3s cluster
 
-This is an independent local-development Kubernetes branch with a **new YugabyteDB
-YSQL database**. It does not migrate the live production environment or its data.
+This branch targets **one Kubernetes cluster** with one API, one scheduler and
+one application namespace across the physical nodes. `devops/cluster/` is the
+operator entrypoint and exports the deployment package for `taskforge-deploy`.
+Full-API nodes receive the entire API/frontend/gateway set; compute nodes share
+the same service discovery and RabbitMQ queues. Three independent K3s clusters
+are NOT the target architecture. The RF1 local lab remains a development fixture.
+This does not migrate the old production environment or its PostgreSQL data.
 Do not reintroduce retired production/dev Compose deployment scripts or depend on
 old `develop` workflows. Keep runtime source, docs and security controls for the
-local K3s lab. No automatic remote deployment.
+K3s application and its explicit local lab. No automatic deployment from CI.
 
 ## Independent installation boundary
 
@@ -20,10 +25,14 @@ any future import of their metadata must also have a deliberate object policy.
 The Fedora lab uses SeaweedFS 4.56 (mini, a single local PVC, authenticated S3),
 with independent `s3-credentials.env`, S3-only service and data-plane checks.
 The legacy storage service is not a dependency, and no existing host resources
-are cleaned up. The existing three-site Helm RF3 universe has its own adoption workflow in
-`infrastructure/k8s/taskforge-yugabyte/distributed/`. Never run the RF1
-installer against it. Its scope is existing database configuration and auth,
-not legacy production migration or automatic remote application deployment.
+are cleaned up. `infrastructure/k8s/taskforge-yugabyte/cluster/` owns the
+single-cluster RF3 configuration and database transition tools.
+`distributed/` is retained ONLY to inspect/maintain the already running
+three-cluster Yugabyte universe during transition. Never use it to create the
+target topology and never run the RF1 installer against that universe.
+Existing independent K3s installations cannot be joined by overwriting their
+configuration. Bootstrap must refuse existing state, PVCs and unknown cluster
+identity. A reviewed backup/restore and host transition precede live conversion.
 
 ## Data ownership
 
@@ -111,8 +120,14 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
 - Do not add release notes, historical stage summaries or extra installation
   wrappers to this root. User-authored `Планы.txt` is not a generated artifact.
 
-For Fedora Workstation, use `infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh`
-as the local host/bootstrap entrypoint. `--images local` builds the current
+For the unified cluster use `devops/cluster/tf`; see
+`docs/operations/SINGLE_CLUSTER_RU.md`. Keep a single persisted cluster config
+and kubeconfig; do not loop through independent contexts to deploy the same app.
+The deploy package must not require application source or build images on nodes.
+
+For an explicitly requested single-node Fedora development lab, use
+`infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh`.
+`--images local` builds the current
 checkout (default); `--images ghcr` uses only source-compatible SHA tags from
 successful branch CI publishing jobs, reusing unchanged image releases. Never
 silently deploy mutable branch tags, stale source images, or bypass a missing

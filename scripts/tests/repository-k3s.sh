@@ -30,12 +30,13 @@ for directory in \
   python3 scripts/ci/check-ef-migration-history.py --dir "$directory"
 done
 # Cross-check actual generated resources and deployment inventories.
-node --test tools/k3s/local/local.test.mjs tools/k3s/local/sandbox.test.mjs
+node --test tools/k3s/local/local.test.mjs tools/k3s/local/sandbox.test.mjs tools/k3s/cluster/cluster.test.mjs
 python3 scripts/ci/test-k3s-retired-language-contract.py
 bash scripts/tests/sql-engine-gate-readiness.sh
 for f in infrastructure/k8s/taskforge-yugabyte/{local,db}/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do
   bash -n "$f"
 done
+bash -n devops/cluster/tf
 
 if [[ "$tooling" == true ]]; then
   printf '\n========== TOOLING REGRESSIONS (DISPOSABLE FIXTURES) ==========\n'
@@ -49,6 +50,7 @@ if [[ "$tooling" == true ]]; then
     test-yugabyte-smoke \
     test-k3s-yugabyte-replication \
     test-distributed-yugabyte \
+    test-single-cluster-yugabyte \
     test-fedora-installer \
     test-local-runtime \
     test-site-e2e-local \
@@ -59,6 +61,7 @@ if [[ "$tooling" == true ]]; then
     test-s3-storage; do
     python3 "scripts/ci/$check.py"
   done
+  python3 -m unittest discover -s devops/cluster/tests -p 'test_*.py' -v
 else
   echo 'NOTE: tooling regression suite not requested; run repository.sh --tooling after tooling changes.'
 fi

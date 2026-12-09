@@ -3,22 +3,38 @@ using System.Net.Http.Headers;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace TaskForge.Observability.Api.Services.Cluster;
 
 // Read-only Kubernetes API client. No host mounts, exec, secret listing, Docker
-// socket or user-supplied URLs. The projected service account is scoped to the lab.
-internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger)
+// socket or user-supplied URLs. The projected account is scoped to the two
+// explicitly configured namespaces in ONE Kubernetes cluster.
+internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger, IConfiguration configuration)
 {
     internal const string ClientName = "taskforge-kubernetes-readonly";
     internal const string CredentialDirectory = "/var/run/secrets/taskforge-kube-api";
     internal const string AppNamespace = "taskforge-k3s-lab";
     internal const string DbNamespace = "taskforge-k3s-lab-db";
-    private static readonly string[] Namespaces = [AppNamespace, DbNamespace];
+    private readonly string[] _namespaces = ReadNamespaceConfiguration(configuration);
     internal const int PerLogBytes = 2 * 1024 * 1024;
     internal const int TotalLogBytes = 256 * 1024 * 1024;
     private readonly SemaphoreSlim _archiveGate = new(1, 1);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    internal static string[] ReadNamespaceConfiguration(IConfiguration configuration)
+    {
+        var app = configuration["KubernetesTelemetry:Namespace"];
+        var database = configuration["KubernetesTelemetry:DatabaseNamespace"];
+        // Keep the explicit RF1 development fixture compatible. A partial
+        // override must never mix the new cluster with the old lab database.
+        if (app is null && database is null) return [AppNamespace, DbNamespace];
+        static bool Valid(string? value) => value is not null &&
+            Regex.IsMatch(value, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z", RegexOptions.CultureInvariant);
+        if (!Valid(app) || !Valid(database) || app == database)
+            throw new InvalidOperationException("Configure two distinct Kubernetes telemetry namespaces.");
+        return [app!, database!];
+    }
 
     internal static HttpClientHandler CreateHandler() => new()
     {
@@ -55,7 +71,8 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings);
     internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available);
     internal sealed record Event(string Namespace, string? Type, string? Reason, string? Object, string? Message, string? At, int Count);
-    internal sealed record Snapshot(string Mode, DateTimeOffset GeneratedAt, Node[] Nodes, Pod[] Pods, Workload[] Workloads, Event[] Events);
+    internal sealed record Snapshot(string Mode, DateTimeOffset GeneratedAt, Node[] Nodes, Pod[] Pods, Workload[] Workloads, Event[] Events,
+        string AppNamespace, string DatabaseNamespace);
     internal sealed record LogResult(string Path, string Status, int Bytes, bool MayBeTruncated);
 
     internal async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct)
@@ -64,20 +81,23 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         var podsTask = ReadNamespacesAsync("api/v1", "pods", ct);
         var deploymentTask = ReadNamespacesAsync("apis/apps/v1", "deployments", ct);
         var statefulTask = ReadNamespacesAsync("apis/apps/v1", "statefulsets", ct);
+        var daemonTask = ReadNamespacesAsync("apis/apps/v1", "daemonsets", ct);
         var eventTask = ReadNamespacesAsync("api/v1", "events", ct);
-        await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, eventTask);
+        await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, daemonTask, eventTask);
         return new Snapshot("kubernetes", DateTimeOffset.UtcNow,
             (await nodeTask).Select(ParseNode).OrderBy(n => n.Id).ToArray(),
             (await podsTask).Select(ParsePod).OrderBy(p => p.Namespace).ThenBy(p => p.Name).ToArray(),
             (await deploymentTask).Select(x => ParseWorkload(x, "Deployment"))
                 .Concat((await statefulTask).Select(x => ParseWorkload(x, "StatefulSet")))
+                .Concat((await daemonTask).Select(x => ParseWorkload(x, "DaemonSet")))
                 .OrderBy(x => x.Namespace).ThenBy(x => x.Name).ToArray(),
-            (await eventTask).Select(ParseEvent).OrderByDescending(x => x.At, StringComparer.Ordinal).Take(100).ToArray());
+            (await eventTask).Select(ParseEvent).OrderByDescending(x => x.At, StringComparer.Ordinal).Take(100).ToArray(),
+            _namespaces[0], _namespaces[1]);
     }
 
     private async Task<JsonElement[]> ReadNamespacesAsync(string prefix, string resource, CancellationToken ct)
     {
-        var pages = await Task.WhenAll(Namespaces.Select(ns => ListAsync($"{prefix}/namespaces/{ns}/{resource}", ct)));
+        var pages = await Task.WhenAll(_namespaces.Select(ns => ListAsync($"{prefix}/namespaces/{ns}/{resource}", ct)));
         return pages.SelectMany(x => x).ToArray();
     }
 
@@ -95,7 +115,7 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
             items.AddRange(Items(document.RootElement, "items").Select(x => x.Clone()));
             next = Text(Field(document.RootElement, "metadata"), "continue");
-            if (items.Count > 10_000) throw new InvalidOperationException("Kubernetes inventory exceeds the lab limit.");
+            if (items.Count > 10_000) throw new InvalidOperationException("Kubernetes inventory exceeds the configured bound.");
         } while (!string.IsNullOrEmpty(next));
         return items.ToArray();
     }
@@ -146,7 +166,7 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
                         }
                 await WriteJsonAsync(zip, "manifest.json", new
                 {
-                    snapshot.GeneratedAt, namespaces = Namespaces, perLogByteLimit = PerLogBytes, totalLogByteLimit = TotalLogBytes,
+                    snapshot.GeneratedAt, namespaces = _namespaces, perLogByteLimit = PerLogBytes, totalLogByteLimit = TotalLogBytes,
                     note = "Current and available previous container stdout/stderr. Includes init containers. No deleted pods, older rotations, host logs, secrets or exec. Each file is bounded; consult status and mayBeTruncated. Kubernetes may already have rotated logs.",
                     logs = manifest
                 }, ct);
@@ -242,6 +262,9 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
     internal static Workload ParseWorkload(JsonElement x, string kind)
     {
         var meta = Field(x, "metadata"); var spec = Field(x, "spec"); var status = Field(x, "status");
+        if (kind == "DaemonSet")
+            return new Workload(Text(meta, "namespace") ?? "", kind, Text(meta, "name") ?? "unknown",
+                Int(status, "desiredNumberScheduled"), Int(status, "numberReady"), Int(status, "numberAvailable"));
         return new Workload(Text(meta, "namespace") ?? "", kind, Text(meta, "name") ?? "unknown", Int(spec, "replicas", 1), Int(status, "readyReplicas"),
             Int(status, "availableReplicas", Int(status, "readyReplicas")));
     }

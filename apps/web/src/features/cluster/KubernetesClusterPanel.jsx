@@ -7,8 +7,6 @@ import { Empty, Tag, Metric } from './ClusterShared';
 import ClusterTopologyPanel from './ClusterTopologyPanel';
 import { bytes, dateTime } from './clusterModel';
 
-const APP_NS = 'taskforge-k3s-lab';
-const DB_NS = 'taskforge-k3s-lab-db';
 const memory = (quantity) => {
   const match = /^(\d+)(Ki|Mi|Gi|Ti)?$/.exec(String(quantity || ''));
   if (!match) return quantity || '—';
@@ -42,11 +40,14 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
   const pods = data?.pods || [];
   const workloads = data?.workloads || [];
   const events = data?.events || [];
+  const namespaces = [...new Set([data?.appNamespace, data?.databaseNamespace,
+    ...pods.map(p => p.namespace), ...workloads.map(w => w.namespace)].filter(Boolean))].sort();
+  const databaseNamespace = data?.databaseNamespace;
   const readyNodes = nodes.filter(n => n.ready).length;
   const activePods = pods.filter(p => p.phase !== 'Succeeded');
   const readyPods = activePods.filter(p => p.ready && p.phase === 'Running' && !p.deletionTimestamp).length;
   const workloadProblems = workloads.filter(w => w.desired === 0 || w.ready < w.desired || w.available < w.desired);
-  const dbWorkloads = workloads.filter(w => w.namespace === DB_NS && /yb-(master|tserver)/.test(w.name));
+  const dbWorkloads = workloads.filter(w => w.namespace === databaseNamespace && /yb-(master|tserver)/.test(w.name));
   const dbReady = dbWorkloads.length >= 2 && dbWorkloads.every(w => w.desired > 0 && w.ready === w.desired);
   const healthy = !!data && !error && nodes.length > 0 && readyNodes === nodes.length && nodes.every(n => !n.warnings?.length)
     && readyPods === activePods.length && workloadProblems.length === 0 && dbReady;
@@ -94,11 +95,11 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
     {error && <div role="alert" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{error}</div>}
     <ClusterTopologyPanel auto={auto} />
     {!data ? <section className="tf-cluster-panel"><Empty>{loading ? 'Получаем состояние Kubernetes…' : 'Kubernetes API недоступен. Проверьте observability-api, RBAC и сеть.'}</Empty></section> : <>
-      <div className="tf-cluster-callout"><Server size={17} />Локальный K3s. Резервного сервера нет; RF1 не обеспечивает отказоустойчивость. Состояние из Kubernetes API, не из Node Agent.</div>
+      <div className="tf-cluster-callout"><Server size={17} />Состояние всех узлов и сервисов из общего Kubernetes API. Готовность Pod не заменяет проверку работы приложения и базы данных.</div>
       <section className="tf-cluster-overview" aria-label="Сводка Kubernetes">
         <Overview icon={Server} label="Узлы Ready" value={`${readyNodes}/${nodes.length}`} hint="Фактические узлы" good={nodes.length > 0 && readyNodes === nodes.length} />
         <Overview icon={Box} label="Pod готовы" value={`${readyPods}/${activePods.length}`} hint="Без завершённых Jobs" good={readyPods === activePods.length} />
-        <Overview icon={Activity} label="Workload готовы" value={`${workloads.length - workloadProblems.length}/${workloads.length}`} hint="Deployment и StatefulSet" good={workloadProblems.length === 0} />
+        <Overview icon={Activity} label="Workload готовы" value={`${workloads.length - workloadProblems.length}/${workloads.length}`} hint="Deployment, DaemonSet и StatefulSet" good={workloadProblems.length === 0} />
         <Overview icon={Database} label="YugabyteDB" value={dbReady ? 'Pod готовы' : 'Проверить'} hint="Готовность master / tserver, не SQL health" good={dbReady} />
       </section>
       <section className="tf-cluster-panel">
@@ -120,7 +121,7 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
       </section>
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Микросервисы и базы данных</h2><div className="flex flex-wrap gap-3 items-center">
-          <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option><option value={APP_NS}>TaskForge</option><option value={DB_NS}>YugabyteDB</option></select>
+          <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? 'YugabyteDB' : ns}</option>)}</select>
           <label className="flex items-center gap-2"><input type="checkbox" checked={issuesOnly} onChange={e => setIssuesOnly(e.target.checked)} /> Только проблемы</label>
         </div></div>
         <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Workload</th><th>Тип</th><th>Ready / желаемое</th><th>Состояние</th></tr></thead><tbody>
@@ -139,7 +140,7 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
           {events.map((event, i) => <tr key={`${event.namespace}/${event.object}/${event.at}/${i}`}><td>{dateTime(event.at)}</td><td>{event.object}<small>{event.namespace}</small></td><td><Tag tone={event.type === 'Warning' ? 'warn' : 'muted'}>{event.reason}</Tag><small>×{event.count}</small></td><td>{event.message}</td></tr>)}
         </tbody></table>{!events.length && <Empty>Событий нет.</Empty>}</div>
       </section>
-      <p className="tf-cluster-muted">ZIP содержит доступные текущие и предыдущие stdout/stderr контейнеров обоих локальных namespaces, init-контейнеры, снимок и manifest.json. До 2 МиБ на лог и 256 МиБ суммарно до сжатия. Удалённые Pod, старые ротации и системные журналы хоста недоступны через этот API. Архив может содержать приватные данные — не публикуйте его.</p>
+      <p className="tf-cluster-muted">ZIP содержит доступные текущие и предыдущие stdout/stderr контейнеров приложения и БД на всех узлах, init-контейнеры, снимок и manifest.json. До 2 МиБ на лог и 256 МиБ суммарно до сжатия. Удалённые Pod, старые ротации и системные журналы хоста недоступны через этот API. Архив может содержать приватные данные — не публикуйте его.</p>
     </>}
   </div>;
 }

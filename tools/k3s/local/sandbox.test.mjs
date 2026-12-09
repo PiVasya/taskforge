@@ -187,7 +187,7 @@ test('Only observability and Node Agent have projected API tokens with scoped RB
  assert.equal(obsRoles.length,3);
  for(const role of obsRoles){
   if(role.kind==='ClusterRole') assert.deepEqual(role.rules,[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]);
-  else assert.deepEqual(role.rules,[{apiGroups:[''],resources:['pods','events'],verbs:['get','list']},{apiGroups:[''],resources:['pods/log'],verbs:['get']},{apiGroups:['apps'],resources:['deployments','statefulsets'],verbs:['get','list']}]);
+  else assert.deepEqual(role.rules,[{apiGroups:[''],resources:['pods','events'],verbs:['get','list']},{apiGroups:[''],resources:['pods/log'],verbs:['get']},{apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],verbs:['get','list']}]);
  }
  for(const r of resources.filter(x=>x.kind.endsWith('RoleBinding')&&x.metadata.name.includes('observability'))) assert.deepEqual(r.subjects,subjects);
  for(const w of resources.filter(x=>['Job','Deployment','DaemonSet'].includes(x.kind))){

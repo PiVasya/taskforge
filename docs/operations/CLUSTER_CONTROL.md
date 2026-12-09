@@ -1,28 +1,32 @@
-# Cluster control — mode A
+# Cluster control — один K3s
 
-Each physical site runs an independent K3s and one trusted Node Agent. API sites
-have the complete API set. Compute-only sites do not receive public DNS records.
-All inter-site service connectivity uses the existing private VPN. No global
-Kubernetes control plane, additional broker, automatic leader election or update
-mechanism is introduced. The DNS controller is only the manually appointed agent;
-it does not forward user traffic or distribute compute jobs.
+Все физические ноды входят в один Kubernetes-кластер. Общий Kubernetes API
+хранит Nodes, Services и workloads. `devops/cluster/tf` управляет этим кластером
+через один kubeconfig. Ноды fullApi получают полный набор API, front и gateway;
+compute-only ноды обслуживают те же очереди и пулы без публичного API.
+
+На каждой физической ноде ровно один доверенный Node Agent. Генератор создаёт
+для неё отдельный DaemonSet, ServiceAccount и Role с правом изменения только
+compute Deployments этой ноды. Так агент не получает права управления соседними
+исполнителями. Общий обзор в админке читает все Nodes и workloads одного
+Kubernetes API, включая DaemonSets API и агентов. Namespace приложения и БД
+передаются конфигурацией, без привязки интерфейса к `taskforge-k3s-lab`.
+
+Kubernetes scheduler/etcd и ручное назначение DNS-контроллера — разные механизмы.
+Назначенная пользователем «главная» нода не становится единственной API-нодой
+или лидером БД. Все fullApi ноды остаются рабочими. Автообновления из GHCR нет.
 
 ## Schema prerequisite
 
-Before rebuilding Observability, generate the migration on a machine with the
-.NET 10 SDK and the repository EF tool. The new tables belong to Observability.
-Generated migrations and snapshots are intentionally not hand-authored.
+Миграция `ClusterControlTopology` уже находится в Observability. Текущий перенос
+топологии не меняет модель EF и не генерирует новую миграцию. CLI выполняет
+существующие migration Jobs один раз на релиз в общем кластере. Самостоятельно
+запускать миграции по очереди на каждой физической ноде не нужно.
 
-```bash
-bash scripts/generate-migrations.sh ClusterControl observability
-python3 scripts/ci/refresh-database-table-ownership.py observability
-python3 scripts/ci/check-database-table-ownership.py
-python3 scripts/ci/check-ef-migrations.py --targets observability
-```
-
-Review the generated migration: it must add only the three cluster control tables
-and their constraints/indexes, not drop existing data. The registry feature is
-opt-in with `ClusterControl__Enabled=true`. No database reset is required.
+Registry/DNS-интеграция остаётся opt-in (`ClusterControl__Enabled=true`). Изменение
+ролей в её UI пока сохраняет конфигурацию реестра, а размещение workloads задаётся
+операторским inventory. Автоматическую синхронизацию этих двух интерфейсов этот
+переход не заявляет. Проверка Kubernetes не зависит от регистрации Node Agent.
 
 ## Enrollment
 
@@ -40,15 +44,16 @@ Node Agent environment:
 
 | Variable | Meaning |
 | --- | --- |
-| `NODE_ID` | Explicit stable physical site identity matching registry |
+| `NODE_ID` | Stable physical Kubernetes node name matching registry |
 | `CLUSTER_CONTROL_URLS` | Comma-separated private Observability origins, e.g. local `http://observability-api:8080` or operator-provisioned VPN endpoints. No public hostname. |
 | `CLUSTER_AGENT_TOKEN_FILE` | Path to projected `agent-token` Secret |
 | `CLUSTER_TRAFFIC_PROBES` | `true` enables the fixed local full-API readiness probe set |
 
-For the isolated lab, `taskforge-node-agent-cluster` is an optional ConfigMap
-and Secret in the lab namespace. Provision them using the existing explicit lab
-KUBECONFIG; the generated manifests do not create credentials or grant public
-network access. Without enrollment the local agent continues to work normally.
+For the unified cluster each node has its own optional `taskforge-node-agent--<node>`
+ConfigMap/Secret. Never copy one enrollment token onto every agent. Use the same
+cluster kubeconfig and the application namespace. Without enrollment local
+Kubernetes inventory/control continues to work. The separate RF1 lab retains
+its original optional `taskforge-node-agent-cluster` configuration.
 Local K3s health is distinct from public traffic readiness. Unregistered nodes
 are never automatically published. A report that disappears is Unknown, not
 proof of failure. Full API workload status plus direct local service health
@@ -85,14 +90,17 @@ provision the new controller credential, revoke access on the old one as needed.
 No Cloudflare LB weights, session affinity or automatic leader election. Priority
 is displayed configuration, not a Cloudflare routing weight.
 
-## Still required before distributed production
+## Still required before production acceptance
 
-- Generate and test the EF migration, validate full API/auth against a real shared
+- Validate the existing EF migration and full API/auth against a real shared
   Redis and YugabyteDB, and run end-to-end Cloudflare staging failure scenarios.
-- Distributed site deployment / VPN provisioning, remote workload commands via
-  authenticated topology control, and independent cross-site evidence for
-  removal of an unreachable origin. Unknown currently preserves the record.
+- Rehearse the transition of existing data and verify the shared CNI/DNS/VPN,
+  host-loss recovery, actual API journeys and independent evidence for removal
+  of an unreachable origin. Unknown currently preserves the record.
+- Connect authenticated UI role changes with the deployment inventory under an
+  explicit drain/change contract. The CLI currently owns workload placement.
 - Durable DNS mutation audit (agent logs record confirmed mutations; DB audit
   records operator configuration changes).
-- Finish the RabbitMQ migration for all language/image/analyzer pools; existing
-  isolated HTTP runtimes remain and interactive sessions need owner routing.
+- Validate interactive runner reservations across physical nodes. Language and
+  analyzer processes remain isolated HTTP runtimes without broker credentials;
+  the trusted execution worker consumes the common RabbitMQ queue.

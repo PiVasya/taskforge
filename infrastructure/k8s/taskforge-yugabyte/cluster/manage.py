@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""One Kubernetes API, one RF3 Yugabyte universe, one authenticated app Secret.
+
+No command uninstalls K3s, deletes a PVC, adopts another universe or rotates an
+existing password. `ensure` installs only an explicitly new, owned database.
+It does not upgrade the database when application images are deployed.
+"""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+sys.path.insert(0, str(HERE.parent))
+from ysql_security import (SERVICES, NAME, HEX, RELATIONS, require, db_name,
+                           role_name, hba_rules, init_credentials,
+                           read_credentials, scram_verifier, ident, lit,
+                           ownership_plan)
+
+CLUSTER_ANNOTATION = 'taskforge.io/cluster-id'
+UNIVERSE_ANNOTATION = 'taskforge.io/yugabyte-universe'
+STATE = 'taskforge-yugabyte-state'
+SECRET = 'taskforge-db-connections'
+SQL_SERVICE = 'taskforge-ysql'
+DEFAULT_DATABASE = {'release': 'tf-yugabyte-v2', 'prefix': 'taskforge-v2-yb',
+                    'chartVersion': '2026.1.2', 'storageClass': 'local-path',
+                    'masterStorage': '10Gi', 'tserverStorage': '30Gi'}
+
+
+def load_config(path):
+    c = json.loads(Path(path).expanduser().read_text())
+    require(isinstance(c, dict) and c.get('schemaVersion') == 1, 'Expected single-cluster configuration schemaVersion=1')
+    require(str(uuid.UUID(c['clusterId'])) == c['clusterId'], 'Invalid clusterId')
+    for key in ('clusterName', 'namespace', 'dbNamespace'):
+        require(isinstance(c.get(key), str) and NAME.fullmatch(c[key]), 'Invalid '+key)
+    require(c['namespace'].startswith('taskforge-v2') and c['dbNamespace'].startswith('taskforge-v2')
+            and c['namespace'] != c['dbNamespace'], 'Use separate dedicated taskforge-v2 namespaces')
+    require(isinstance(c.get('clusterDomain'), str) and re.fullmatch(r'[a-z0-9]+(?:[.-][a-z0-9]+)*', c['clusterDomain']), 'Invalid clusterDomain')
+    require(isinstance(c.get('kubeconfig'), str) and c['kubeconfig'], 'One explicit kubeconfig is required')
+    require(isinstance(c.get('nodes'), list) and len(c['nodes']) >= 3, 'At least three nodes in one cluster are required')
+    for n in c['nodes']:
+        require(isinstance(n, dict) and isinstance(n.get('name'), str) and NAME.fullmatch(n['name']), 'Invalid node name')
+        require(isinstance(n.get('roles'), dict) and type(n['roles'].get('database')) is bool, 'Invalid database role')
+    require(len({n['name'] for n in c['nodes']}) == len(c['nodes']), 'Duplicate node name')
+    require(len(db_nodes(c)) >= 3, 'RF3 requires at least three database nodes')
+    d = {**DEFAULT_DATABASE, **c.get('database', {})}
+    require(d.get('mode') in ('new', 'existing'), 'Choose database.mode=new or existing explicitly')
+    require(d['chartVersion'] == '2026.1.2', 'Database chart is pinned to 2026.1.2; upgrades are separate maintenance')
+    for key in ('release', 'prefix', 'storageClass'):
+        require(isinstance(d[key], str) and NAME.fullmatch(d[key]), 'Invalid database '+key)
+    require(len(d['prefix']) <= 43, 'Yugabyte chart truncates longer prefixes')
+    for key in ('masterStorage', 'tserverStorage'):
+        require(isinstance(d[key], str) and re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', d[key]), 'Invalid database '+key)
+    c['database'] = d
+    c['kubeconfig'] = str(Path(c['kubeconfig']).expanduser().resolve())
+    return c
+
+
+def db_nodes(c):
+    return {n['name'] for n in c['nodes'] if n['roles'].get('database') is True}
+
+
+def pod(c, component, ordinal=0):
+    return f"{c['database']['prefix']}-yb-{component}-{ordinal}"
+
+
+def master_addresses(c):
+    return ','.join(f"{pod(c, 'master', i)}.{c['database']['prefix']}-yb-masters.{c['dbNamespace']}.svc.{c['clusterDomain']}:7100" for i in range(3))
+
+
+def service_host(c):
+    return f"{SQL_SERVICE}.{c['dbNamespace']}.svc.{c['clusterDomain']}"
+
+
+def active_hba():
+    # Administration and chart probes use a Unix socket behind Kubernetes exec
+    # RBAC. The bootstrap yugabyte password is never a TCP login route.
+    return [r for r in hba_rules() if not r.startswith('host all yugabyte ')]
+
+
+def values(c):
+    d = c['database']
+    result = {'fullnameOverride': d['prefix'], 'oldNamingStyle': False,
+              'domainName': c['clusterDomain'], 'enableLoadBalancer': False,
+              'isMultiAz': False, 'replicas': {'master': 3, 'tserver': len(db_nodes(c))},
+              'useOldPodDisruptionBudget': False,
+              'yugabytedUi': {'enabled': False}, 'tls': {'enabled': False},
+              'nodeSelector': {'taskforge.io/db-node': 'true'},
+              'storage': {'ephemeral': False},
+              'gflags': {'tserver': {'ysql_enable_auth': 'true',
+                                    'ysql_hba_conf_csv': ','.join(active_hba()),
+                                    'start_cql_proxy': 'false'}},
+              'resource': {
+                  'master': {'requests': {'cpu': '500m', 'memory': '1Gi'}, 'limits': {'cpu': '1', 'memory': '1Gi'}},
+                  'tserver': {'requests': {'cpu': '1', 'memory': '2Gi'}, 'limits': {'cpu': '2', 'memory': '2Gi'}}}}
+    for component in ('master', 'tserver'):
+        result['storage'][component] = {'count': 1, 'size': d[component+'Storage'], 'storageClass': d['storageClass']}
+        result[component] = {'readinessProbe': {'enabled': True}, 'affinity': {
+            'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [
+                {'matchFields': [{'key': 'metadata.name', 'operator': 'In', 'values': [node]}]}
+                for node in sorted(db_nodes(c))]}},
+            'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': [{
+                'labelSelector': {'matchLabels': {'app.kubernetes.io/name': 'yb-'+component, 'release': d['release']}},
+                'topologyKey': 'kubernetes.io/hostname'}]}}}
+    return result
+
+
+def metadata(c, name, namespace=None):
+    return {'name': name, 'namespace': namespace or c['dbNamespace'],
+            'labels': {'app.kubernetes.io/part-of': 'taskforge', 'taskforge.io/use': 'k3s-v2'},
+            'annotations': {CLUSTER_ANNOTATION: c['clusterId']}}
+
+
+def resources(c):
+    def ports(*numbers): return [{'protocol': 'TCP', 'port': n} for n in numbers]
+    selector = {'matchLabels': {'release': c['database']['release']}, 'matchExpressions': [
+        {'key': 'app.kubernetes.io/name', 'operator': 'In', 'values': ['yb-master', 'yb-tserver']}]}
+    sql_selector = {'app.kubernetes.io/name': 'yb-tserver', 'release': c['database']['release']}
+    dns = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'kube-system'}},
+           'podSelector': {'matchLabels': {'k8s-app': 'kube-dns'}}}
+    policy = {'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy', 'metadata': metadata(c, 'yugabyte-private'),
+              'spec': {'podSelector': selector, 'policyTypes': ['Ingress', 'Egress'],
+                       'ingress': [
+                           {'from': [{'podSelector': selector}], 'ports': ports(7100, 9100)},
+                           {'from': [{'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': c['namespace']}},
+                                      'podSelector': {'matchExpressions': [
+                                          {'key': 'app', 'operator': 'In', 'values': [s+'-api' for s in SERVICES]+['rating-worker']},
+                                          {'key': 'taskforge.io/execution-isolated', 'operator': 'DoesNotExist'},
+                                          {'key': 'taskforge.io/node-control', 'operator': 'DoesNotExist'}]}}], 'ports': ports(5433)}],
+                       'egress': [{'to': [{'podSelector': selector}], 'ports': ports(7100, 9100)},
+                                  {'to': [dns], 'ports': [{'protocol': p, 'port': 53} for p in ('TCP', 'UDP')]}]}}
+    result = [policy, {'apiVersion': 'v1', 'kind': 'Service', 'metadata': metadata(c, SQL_SERVICE),
+                       'spec': {'type': 'ClusterIP', 'selector': sql_selector,
+                                'ports': [{'name': 'ysql', 'protocol': 'TCP', 'port': 5433, 'targetPort': 5433}]}}]
+    # Chart PDB defaults vary by release. Explicit budgets protect voluntary
+    # eviction of both quorums, but never claim protection from physical loss.
+    for component in ('master', 'tserver'):
+        result.append({'apiVersion': 'policy/v1', 'kind': 'PodDisruptionBudget',
+                       'metadata': metadata(c, 'taskforge-yb-'+component),
+                       'spec': {'maxUnavailable': 1, 'selector': {'matchLabels': {
+                           'app.kubernetes.io/name': 'yb-'+component, 'release': c['database']['release']}}}})
+    return {'apiVersion': 'v1', 'kind': 'List', 'items': result}
+
+
+def render(c, output):
+    out = Path(output)
+    out.mkdir(parents=True, exist_ok=True)
+    for name, obj in (('helm-values.json', values(c)), ('resources.json', resources(c))):
+        (out/name).write_text(json.dumps(obj, indent=2)+'\n')
+    print('Rendered one RF3 release and one private YSQL endpoint; no cluster changes.')
+
+
+def kubectl_args(c):
+    require(Path(c['kubeconfig']).is_file(), 'Configured kubeconfig file is missing')
+    client = shutil.which('kubectl')
+    if client:
+        command = [client]
+    else:
+        client = shutil.which('k3s')
+        require(client is not None, 'kubectl or k3s is required')
+        command = [client, 'kubectl']
+    return [*command, '--kubeconfig', c['kubeconfig'], '--request-timeout=60s']
+
+
+def run(command, *, data=None, label='Operation', timeout=120, allow_failure=False):
+    result = subprocess.run(command, input=data, text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, timeout=timeout)
+    if allow_failure:
+        return result
+    # Never echo stderr or SQL arguments: they may contain credential verifiers.
+    require(result.returncode == 0, label+' failed; inspect locally without sharing credentials')
+    return result.stdout.strip()
+
+
+def kubectl(c, *args, **kwargs):
+    return run([*kubectl_args(c), *args], **kwargs)
+
+
+def verify_nodes(c):
+    info = Path(c['kubeconfig']).stat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o600,
+            'Kubeconfig must be an owner-only regular file (0600)')
+    context = json.loads(kubectl(c, 'config', 'view', '--minify', '-o', 'json'))
+    clusters = context.get('clusters', [])
+    require(len(clusters) == 1, 'Expected one selected Kubernetes context')
+    connection = clusters[0]['cluster']
+    require(connection.get('server', '').rstrip('/') == c['apiEndpoint'].rstrip('/')
+            and not connection.get('insecure-skip-tls-verify'), 'Kubernetes endpoint or TLS verification differs from the configuration')
+    nodes = json.loads(kubectl(c, 'get', 'nodes', '-o', 'json'))['items']
+    names = {n['metadata']['name'] for n in nodes}
+    require(names == {n['name'] for n in c['nodes']}, 'Kubeconfig does not expose the configured single-cluster node inventory')
+    for n in nodes:
+        require(n['metadata'].get('labels', {}).get(CLUSTER_ANNOTATION) == c['clusterId'],
+                'Kubernetes node does not belong to the configured TaskForge cluster')
+        configured = next(x for x in c['nodes'] if x['name'] == n['metadata']['name'])
+        require(configured['vpnAddress'] in {a['address'] for a in n.get('status', {}).get('addresses', []) if a.get('type') == 'InternalIP'},
+                'Kubernetes node InternalIP does not match the configured private VPN address')
+        if n['metadata']['name'] not in db_nodes(c):
+            continue
+        require(n['metadata'].get('labels', {}).get('taskforge.io/db-node') == 'true'
+                and not n.get('spec', {}).get('unschedulable')
+                and any(x.get('type') == 'Ready' and x.get('status') == 'True' for x in n.get('status', {}).get('conditions', [])),
+                'Three Ready schedulable database nodes with the database label are required')
+
+
+def ensure_namespace(c, namespace, *, create=False):
+    raw = kubectl(c, 'get', 'namespace', namespace, '--ignore-not-found', '-o', 'json')
+    if not raw:
+        require(create, 'Required owned namespace is missing: '+namespace)
+        obj = {'apiVersion': 'v1', 'kind': 'Namespace', 'metadata': metadata(c, namespace)}
+        obj['metadata'].pop('namespace')
+        kubectl(c, 'create', '-f', '-', data=json.dumps(obj), label='Create owned namespace')
+        return
+    obj = json.loads(raw)
+    require(obj['metadata'].get('annotations', {}).get(CLUSTER_ANNOTATION) == c['clusterId']
+            and obj['metadata'].get('labels', {}).get('taskforge.io/use') == 'k3s-v2',
+            'Refusing foreign namespace: '+namespace)
+
+
+def get_state(c):
+    raw = kubectl(c, '-n', c['dbNamespace'], 'get', 'configmap', STATE, '--ignore-not-found', '-o', 'json')
+    if not raw: return None
+    obj = json.loads(raw)
+    require(obj['metadata'].get('annotations', {}).get(CLUSTER_ANNOTATION) == c['clusterId'], 'Database state belongs to another cluster')
+    return obj
+
+
+def values_hash(c):
+    return hashlib.sha256(json.dumps(values(c), sort_keys=True).encode()).hexdigest()
+
+
+def save_state(c, data, existing=None):
+    obj = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': metadata(c, STATE), 'data': data}
+    if existing:
+        obj['metadata']['resourceVersion'] = existing['metadata']['resourceVersion']
+    kubectl(c, 'replace' if existing else 'create', '-f', '-', data=json.dumps(obj), label='Pin database state')
+
+
+def admin(c, command):
+    return kubectl(c, '-n', c['dbNamespace'], 'exec', pod(c, 'master'), '-c', 'yb-master', '--',
+                   '/home/yugabyte/bin/yb-admin', '--master_addresses', master_addresses(c), command,
+                   label='yb-admin '+command)
+
+
+def sql(c, database, query, *, service=None, password='', ordinal=0, allow_failure=False):
+    if service is None:
+        # A local socket is the only superuser path; no secret is needed or
+        # copied to another node. Kubernetes exec remains an administrator right.
+        # Preserve database before replacing positional parameters for socket discovery.
+        shell = 'database=$1; set -- /tmp/.yb.*; [ "$#" -eq 1 ] && [ -d "$1" ]; exec ysqlsh -X -w -h "$1" -p 5433 -U yugabyte -d "$database" -v ON_ERROR_STOP=1 -Atq'
+        args, data = ['sh', '-ec', shell, 'ysql', database], query+'\n'
+    else:
+        require('\n' not in password and '\r' not in password, 'Invalid credential input')
+        shell = 'IFS= read -r PGPASSWORD; export PGPASSWORD; export PGSSLMODE=disable PGCONNECT_TIMEOUT=10; exec ysqlsh -X -w -h 127.0.0.1 -p 5433 -U "$1" -d "$2" -v ON_ERROR_STOP=1 -Atq'
+        args, data = ['sh', '-ec', shell, 'ysql', role_name(service), database], password+'\n'+query+'\n'
+    return kubectl(c, '-n', c['dbNamespace'], 'exec', '-i', pod(c, 'tserver', ordinal), '-c', 'yb-tserver', '--', *args,
+                   data=data, label='YSQL request', allow_failure=allow_failure)
+
+
+def verify_cluster(c, *, initial=False, allow_restore=False):
+    verify_nodes(c)
+    ensure_namespace(c, c['dbNamespace'])
+    state = get_state(c)
+    require(state is not None, 'Missing owned database state')
+    require(allow_restore or state['data'].get('restoreState') != 'in-progress',
+            'Database restore is incomplete; application startup is blocked')
+    require(state['data'].get('valuesHash') == values_hash(c), 'Database configuration changed; an explicit reviewed database upgrade is required')
+    for component in ('master', 'tserver'):
+        count = 3 if component == 'master' else len(db_nodes(c))
+        items = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'pods', '-l',
+                                  f"app.kubernetes.io/name=yb-{component},release={c['database']['release']}", '-o', 'json'))['items']
+        require({p['metadata']['name'] for p in items} == {pod(c, component, i) for i in range(count)}
+                and len({p.get('spec', {}).get('nodeName') for p in items}) == count
+                and {p.get('spec', {}).get('nodeName') for p in items} <= db_nodes(c)
+                and all(any(x.get('type') == 'Ready' and x.get('status') == 'True' for x in p.get('status', {}).get('conditions', [])) for p in items),
+                'Expected Ready '+component+' pods on distinct configured database hosts')
+    config = json.loads(admin(c, 'get_universe_config'))
+    universe = config.get('universeUuid') or config.get('clusterUuid')
+    require(isinstance(universe, str) and str(uuid.UUID(universe)) == universe, 'Invalid universe identity')
+    pinned = state['data'].get('universeUuid')
+    require(pinned == universe or (initial and not pinned and state['data'].get('phase') == 'installing'), 'Wrong universe UUID; never adopt another database implicitly')
+    info = config.get('replicationInfo', {})
+    require(not info.get('readReplicas'), 'Unexpected read replica configuration')
+    rf = info.get('liveReplicas', {}).get('numReplicas', 0)
+    require(rf in (0, 3), 'Expected RF3, not RF='+str(rf))
+    if rf == 0:
+        # A new universe may leave RF unset in placement metadata. Check all
+        # runtime flags so a leadership change cannot silently turn RF into 1.
+        for i in range(3):
+            flags = json.loads(kubectl(c, '-n', c['dbNamespace'], 'exec', pod(c, 'master', i), '-c', 'yb-master', '--',
+                                       'curl', '--fail', '--silent', '--show-error', '--max-time', '10',
+                                       'http://127.0.0.1:7000/api/v1/varz')).get('flags', [])
+            require([str(f.get('value')) for f in flags if f.get('name') == 'replication_factor'] == ['3'], 'Master runtime replication_factor is not 3')
+    masters = [r.split() for r in admin(c, 'list_all_masters').splitlines()[1:] if r.strip()]
+    require(len(masters) == 3 and all(len(r) >= 4 and r[2] == 'ALIVE' for r in masters)
+            and sorted(r[3] for r in masters) == ['FOLLOWER', 'FOLLOWER', 'LEADER']
+            and {r[1] for r in masters} == set(master_addresses(c).split(','))
+            and len({r[0] for r in masters}) == 3, 'No healthy three-member master quorum')
+    servers = [r.split() for r in admin(c, 'list_all_tablet_servers').splitlines()[1:] if r.strip()]
+    expected_servers = {f"{pod(c, 'tserver', i)}.{c['database']['prefix']}-yb-tservers.{c['dbNamespace']}.svc.{c['clusterDomain']}:9100" for i in range(len(db_nodes(c)))}
+    require(len(servers) == len(db_nodes(c)) and all(len(r) >= 4 and r[3] == 'ALIVE' for r in servers)
+            and {r[1] for r in servers} == expected_servers
+            and len({r[0] for r in servers}) == len(servers), 'Unexpected tablet-server membership')
+    require(sql(c, 'yugabyte', 'SELECT count(*) FROM yb_servers();') == str(len(db_nodes(c))), 'YSQL tablet-server count differs from configured database nodes')
+    return universe
+
+
+def verify_service(c):
+    svc = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'service', SQL_SERVICE, '-o', 'json'))
+    require(svc['spec'].get('type', 'ClusterIP') == 'ClusterIP' and not svc['spec'].get('externalIPs')
+            and svc['spec'].get('clusterIP') not in (None, '', 'None')
+            and not svc['spec'].get('publishNotReadyAddresses'), 'YSQL endpoint must be private and route only Ready pods')
+    slices = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'endpointslices', '-l', 'kubernetes.io/service-name='+SQL_SERVICE, '-o', 'json'))['items']
+    targets = {ep.get('targetRef', {}).get('name') for x in slices
+               if any(p.get('port') == 5433 and p.get('protocol', 'TCP') == 'TCP' for p in x.get('ports', []))
+               for ep in x.get('endpoints', []) if ep.get('conditions', {}).get('ready') is True}
+    require(targets == {pod(c, 'tserver', i) for i in range(len(db_nodes(c)))}, 'YSQL Service does not expose all three Ready tablet servers')
+
+
+def role_status(c, service, verifier):
+    role = role_name(service)
+    query = f"""SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname={lit(role)}) THEN 'absent'
+    WHEN EXISTS (SELECT 1 FROM pg_authid a WHERE rolname={lit(role)} AND rolcanlogin AND rolinherit
+      AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+      AND rolpassword={lit(verifier)} AND rolconnlimit=-1 AND rolvaliduntil IS NULL
+      AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=a.oid OR roleid=a.oid))
+    THEN 'matches' ELSE 'conflict' END;"""
+    return sql(c, 'yugabyte', query)
+
+
+def provision(c, credentials):
+    verify_cluster(c)
+    tables = json.loads((ROOT/'tools/database-splitter/table-ownership-map.json').read_text())
+    require(set(tables) == set(SERVICES), 'Service ownership inventory changed')
+    # Read every existing database and role before any DDL. Unknown ownership
+    # and credential mismatches never become an implicit password rotation.
+    states, plans, exists = {}, {}, {}
+    for service in SERVICES:
+        states[service] = role_status(c, service, scram_verifier(credentials[service]))
+        require(states[service] in ('absent', 'matches'), 'Credential or privilege conflict for '+role_name(service))
+        exists[service] = sql(c, 'yugabyte', f"SELECT count(*) FROM pg_database WHERE datname={lit(db_name(service))};") == '1'
+        if exists[service]:
+            extra = sql(c, db_name(service), "SELECT count(*) FROM pg_namespace n WHERE n.nspname NOT IN ('public','information_schema') AND n.nspname NOT LIKE 'pg_%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_namespace'::regclass AND d.objid=n.oid AND d.deptype='e');")
+            require(extra == '0', 'Unexpected schema in '+service)
+            plans[service] = ownership_plan(service, json.loads(sql(c, db_name(service), RELATIONS)), tables[service])
+        else:
+            plans[service] = ownership_plan(service, [], tables[service])
+    for service in SERVICES:
+        if states[service] == 'absent':
+            sql(c, 'yugabyte', f"CREATE ROLE {role_name(service)} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD {lit(scram_verifier(credentials[service]))};")
+        if not exists[service]:
+            sql(c, 'yugabyte', f'CREATE DATABASE {db_name(service)};')
+        for statement in plans[service]:
+            sql(c, db_name(service), statement)
+    print('Prepared 11 isolated database roles without changing existing passwords.')
+
+
+def verify_auth(c, credentials):
+    for i in range(len(db_nodes(c))):
+        flags = kubectl(c, '-n', c['dbNamespace'], 'exec', pod(c, 'tserver', i), '-c', 'yb-tserver', '--',
+                        'grep', '-E', '^--(ysql_enable_auth|ysql_hba_conf_csv)=', '/tmp/yugabyte/tserver/conf/server.conf').splitlines()
+        require('--ysql_enable_auth=true' in flags and '--ysql_hba_conf_csv='+','.join(active_hba()) in flags, 'Unexpected active HBA configuration')
+        for index, service in enumerate(SERVICES):
+            password = credentials[service]['password']
+            require(sql(c, db_name(service), 'SELECT current_user, current_database();', service=service, password=password, ordinal=i)
+                    == role_name(service)+'|'+db_name(service), 'Service login failed: '+service)
+            for bad in ('', 'invalid-password-for-authentication-check'):
+                res = sql(c, db_name(service), 'SELECT 1;', service=service, password=bad, ordinal=i, allow_failure=True)
+                require(res.returncode != 0 and ('password authentication failed' in res.stderr or 'no password supplied' in res.stderr), 'Password rejection not verified: '+service)
+            other = SERVICES[(index+1) % len(SERVICES)]
+            res = sql(c, db_name(other), 'SELECT 1;', service=service, password=password, ordinal=i, allow_failure=True)
+            require(res.returncode != 0 and ('pg_hba.conf' in res.stderr or 'permission denied for database' in res.stderr), 'Cross-database denial not verified: '+service)
+        print(f'PASS: tablet server {i}: 11 roles, passwords and database isolation')
+
+
+def connections(c, credentials):
+    result = {service+'-api': f'Host={service_host(c)};Port=5433;Database={db_name(service)};Username={role_name(service)};Password={credentials[service]["password"]};SSL Mode=Disable;Timeout=60;Command Timeout=90;Maximum Pool Size=4' for service in SERVICES}
+    result['rating-worker'] = result['solutions-api']
+    return result
+
+
+def publish(c, credentials, *, verified=False):
+    universe = verify_cluster(c)
+    verify_service(c)
+    ensure_namespace(c, c['namespace'])
+    if not verified: verify_auth(c, credentials)
+    annotations = {CLUSTER_ANNOTATION: c['clusterId'], UNIVERSE_ANNOTATION: universe}
+    payload = {k: base64.b64encode(v.encode()).decode() for k, v in connections(c, credentials).items()}
+    raw = kubectl(c, '-n', c['namespace'], 'get', 'secret', SECRET, '--ignore-not-found', '-o', 'json')
+    if raw:
+        obj = json.loads(raw)
+        require(all(obj['metadata'].get('annotations', {}).get(k) == v for k, v in annotations.items())
+                and obj.get('data') == payload, 'Existing database secret differs; explicit credential migration is required')
+        print('Authenticated database secret already matches.')
+        return
+    obj = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': metadata(c, SECRET, c['namespace']), 'type': 'Opaque', 'data': payload}
+    obj['metadata']['annotations'] = annotations
+    kubectl(c, 'create', '-f', '-', data=json.dumps(obj), label='Publish database secret')
+    print('Published one authenticated database secret for all application nodes.')
+
+
+def ensure(c, credential_file):
+    verify_nodes(c)
+    ensure_namespace(c, c['dbNamespace'], create=c['database']['mode'] == 'new')
+    ensure_namespace(c, c['namespace'], create=c['database']['mode'] == 'new')
+    state = get_state(c)
+    if state is None:
+        require(c['database']['mode'] == 'new', 'Existing mode requires a previously pinned universe')
+        objects = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'statefulsets,pods,pvc,services,secrets,configmaps', '-o', 'json'))['items']
+        foreign = [o for o in objects if not (o['kind'] == 'ConfigMap' and o['metadata']['name'] == 'kube-root-ca.crt')]
+        require(not foreign, 'Refusing database bootstrap in a non-empty namespace; use a reviewed data migration')
+        if not Path(credential_file).expanduser().exists(): init_credentials(credential_file)
+        credentials = read_credentials(credential_file)
+        save_state(c, {'phase': 'installing', 'valuesHash': values_hash(c), 'chartVersion': c['database']['chartVersion']})
+        state = get_state(c)
+    else:
+        credentials = read_credentials(credential_file)
+        require(state['data'].get('valuesHash') == values_hash(c), 'Database configuration changed; automatic upgrade is disabled')
+    require(state['data'].get('phase') in ('installing', 'ready'), 'Unknown database installation state')
+    if state['data']['phase'] == 'installing':
+        require(c['database']['mode'] == 'new', 'Resume initial bootstrap with the same explicitly new configuration')
+        helm = shutil.which('helm')
+        require(helm is not None, 'Helm is required for initial database installation')
+        with tempfile.TemporaryDirectory(prefix='taskforge-yb-values-') as tmp:
+            file = Path(tmp)/'values.json'; file.write_text(json.dumps(values(c)))
+            # No --atomic: failed bootstrap must never delete the PVCs. An
+            # interrupted initial installation may be resumed with the same values.
+            print('Installing the owned single-cluster RF3 database; waiting for Ready pods.', flush=True)
+            run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', c['database']['release'],
+                 '--repo', 'https://charts.yugabyte.com', 'yugabyte', '--namespace', c['dbNamespace'],
+                 '--version', c['database']['chartVersion'], '--values', str(file), '--no-hooks', '--wait', '--timeout', '20m'],
+                label='Initial Yugabyte installation', timeout=1260)
+        universe = verify_cluster(c, initial=True)
+        data = dict(state['data'], phase='ready', universeUuid=universe)
+        save_state(c, data, state)
+    verify_cluster(c)
+    kubectl(c, 'apply', '-f', '-', data=json.dumps(resources(c)), label='Private database Service and policy')
+    provision(c, credentials)
+    verify_service(c)
+    verify_auth(c, credentials)
+    publish(c, credentials, verified=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    p = sub.add_parser('render'); p.add_argument('config'); p.add_argument('output')
+    p = sub.add_parser('check'); p.add_argument('config')
+    for name in ('ensure', 'provision', 'publish', 'verify'):
+        p = sub.add_parser(name); p.add_argument('config'); p.add_argument('credentials')
+    args = parser.parse_args()
+    try:
+        c = load_config(args.config)
+        if args.command == 'render': render(c, args.output)
+        elif args.command == 'ensure': ensure(c, args.credentials)
+        elif args.command == 'check':
+            verify_cluster(c); verify_service(c); print('PASS: one RF3 universe on three physical nodes in one Kubernetes cluster')
+        else:
+            credentials = read_credentials(args.credentials)
+            if args.command == 'provision': provision(c, credentials)
+            elif args.command == 'publish': publish(c, credentials)
+            else:
+                verify_cluster(c); verify_service(c); verify_auth(c, credentials)
+        return 0
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as exc:
+        print('BLOCKED: '+(str(exc) if type(exc) is ValueError else type(exc).__name__), file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

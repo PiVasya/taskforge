@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Offline behavior/contract tests for single-cluster DB lifecycle and transfer.
+
+These tests never contact Kubernetes and are not live RF3/failover evidence.
+"""
+import copy
+import csv
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+DIR = ROOT/'infrastructure/k8s/taskforge-yugabyte/cluster'
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, file)
+    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    return module
+
+
+m = load('single_cluster_yb', DIR/'manage.py')
+migration = load('single_cluster_transfer', DIR/'migrate.py')
+
+
+class SingleCluster(unittest.TestCase):
+    def setUp(self):
+        self.c = m.load_config(ROOT/'devops/cluster/cluster.example.json')
+        self.creds = {s: {'password': f'{i+1:064x}', 'salt': f'{i+1:032x}'} for i, s in enumerate(m.SERVICES)}
+
+    def test_one_release_three_distinct_hosts_and_ready_private_sql_service(self):
+        v = m.values(self.c)
+        self.assertFalse(v['isMultiAz'])
+        self.assertEqual(v['replicas'], {'master': 3, 'tserver': 3})
+        for component in ('master', 'tserver'):
+            anti = v[component]['affinity']['podAntiAffinity']['requiredDuringSchedulingIgnoredDuringExecution'][0]
+            self.assertEqual(anti['topologyKey'], 'kubernetes.io/hostname')
+            self.assertEqual(anti['labelSelector']['matchLabels'], {'app.kubernetes.io/name': 'yb-'+component, 'release': self.c['database']['release']})
+            terms = v[component]['affinity']['nodeAffinity']['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms']
+            # Kubernetes field selectors accept exactly one value for In; terms are ORed.
+            eligible = set()
+            for term in terms:
+                self.assertEqual(len(term['matchFields']), 1)
+                field = term['matchFields'][0]
+                self.assertEqual((field['key'], field['operator']), ('metadata.name', 'In'))
+                self.assertEqual(len(field['values']), 1)
+                eligible.add(field['values'][0])
+            self.assertEqual(eligible, m.db_nodes(self.c))
+        self.assertFalse(v['useOldPodDisruptionBudget'])  # avoid two matching eviction budgets
+        objs = m.resources(self.c)['items']
+        service = next(o for o in objs if o['kind'] == 'Service')
+        self.assertEqual(service['spec']['type'], 'ClusterIP')
+        self.assertFalse(service['spec'].get('publishNotReadyAddresses', False))
+        self.assertEqual(service['spec']['ports'][0]['port'], 5433)
+        policy = next(o for o in objs if o['kind'] == 'NetworkPolicy')['spec']
+        self.assertNotIn('ipBlock', json.dumps(policy))
+        source = policy['ingress'][1]['from'][0]
+        self.assertEqual(source['namespaceSelector']['matchLabels']['kubernetes.io/metadata.name'], self.c['namespace'])
+        self.assertIn({'key': 'taskforge.io/execution-isolated', 'operator': 'DoesNotExist'}, source['podSelector']['matchExpressions'])
+
+    def test_extra_compute_nodes_do_not_change_database_layout(self):
+        c = copy.deepcopy(self.c)
+        c['nodes'].append({'name': 'compute-four', 'roles': {'database': False}})
+        self.assertEqual(m.values(c), m.values(self.c))
+        c['nodes'][-1]['roles']['database'] = True
+        self.assertEqual(m.values(c)['replicas'], {'master': 3, 'tserver': 4})
+        self.assertNotEqual(m.values_hash(c), m.values_hash(self.c))
+
+    def test_scram_hba_has_no_tcp_administrator_and_no_csv_quote_regression(self):
+        flags = m.values(self.c)['gflags']['tserver']
+        self.assertEqual(flags['ysql_enable_auth'], 'true')
+        self.assertEqual(list(csv.reader([flags['ysql_hba_conf_csv']], strict=True)), [m.active_hba()])
+        self.assertEqual([r for r in m.active_hba() if 'trust' in r], ['local all yugabyte trust'])
+        self.assertFalse(any(r.startswith('host all yugabyte') for r in m.active_hba()))
+        self.assertEqual(m.active_hba()[-1], 'host all all all reject')
+        connections = m.connections(self.c, self.creds)
+        self.assertEqual(len(connections), 12)
+        self.assertEqual(connections['rating-worker'], connections['solutions-api'])
+        self.assertTrue(all('Host=taskforge-ysql.taskforge-v2-db.svc.cluster.local;' in x for x in connections.values()))
+        self.assertTrue(all('Username=yugabyte;' not in x for x in connections.values()))
+
+    def test_foreign_namespace_refused_without_writes(self):
+        foreign = json.dumps({'metadata': {'labels': {'taskforge.io/use': 'k3s-v2'}, 'annotations': {m.CLUSTER_ANNOTATION: 'another-cluster'}}})
+        with patch.object(m, 'kubectl', return_value=foreign) as k:
+            with self.assertRaisesRegex(ValueError, 'foreign namespace'):
+                m.ensure_namespace(self.c, self.c['dbNamespace'], create=True)
+            self.assertEqual(k.call_count, 1)
+
+    def test_direct_db_cli_checks_endpoint_tls_cluster_identity_and_vpn_addresses(self):
+        c = copy.deepcopy(self.c)
+        context = {'clusters': [{'cluster': {'server': c['apiEndpoint']}}]}
+        nodes = {'items': [{'metadata': {'name': n['name'], 'labels': {m.CLUSTER_ANNOTATION: c['clusterId'], 'taskforge.io/db-node': 'true'}},
+                            'status': {'addresses': [{'type': 'InternalIP', 'address': n['vpnAddress']}],
+                                       'conditions': [{'type': 'Ready', 'status': 'True'}]}} for n in c['nodes']]}
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d)/'kubeconfig'; file.touch(mode=0o600); c['kubeconfig'] = str(file)
+            with patch.object(m, 'kubectl', side_effect=lambda c, *args: json.dumps(context if args[0] == 'config' else nodes)):
+                m.verify_nodes(c)
+                nodes['items'][0]['metadata']['labels'][m.CLUSTER_ANNOTATION] = 'foreign'
+                with self.assertRaisesRegex(ValueError, 'does not belong'): m.verify_nodes(c)
+                nodes['items'][0]['metadata']['labels'][m.CLUSTER_ANNOTATION] = c['clusterId']
+                nodes['items'][0]['status']['addresses'][0]['address'] = '127.0.0.1'
+                with self.assertRaisesRegex(ValueError, 'InternalIP'): m.verify_nodes(c)
+                context['clusters'][0]['cluster']['insecure-skip-tls-verify'] = True
+                with self.assertRaisesRegex(ValueError, 'TLS verification'): m.verify_nodes(c)
+
+    def test_bootstrap_refuses_any_existing_database_objects_before_generating_credentials(self):
+        existing = json.dumps({'items': [{'kind': 'PersistentVolumeClaim', 'metadata': {'name': 'existing-data'}}]})
+        with patch.object(m, 'verify_nodes'), patch.object(m, 'ensure_namespace'), patch.object(m, 'get_state', return_value=None), \
+             patch.object(m, 'kubectl', return_value=existing), patch.object(m, 'init_credentials') as init, patch.object(m, 'run') as command:
+            with self.assertRaisesRegex(ValueError, 'non-empty namespace'): m.ensure(self.c, '/unused/credentials')
+            init.assert_not_called(); command.assert_not_called()
+
+    def test_ordinary_up_does_not_run_helm_or_rotate_credentials(self):
+        state = {'data': {'phase': 'ready', 'valuesHash': m.values_hash(self.c)}}
+        with patch.object(m, 'verify_nodes'), patch.object(m, 'ensure_namespace'), patch.object(m, 'get_state', return_value=state), \
+             patch.object(m, 'read_credentials', return_value=self.creds), patch.object(m, 'verify_cluster'), \
+             patch.object(m, 'kubectl'), patch.object(m, 'provision'), patch.object(m, 'verify_service'), \
+             patch.object(m, 'verify_auth'), patch.object(m, 'publish'), patch.object(m, 'run') as command, patch.object(m, 'init_credentials') as init:
+            m.ensure(self.c, '/already-provisioned/credentials')
+            command.assert_not_called(); init.assert_not_called()
+            state['data']['valuesHash'] = 'changed'
+            with self.assertRaisesRegex(ValueError, 'automatic upgrade is disabled'): m.ensure(self.c, '/already-provisioned/credentials')
+
+    def test_network_failure_is_not_accepted_as_bad_password_proof(self):
+        flags = '--ysql_enable_auth=true\n--ysql_hba_conf_csv='+','.join(m.active_hba())
+        results = ['tf_identity|taskforge_k3s_identity', SimpleNamespace(returncode=1, stderr='connection refused')]
+        with patch.object(m, 'kubectl', return_value=flags), patch.object(m, 'sql', side_effect=results):
+            with self.assertRaisesRegex(ValueError, 'Password rejection not verified'): m.verify_auth(self.c, self.creds)
+
+    def test_publish_checks_auth_before_creating_secret(self):
+        with patch.object(m, 'verify_cluster', return_value='universe'), patch.object(m, 'verify_service'), \
+             patch.object(m, 'ensure_namespace'), patch.object(m, 'verify_auth', side_effect=ValueError('bad auth')), patch.object(m, 'kubectl') as k:
+            with self.assertRaisesRegex(ValueError, 'bad auth'): m.publish(self.c, self.creds)
+            k.assert_not_called()
+
+    def test_ysql_password_is_stdin_only_and_queries_do_not_use_shell_substitution(self):
+        with patch.object(m, 'kubectl', return_value='ok') as k:
+            m.sql(self.c, 'taskforge_k3s_identity', 'SELECT 1;', service='identity', password=self.creds['identity']['password'])
+            self.assertNotIn(self.creds['identity']['password'], str(k.call_args.args))
+            self.assertEqual(k.call_args.kwargs['data'], self.creds['identity']['password']+'\nSELECT 1;\n')
+            m.sql(self.c, 'yugabyte', 'SELECT version();')
+            self.assertNotIn('SELECT version()', str(k.call_args.args))
+
+    def test_wrong_universe_and_incomplete_restore_block_startup(self):
+        state = {'data': {'valuesHash': m.values_hash(self.c), 'restoreState': 'in-progress'}}
+        with patch.object(m, 'verify_nodes'), patch.object(m, 'ensure_namespace'), patch.object(m, 'get_state', return_value=state), patch.object(m, 'kubectl') as k:
+            with self.assertRaisesRegex(ValueError, 'restore is incomplete'): m.verify_cluster(self.c)
+            k.assert_not_called()
+
+
+class Transfer(unittest.TestCase):
+    def backup(self, directory):
+        manifest = {'format': 'taskforge-ysql-transfer-v1', 'writersStoppedByOperator': True,
+                    'sourceUniverseUuid': '469e8189-35c0-42e5-b819-c0bc62777061', 'sourceVersion': 'same-version', 'services': {}}
+        for s in m.SERVICES:
+            file = Path(directory)/(s+'.sql')
+            file.write_text('SELECT 1;\n'); file.chmod(0o600)
+            manifest['services'][s] = {'database': m.db_name(s), 'role': m.role_name(s), 'file': file.name,
+                                      'sha256': migration.hash_file(file), 'bytes': file.stat().st_size, 'relations': [], 'rowCounts': {}}
+        migration.save_private(Path(directory)/'manifest.json', manifest)
+        return manifest
+
+    def test_manifest_rejects_modified_file_incomplete_export_and_public_permissions(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.backup(d)
+            migration.load_backup(d)
+            file = Path(d)/'tasks.sql'; file.write_text('modified')
+            with self.assertRaisesRegex(ValueError, 'checksum mismatch'): migration.load_backup(d)
+            file.write_text('SELECT 1;\n'); file.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'mode 0600'): migration.load_backup(d)
+            file.chmod(0o600)
+            (Path(d)/'INCOMPLETE.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError, 'incomplete'): migration.load_backup(d)
+
+    def test_export_requires_stopped_writers_before_any_cluster_access(self):
+        with patch.object(migration, 'load_legacy') as load_source:
+            with self.assertRaisesRegex(ValueError, 'writers-stopped'):
+                migration.export('topology', 'site-b', 'kubeconfig', 'credentials', 'out', 'yes')
+            load_source.assert_not_called()
+
+    def test_restore_refuses_same_universe_and_target_clients_before_writes(self):
+        c = m.load_config(ROOT/'devops/cluster/cluster.example.json')
+        with tempfile.TemporaryDirectory() as d:
+            manifest = self.backup(d)
+            with patch.object(migration, 'read_credentials', return_value={}), \
+                 patch.object(migration.target, 'verify_cluster', return_value=manifest['sourceUniverseUuid']), \
+                 patch.object(migration.target, 'ensure_namespace'), \
+                 patch.object(migration.target, 'save_state') as write:
+                with self.assertRaisesRegex(ValueError, 'must be different'):
+                    migration.restore(c, 'credentials', d, 'empty-target-writers-stopped')
+                write.assert_not_called()
+            with patch.object(migration, 'read_credentials', return_value={}), \
+                 patch.object(migration.target, 'verify_cluster', return_value='target-universe'), \
+                 patch.object(migration.target, 'ensure_namespace'), \
+                 patch.object(migration.target, 'verify_auth'), \
+                 patch.object(migration.target, 'kubectl', return_value=json.dumps({'items': [{'metadata': {'name': 'api-running'}}]})), \
+                 patch.object(migration.target, 'save_state') as write:
+                with self.assertRaisesRegex(ValueError, 'must contain no pods'):
+                    migration.restore(c, 'credentials', d, 'empty-target-writers-stopped')
+                write.assert_not_called()
+
+    def test_restore_refuses_partial_import_instead_of_resetting_database(self):
+        c = m.load_config(ROOT/'devops/cluster/cluster.example.json')
+        with tempfile.TemporaryDirectory() as d:
+            self.backup(d)
+            with patch.object(migration, 'read_credentials', return_value={}), \
+                 patch.object(migration.target, 'verify_cluster', return_value='target-universe'), \
+                 patch.object(migration.target, 'ensure_namespace'), \
+                 patch.object(migration.target, 'verify_auth'), \
+                 patch.object(migration.target, 'kubectl', return_value='{"items":[]}'), \
+                 patch.object(migration.target, 'get_state', return_value={'data': {'restoreState': 'in-progress'}}), \
+                 patch.object(migration.target, 'save_state') as write, patch.object(migration.subprocess, 'Popen') as process:
+                with self.assertRaisesRegex(ValueError, 'already started'):
+                    migration.restore(c, 'credentials', d, 'empty-target-writers-stopped')
+                write.assert_not_called(); process.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

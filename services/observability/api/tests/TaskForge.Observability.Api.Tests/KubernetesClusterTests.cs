@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using TaskForge.Observability.Api.Services.Cluster;
 using Xunit;
 
@@ -48,5 +49,55 @@ public sealed class KubernetesClusterTests
         Assert.Equal(0, workload.Desired);
         Assert.Equal(0, workload.Ready);
         Assert.Equal(0, workload.Available);
+    }
+
+    [Fact]
+    public void FullApiDaemonSetShowsMissingNodeInsteadOfOneHealthyReplica()
+    {
+        using var json = JsonDocument.Parse("""
+            {"metadata":{"namespace":"taskforge-v2","name":"identity-api"},"spec":{},
+             "status":{"desiredNumberScheduled":3,"numberReady":2,"numberAvailable":1}}
+            """);
+        var workload = KubernetesClusterService.ParseWorkload(json.RootElement, "DaemonSet");
+        Assert.Equal(3, workload.Desired);
+        Assert.Equal(2, workload.Ready);
+        Assert.Equal(1, workload.Available);
+    }
+
+    [Fact]
+    public void UnscheduledDaemonSetDoesNotInventCapacity()
+    {
+        using var json = JsonDocument.Parse("""{"metadata":{"name":"identity-api"},"status":{}}""");
+        var workload = KubernetesClusterService.ParseWorkload(json.RootElement, "DaemonSet");
+        Assert.Equal(0, workload.Desired);
+        Assert.Equal(0, workload.Ready);
+        Assert.Equal(0, workload.Available);
+    }
+
+    [Fact]
+    public void SingleClusterUsesBothConfiguredNamespaces()
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["KubernetesTelemetry:Namespace"] = "taskforge-v2",
+            ["KubernetesTelemetry:DatabaseNamespace"] = "taskforge-v2-db"
+        }).Build();
+        Assert.Equal(new[] { "taskforge-v2", "taskforge-v2-db" }, KubernetesClusterService.ReadNamespaceConfiguration(config));
+    }
+
+    [Theory]
+    [InlineData("taskforge-v2", null)]
+    [InlineData(null, "taskforge-v2-db")]
+    [InlineData("taskforge-v2", "taskforge-v2")]
+    [InlineData("../kube-system", "taskforge-v2-db")]
+    [InlineData("", "taskforge-v2-db")]
+    public void InvalidOrPartialNamespaceConfigurationFailsClosed(string? app, string? database)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["KubernetesTelemetry:Namespace"] = app,
+            ["KubernetesTelemetry:DatabaseNamespace"] = database
+        }).Build();
+        Assert.Throws<InvalidOperationException>(() => KubernetesClusterService.ReadNamespaceConfiguration(config));
     }
 }
