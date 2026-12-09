@@ -40,6 +40,31 @@ class AllDotnetDockerContextTests(unittest.TestCase):
                 self.assertIn(Path('services') / Path(path).parts[1] / 'api' /
                               next((ROOT / path).parent.glob('*.csproj')).name, copied)
 
+    def test_multi_source_copy_preserves_stage_and_context_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ('helper.c', 'status.c', 'Program.cs', 'Example.csproj'):
+                (root / name).touch()
+            dockerfile = root / 'Dockerfile'
+            text = (
+                'FROM gcc AS sandbox\nWORKDIR /sandbox\nCOPY helper.c status.c ./\n'
+                'FROM dotnet-sdk AS build\nWORKDIR /src\n'
+                'COPY Program.cs Example.csproj ./\nRUN dotnet publish Example.csproj\n'
+            )
+            dockerfile.write_text(text, encoding='utf-8')
+            self.assertEqual(checker.published_sources(dockerfile, root), {
+                Path('Program.cs'), Path('Example.csproj'),
+            })
+            for broken in (
+                text.replace('status.c', 'missing.c'),
+                text.replace('status.c', '../outside.c'),
+                text.replace('Example.csproj ./', 'Example.csproj output'),
+            ):
+                with self.subTest(dockerfile=broken):
+                    dockerfile.write_text(broken, encoding='utf-8')
+                    with self.assertRaises(AssertionError):
+                        checker.published_sources(dockerfile, root)
+
     def test_local_build_outputs_do_not_become_container_source_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

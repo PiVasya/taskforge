@@ -52,27 +52,30 @@ def published_sources(dockerfile: Path, context: Path) -> set[Path]:
         if not line.startswith('COPY '):
             continue
         parts = shlex.split(line)
-        if len(parts) != 3 or any(token.startswith('--') for token in parts[1:]):
+        if len(parts) < 3 or any(token.startswith('--') for token in parts[1:]):
             raise AssertionError(f'Unsupported pre-publish COPY in {dockerfile}: {line}')
-        src, dest = parts[1:]
-        if '*' in src or '$' in src or '*' in dest or '$' in dest:
-            raise AssertionError(f'Variable/glob COPY requires explicit parser support: {dockerfile}: {line}')
-        source = (context / src).resolve()
-        if not source.exists() or not source.is_relative_to(context.resolve()):
-            raise AssertionError(f'Docker COPY source is outside build context or missing: {dockerfile}: {src}')
-        destination = Path(dest.lstrip('/'))
-        if source.is_file():
-            if dest.endswith('/') or dest in ('.', './'):
-                destination = destination / source.name
-            copies.add(destination)
-        else:
-            for directory, children, files in os.walk(source):
-                children[:] = [name for name in children if name not in {
-                    'bin', 'obj', '.git', 'node_modules', 'TestResults', 'coverage',
-                }]
-                for name in files:
-                    file = Path(directory) / name
-                    copies.add(destination / file.relative_to(source))
+        *sources, dest = parts[1:]
+        if len(sources) > 1 and not dest.endswith('/'):
+            raise AssertionError(f'Multi-source COPY requires a directory destination: {dockerfile}: {line}')
+        for src in sources:
+            if '*' in src or '$' in src or '*' in dest or '$' in dest:
+                raise AssertionError(f'Variable/glob COPY requires explicit parser support: {dockerfile}: {line}')
+            source = (context / src).resolve()
+            if not source.exists() or not source.is_relative_to(context.resolve()):
+                raise AssertionError(f'Docker COPY source is outside build context or missing: {dockerfile}: {src}')
+            destination = Path(dest.lstrip('/'))
+            if source.is_file():
+                if dest.endswith('/') or dest in ('.', './'):
+                    destination = destination / source.name
+                copies.add(destination)
+            else:
+                for directory, children, files in os.walk(source):
+                    children[:] = [name for name in children if name not in {
+                        'bin', 'obj', '.git', 'node_modules', 'TestResults', 'coverage',
+                    }]
+                    for name in files:
+                        file = Path(directory) / name
+                        copies.add(destination / file.relative_to(source))
     if not found_publish or workdir != '/src':
         raise AssertionError(f'Unexpected .NET build stage in {dockerfile}: publish={found_publish}, WORKDIR={workdir}')
     return copies
