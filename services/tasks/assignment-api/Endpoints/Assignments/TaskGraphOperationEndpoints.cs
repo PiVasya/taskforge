@@ -43,9 +43,18 @@ internal static partial class AssignmentApiEndpoints
     private static IResult ImportStopped(Guid id) => HttpResults.Conflict(new { code = "IMPORT_OPERATION_STOPPED", operationId = id,
         message = "Операция прекращена без отката. Её нельзя продолжить." });
 
+    internal static JsonObject CompactImportJournalResponse(JsonObject response)
+    {
+        // Do not persist a second copy of the assignment records in a graph
+        // receipt. The UUID mappings and entity audit are the durable result.
+        if (response["taskGraph"] is JsonObject)
+            response.Remove("assignments");
+        return response;
+    }
+
     private static IResult ReplayImport(TaskGraphImportOperation operation)
     {
-        var value = JsonNode.Parse(operation.ResponseJson!)!.AsObject();
+        var value = CompactImportJournalResponse(JsonNode.Parse(operation.ResponseJson!)!.AsObject());
         value["operationId"] = operation.Id.ToString("D");
         value["operationState"] = operation.State;
         return HttpResults.Json(value, ImportJournalJson);
@@ -54,7 +63,8 @@ internal static partial class AssignmentApiEndpoints
     private static object ImportOperationView(TaskGraphImportOperation op) => new
     {
         operationId = op.Id, op.CourseId, op.State, op.RequestHash, op.AttemptCount, op.CreatedAt, op.UpdatedAt,
-        response = JournalValue(op.ResponseJson), mapRequest = JournalValue(op.MapRequestJson),
+        response = op.ResponseJson is null ? null : CompactImportJournalResponse(JsonNode.Parse(op.ResponseJson)!.AsObject()),
+        mapRequest = JournalValue(op.MapRequestJson),
         mapResponse = JournalValue(op.MapResponseJson), error = JournalValue(op.LastErrorJson),
         audit = JournalValue(op.AuditJson)
     };
@@ -214,7 +224,7 @@ internal static partial class AssignmentApiEndpoints
                     if (layoutOnly) AddLayoutOnlyEntityAudit(resultNode);
                     else await AddImportEntityAudit(db, before, resultNode, ct, snapshotOptions);
                     LogImportPhase(http, elapsed, "audit.done");
-                    op.ResponseJson = resultNode.ToJsonString(ImportJournalJson);
+                    op.ResponseJson = CompactImportJournalResponse(resultNode).ToJsonString(ImportJournalJson);
                     var response = ImportJsonIdentity.Read(op.ResponseJson);
                     op.State = response.TryGetProperty("taskGraph", out var graph) && graph.ValueKind == JsonValueKind.Object
                         ? "data-committed" : "completed";

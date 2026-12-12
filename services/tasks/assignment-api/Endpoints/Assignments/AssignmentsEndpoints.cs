@@ -1083,11 +1083,16 @@ internal static partial class AssignmentApiEndpoints
                 };
             }
 
-            var processedAssignments = processed.Select(x => x.Assignment).ToList();
-            LogImportPhase(http, applyElapsed, "apply.readback-start", processedAssignments.Count, taskGraph?.Courses.Count ?? 0);
-            var processedDtos = processedAssignments.Select(x => new
-            { x.Id, x.CourseId, x.Type, x.Title, x.Rating, x.IsVisible, x.Language }).ToArray();
-            LogImportPhase(http, applyElapsed, "apply.done", processedAssignments.Count, taskGraph?.Courses.Count ?? 0);
+            // The graph receipt already maps every committed task to its UUID.
+            // Only the legacy, non-graph import still returns assignment DTOs.
+            var processedDtos = taskGraph is null
+                ? processed.Select(x => new
+                {
+                    x.Assignment.Id, x.Assignment.CourseId, x.Assignment.Type,
+                    x.Assignment.Title, x.Assignment.Rating, x.Assignment.IsVisible, x.Assignment.Language
+                }).ToArray()
+                : null;
+            LogImportPhase(http, applyElapsed, "apply.done", processed.Count, taskGraph?.Courses.Count ?? 0);
             return Microsoft.AspNetCore.Http.Results.Ok(new
             {
                 createdCount = created.Count,

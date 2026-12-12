@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Behavioral deployment boundaries; never contact a live cluster or SSH host."""
 import copy
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -87,6 +89,135 @@ class RolloutKube(MemoryKube):
 
 
 class DeployTests(unittest.TestCase):
+    def seed_fixture(self, directory):
+        c = example()
+        for node in c['nodes'][1:]:
+            node['roles']['server'] = False
+        c = config.validate(c)
+        state = Path(directory)
+        kube_file = state / 'kubeconfig'
+        kube_file.touch(mode=0o600)
+        c['kubeconfig'] = str(kube_file)
+        ca = b'reviewed-seed-ca-fixture'
+        fingerprint = hashlib.sha256(ca).hexdigest()
+        uid = '5c6f7af3-9049-4a1b-9793-65c6c2b9fde0'
+        (state / 'server-token').write_text('K10'+fingerprint+'::server:fixture-token\n')
+        (state / 'server-token').chmod(0o600)
+        proof = state / 'proof'
+        proof.mkdir(mode=0o700)
+        seed = c['nodes'][0]
+        (proof / 'config-safe.txt').write_text('\n'.join([
+            'node-name: '+seed['name'], 'node-ip: '+seed['vpnAddress'], 'bind-address: '+seed['vpnAddress'],
+            'advertise-address: '+seed['vpnAddress'], 'cluster-cidr: '+c['podCIDR'], 'service-cidr: '+c['serviceCIDR'],
+            'cluster-dns: '+c['clusterDNS'], 'flannel-iface: '+c['vpnInterface'], 'secrets-encryption: true',
+            'disable:', '  - traefik', '  - servicelb', '']))
+        (proof / 'datastore-check.txt').write_text('sqlite-only\n')
+        (proof / 'ca-sha256.txt').write_text(fingerprint+'  server-ca.crt\n')
+        for file in proof.iterdir(): file.chmod(0o600)
+        actual = nodes(c)['items'][0]
+        actual['metadata']['labels'] = {'node-role.kubernetes.io/control-plane': 'true'}
+        actual['metadata']['resourceVersion'] = '12'
+        actual['status']['nodeInfo'] = {'kubeletVersion': c['k3sVersion']}
+        actual['spec'] = {'podCIDR': '10.52.0.0/24'}
+
+        class SeedKube(MemoryKube):
+            def __init__(self):
+                super().__init__(c)
+                self.objects[('nodes', None, None)] = {'items': [actual]}
+                self.objects[('namespace', 'kube-system', None)] = {'metadata': {'uid': uid}}
+                self.objects[('namespaces', None, None)] = {'items': [{'metadata': {'name': n}} for n in ('default', 'kube-system', 'kube-public', 'kube-node-lease', 'taskforge-old')]}
+                self.objects[('service', 'kubernetes', 'default')] = {'spec': {'clusterIP': '10.53.0.1'}}
+                self.objects[('service', 'kube-dns', 'kube-system')] = {'spec': {'clusterIP': c['clusterDNS']}}
+                self.objects[('services', None, 'default')] = {'items': [{'metadata': {'name': 'kubernetes'}, 'spec': {'type': 'ClusterIP'}}]}
+                self.objects[('services', None, 'kube-system')] = {'items': [{'metadata': {'name': 'kube-dns'}, 'spec': {'type': 'ClusterIP'}}]}
+                self.objects[('deployments', None, 'kube-system')] = {'items': [
+                    {'metadata': {'name': name}, 'status': {'readyReplicas': 1}}
+                    for name in ('coredns', 'local-path-provisioner')]}
+            def get(self, kind, name=None, namespace=None):
+                if kind in ('pods', 'deployments', 'statefulsets', 'daemonsets', 'cronjobs', 'jobs', 'replicasets', 'services'):
+                    return copy.deepcopy(self.objects.get((kind, name, namespace), {'items': []}))
+                return super().get(kind, name, namespace)
+            def run(self, *args, **kwargs):
+                self.commands.append(args)
+                if args[:2] == ('config', 'view'):
+                    return json.dumps({'clusters': [{'cluster': {'server': c['apiEndpoint'], 'certificate-authority-data': base64.b64encode(ca).decode()}}]})
+                return ''
+        return c, state, SeedKube(), uid, fingerprint, proof
+
+    def test_seed_adoption_rejects_foreign_or_active_resources_before_writes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            c, state, kube, uid, fingerprint, proof = self.seed_fixture(temporary)
+            for bad_uid, bad_ca in (('2c6f7af3-9049-4a1b-9793-65c6c2b9fde0', fingerprint), (uid, '0'*64)):
+                with self.assertRaises(ValueError):
+                    tf.adopt_seed(c, state, kube, bad_uid, bad_ca, proof, ['taskforge-old'])
+            kube.objects[('pods', None, 'taskforge-old')] = {'items': [{'metadata': {'name': 'old-db'}}]}
+            with self.assertRaisesRegex(ValueError, 'non-system pods'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            self.assertFalse((state / 'cluster-binding.json').exists())
+            self.assertFalse(any(args[0] == 'label' for args in kube.commands))
+
+    def test_seed_adoption_rejects_unreviewed_system_workloads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            c, state, kube, uid, fingerprint, proof = self.seed_fixture(temporary)
+            kube.objects[('daemonsets', None, 'kube-system')] = {'items': [{'metadata': {'name': 'foreign'}}]}
+            with self.assertRaisesRegex(ValueError, 'unreviewed system daemonsets'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            self.assertFalse((state/'cluster-binding.json').exists())
+            self.assertFalse(any(args[0] == 'label' for args in kube.commands))
+
+    def test_seed_adoption_refuses_unreviewed_network_services(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            c, state, kube, uid, fingerprint, proof = self.seed_fixture(temporary)
+            kube.objects[('services', None, 'taskforge-old')] = {'items': [
+                {'metadata': {'name': 'old-public-service'}, 'spec': {'type': 'NodePort'}}]}
+            with self.assertRaisesRegex(ValueError, 'unreviewed services'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            self.assertFalse((state/'cluster-binding.json').exists())
+            self.assertFalse(any(args[0] == 'label' for args in kube.commands))
+
+    def test_seed_adoption_binds_exact_ca_uid_and_labels_only_reviewed_node(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            c, state, kube, uid, fingerprint, proof = self.seed_fixture(temporary)
+            tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            self.assertEqual(json.loads((state/'cluster-binding.json').read_text()), {'clusterId': c['clusterId'], 'kubeSystemUid': uid})
+            labels = [args for args in kube.commands if args[0] == 'label']
+            self.assertEqual(len(labels), 1)
+            self.assertEqual(labels[0][1:3], ('node', 'taskforge-91'))
+            self.assertIn('--resource-version=12', labels[0])
+
+    def test_seed_adoption_refuses_unknown_namespaces_dns_and_unbound_token(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            c, state, kube, uid, fingerprint, proof = self.seed_fixture(temporary)
+            kube.objects[('namespaces', None, None)]['items'].append({'metadata': {'name': 'foreign'}})
+            with self.assertRaisesRegex(ValueError, 'unreviewed namespaces'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            kube.objects[('namespaces', None, None)]['items'].pop()
+            kube.objects[('configmap', 'coredns-custom', 'kube-system')] = {'data': {'old.server': 'forward old'}}
+            with self.assertRaisesRegex(ValueError, 'custom DNS'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            kube.objects.pop(('configmap', 'coredns-custom', 'kube-system'))
+            (state/'server-token').write_text('K10'+'f'*64+'::server:wrong\n')
+            with self.assertRaisesRegex(ValueError, 'not bound'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            self.assertFalse((state/'cluster-binding.json').exists())
+            self.assertFalse(any(args[0] == 'label' for args in kube.commands))
+
+    def test_seed_adoption_refuses_stale_or_mismatched_server_proof(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            c, state, kube, uid, fingerprint, proof = self.seed_fixture(temporary)
+            file = proof/'config-safe.txt'
+            os.utime(file, (1, 1))
+            with self.assertRaisesRegex(ValueError, 'proof is stale'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            os.utime(file, None)
+            (proof/'ca-sha256.txt').write_text('0'*64+'  server-ca.crt\n')
+            with self.assertRaisesRegex(ValueError, 'host CA proof differs'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            (proof/'ca-sha256.txt').write_text(fingerprint+'  server-ca.crt\n')
+            (proof/'datastore-check.txt').write_text('external-datastore\n')
+            with self.assertRaisesRegex(ValueError, 'not verified'):
+                tf.adopt_seed(c, state, kube, uid, fingerprint, proof, ['taskforge-old'])
+            self.assertFalse(any(args[0] == 'label' for args in kube.commands))
     def test_multicluster_topology_cannot_enter_new_path(self):
         c = example()
         c['sites'] = [{'id': 'pc'}, {'id': 'site-b'}, {'id': 'site-c'}]
@@ -155,6 +286,57 @@ class DeployTests(unittest.TestCase):
             c['nodes'][2]['sshPort'] = port
             with self.subTest(port=port), self.assertRaisesRegex(ValueError, 'Invalid node SSH port'):
                 config.validate(c)
+
+    def test_local_agent_requires_reviewed_hostname_vpn_and_no_old_k3s(self):
+        c = example()
+        node = c['nodes'][2]
+        node['roles']['server'] = False
+        node['local'] = True
+        node['vpnInterface'] = 'wg-taskforge-pc'
+        data = json.dumps([{'addr_info': [{'local': node['vpnAddress']}]}])
+        with patch.object(bootstrap.socket, 'gethostname', return_value=node['name']), \
+             patch.object(bootstrap.subprocess, 'check_output', return_value=data), \
+             patch.object(bootstrap.Path, 'exists', return_value=False), \
+             patch.object(bootstrap.shutil, 'which', return_value='/bin/fixture'):
+            bootstrap.local_preflight(c, node)
+            with patch.object(bootstrap.socket, 'gethostname', return_value='wrong-host'):
+                with self.assertRaisesRegex(ValueError, 'hostname'):
+                    bootstrap.local_preflight(c, node)
+            with patch.object(bootstrap.Path, 'exists', return_value=True):
+                with self.assertRaisesRegex(ValueError, 'Existing local K3s'):
+                    bootstrap.local_preflight(c, node)
+
+    def test_local_agent_install_uses_sudo_without_ssh(self):
+        c = example()
+        c['nodes'][1]['roles']['server'] = False
+        node = c['nodes'][2]
+        node['roles']['server'] = False
+        node['local'] = True
+        node['vpnInterface'] = 'wg-taskforge-pc'
+        c = config.validate(c)
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            kube_file = state/'kubeconfig'
+            kube_file.touch(mode=0o600)
+            c['kubeconfig'] = str(kube_file)
+            token = state/'server-token'
+            token.write_text('K10'+'a'*64+'::server:fixture\n')
+            token.chmod(0o600)
+            seen = []
+            def execute(args, **kwargs):
+                seen.append(args)
+                self.assertEqual(args[:2], ['sudo', 'python3'])
+                staged = Path(args[2]).parent
+                self.assertEqual(json.loads((staged/'install.json').read_text())['vpnInterface'], 'wg-taskforge-pc')
+                self.assertEqual((staged/'token').read_text(), token.read_text())
+                return subprocess.CompletedProcess(args, 0)
+            with patch.object(bootstrap, 'local_preflight') as local, \
+                 patch.object(bootstrap, 'remote_preflight') as remote, \
+                 patch.object(bootstrap.subprocess, 'run', side_effect=execute):
+                bootstrap.install(c, state, node['name'])
+            local.assert_called_once()
+            remote.assert_not_called()
+            self.assertEqual(len(seen), 1)
 
     def test_api_endpoint_server_is_bootstrapped_first_even_when_inventory_reordered(self):
         c = example()

@@ -7,6 +7,7 @@ import base64
 import copy
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -111,6 +113,153 @@ def verify_nodes(c, nodes):
         is_server = 'node-role.kubernetes.io/control-plane' in labels or 'node-role.kubernetes.io/master' in labels
         require(is_server == spec['roles']['server'], 'Control-plane membership differs: ' + name)
     return actual
+
+
+def adopt_seed(c, state, kube, expected_uid, expected_ca, proof_dir, legacy_namespaces):
+    """Explicitly register a reviewed, inactive single-server seed; never clean it."""
+    import re
+    import uuid
+    from bootstrap import bootstrap_server
+    from config import NAME
+
+    require(len([n for n in c['nodes'] if n['roles']['server']]) == 1,
+            'Seed adoption requires exactly one configured server')
+    require(str(uuid.UUID(expected_uid)) == expected_uid and re.fullmatch(r'[a-f0-9]{64}', expected_ca),
+            'Supply the exact reviewed kube-system UID and CA SHA-256')
+    require(len(set(legacy_namespaces)) == len(legacy_namespaces)
+            and all(NAME.fullmatch(n) and not n.startswith('kube-') for n in legacy_namespaces),
+            'Invalid or duplicate approved legacy namespace')
+    private_file(Path(c['kubeconfig']))
+    context = json.loads(kube.run('config', 'view', '--minify', '--raw', '-o', 'json'))
+    clusters = context.get('clusters', [])
+    require(len(clusters) == 1, 'Expected exactly one selected Kubernetes cluster')
+    connection = clusters[0]['cluster']
+    require(connection.get('server', '').rstrip('/') == c['apiEndpoint'].rstrip('/')
+            and not connection.get('insecure-skip-tls-verify'), 'Seed API endpoint or TLS settings differ')
+    try:
+        ca = base64.b64decode(connection.get('certificate-authority-data', ''), validate=True)
+    except (ValueError, TypeError):
+        raise ValueError('Seed kubeconfig must contain the reviewed CA certificate') from None
+    require(ca and hashlib.sha256(ca).hexdigest() == expected_ca, 'Seed CA fingerprint differs')
+    system = kube.get('namespace', 'kube-system')
+    require(system and system['metadata']['uid'] == expected_uid, 'Seed kube-system UID differs')
+
+    seed = bootstrap_server(c)
+    actual = kube.get('nodes')['items']
+    require(len(actual) == 1 and actual[0]['metadata']['name'] == seed['name'],
+            'Seed must contain exactly the reviewed server node')
+    node = actual[0]
+    labels = node['metadata'].get('labels', {})
+    require('node-role.kubernetes.io/control-plane' in labels or 'node-role.kubernetes.io/master' in labels,
+            'Seed node is not a control-plane server')
+    require(seed['vpnAddress'] in {a['address'] for a in node['status'].get('addresses', []) if a['type'] == 'InternalIP'}
+            and any(q['type'] == 'Ready' and q['status'] == 'True' for q in node['status'].get('conditions', [])),
+            'Seed node VPN address or readiness differs')
+    require(node['status']['nodeInfo']['kubeletVersion'] == c['k3sVersion'], 'Seed K3s version differs')
+    require(ipaddress.ip_network(node['spec']['podCIDR']).subnet_of(ipaddress.ip_network(c['podCIDR'])),
+            'Seed node Pod CIDR differs')
+    service = kube.get('service', 'kubernetes', 'default')
+    dns = kube.get('service', 'kube-dns', 'kube-system')
+    require(service['spec']['clusterIP'] == str(ipaddress.ip_network(c['serviceCIDR']).network_address + 1)
+            and dns['spec']['clusterIP'] == c['clusterDNS'], 'Seed Service CIDR or DNS differs')
+
+    proof_dir = Path(proof_dir).expanduser().resolve()
+    proof = proof_dir / 'config-safe.txt'
+    datastore = proof_dir / 'datastore-check.txt'
+    proof_ca = proof_dir / 'ca-sha256.txt'
+    for path in (proof, datastore, proof_ca):
+        private_file(path)
+        require(0 <= time.time() - path.stat().st_mtime <= 900,
+                'Seed proof is stale; repeat the privileged read-only inspection')
+    require(proof_ca.read_text().split()[:1] == [expected_ca], 'Seed host CA proof differs')
+    fields, disabled = {}, set()
+    for line in proof.read_text().splitlines():
+        if line.startswith('  - '):
+            disabled.add(line[4:].strip())
+        elif ':' in line and not line.startswith(' '):
+            key, value = line.split(':', 1)
+            require(key not in fields, 'Duplicate seed proof field')
+            fields[key] = value.strip().strip("'\"")
+    expected = {'node-name': seed['name'], 'node-ip': seed['vpnAddress'], 'bind-address': seed['vpnAddress'],
+                'advertise-address': seed['vpnAddress'], 'cluster-cidr': c['podCIDR'], 'service-cidr': c['serviceCIDR'],
+                'cluster-dns': c['clusterDNS'], 'flannel-iface': seed.get('vpnInterface', c['vpnInterface']),
+                'secrets-encryption': 'true'}
+    require(all(fields.get(key) == value for key, value in expected.items())
+            and fields.get('cluster-domain', 'cluster.local') == c['clusterDomain']
+            and fields.get('flannel-backend', 'vxlan') == 'vxlan'
+            and fields.get('cluster-init', 'false') == 'false'
+            and {'traefik', 'servicelb'} <= disabled, 'Seed configuration proof differs')
+    require(datastore.read_text().strip() == 'sqlite-only', 'Seed datastore is not verified as local SQLite only')
+
+    allowed = {'default', 'kube-system', 'kube-public', 'kube-node-lease', *legacy_namespaces}
+    namespaces = {n['metadata']['name'] for n in kube.get('namespaces')['items']}
+    require(namespaces <= allowed and {'default', 'kube-system'} <= namespaces,
+            'Seed contains unreviewed namespaces')
+    require(c['namespace'] not in namespaces and c['dbNamespace'] not in namespaces,
+            'Refusing to adopt pre-existing application or database namespaces')
+    for ns in sorted(namespaces):
+        expected_services = {'kubernetes'} if ns == 'default' else {'kube-dns'} if ns == 'kube-system' else set()
+        services = kube.get('services', namespace=ns)['items']
+        require({item['metadata']['name'] for item in services} == expected_services
+                and all(item.get('spec', {}).get('type', 'ClusterIP') == 'ClusterIP'
+                        and not item.get('spec', {}).get('externalIPs') for item in services),
+                'Seed contains unreviewed services in ' + ns)
+    # Accept only the reviewed minimal K3s system workload set. Other addons
+    # require a separate inventory and must not silently enter this cluster.
+    system_deployments = kube.get('deployments', namespace='kube-system')['items']
+    require({item['metadata']['name'] for item in system_deployments} == {'coredns', 'local-path-provisioner'},
+            'Seed has unexpected system deployments')
+    require(all(item.get('status', {}).get('readyReplicas', 0) >= 1 for item in system_deployments),
+            'Seed system deployments are not ready')
+    for kind in ('statefulsets', 'daemonsets', 'cronjobs'):
+        require(not kube.get(kind, namespace='kube-system')['items'], 'Seed has unreviewed system ' + kind)
+    system_jobs = kube.get('jobs', namespace='kube-system')['items']
+    require(all(item['metadata']['name'] == 'helm-install-gateway-api-crd'
+                and item.get('status', {}).get('succeeded', 0) >= 1 for item in system_jobs),
+            'Seed has unexpected or active system jobs')
+    replicasets = kube.get('replicasets', namespace='kube-system')['items']
+    allowed_replicasets = set()
+    for item in replicasets:
+        owners = item['metadata'].get('ownerReferences', [])
+        require(len(owners) == 1 and owners[0].get('kind') == 'Deployment'
+                and owners[0].get('name') in {'coredns', 'local-path-provisioner'},
+                'Seed has an unreviewed system ReplicaSet')
+        allowed_replicasets.add(item['metadata']['name'])
+    for pod in kube.get('pods', namespace='kube-system')['items']:
+        owners = pod['metadata'].get('ownerReferences', [])
+        require(len(owners) == 1 and ((owners[0].get('kind') == 'ReplicaSet' and owners[0].get('name') in allowed_replicasets)
+                or (owners[0].get('kind') == 'Job' and owners[0].get('name') == 'helm-install-gateway-api-crd')),
+                'Seed has an unreviewed system pod')
+    for ns in sorted(namespaces - {'kube-system'}):
+        require(not kube.get('pods', namespace=ns)['items'], 'Seed still contains non-system pods in ' + ns)
+        for kind in ('deployments', 'statefulsets'):
+            require(all(item.get('spec', {}).get('replicas', 1) == 0 for item in kube.get(kind, namespace=ns)['items']),
+                    'Seed still contains active ' + kind + ' in ' + ns)
+        require(not kube.get('daemonsets', namespace=ns)['items']
+                and not kube.get('cronjobs', namespace=ns)['items']
+                and not kube.get('jobs', namespace=ns)['items'], 'Seed has remaining controllers in ' + ns)
+    custom_dns = kube.get('configmap', 'coredns-custom', 'kube-system')
+    require(not custom_dns or not custom_dns.get('data'), 'Seed still contains custom DNS zones')
+    wanted = node_labels(c, seed)
+    require(all(key not in labels or labels[key] == value for key, value in wanted.items()),
+            'Seed node has conflicting TaskForge labels')
+
+    token_file = state / 'server-token'
+    private_file(token_file)
+    token = token_file.read_text().strip()
+    require(re.fullmatch(r'K10' + expected_ca + r'::server:[^\s]+', token),
+            'Seed server token is missing or not bound to the reviewed CA')
+    binding = {'clusterId': c['clusterId'], 'kubeSystemUid': expected_uid}
+    binding_file = state / 'cluster-binding.json'
+    if binding_file.exists():
+        private_file(binding_file)
+        require(json.loads(binding_file.read_text()) == binding, 'Saved cluster binding differs')
+    else:
+        json_new(binding_file, binding)
+    # Guard against a concurrent node change between inspection and labeling.
+    kube.run('label', 'node', seed['name'], *[key + '=' + value for key, value in wanted.items()],
+             '--overwrite=false', '--resource-version=' + node['metadata']['resourceVersion'])
+    print('Reviewed seed registered. Join only separately prepared agents; no workloads or data were removed.')
 
 
 def guard(c, state, kube, initialize=False, allow_unbound=False):
@@ -477,6 +626,11 @@ def main(argv=None):
     restore.add_argument('--ack', required=True, choices=('empty-target-writers-stopped',))
     bootstrap = commands.add_parser('bootstrap', help='install/join only clean hosts; never merge current clusters')
     bootstrap.add_argument('--node', help='join one new node from the same inventory')
+    bootstrap.add_argument('--adopt-seed', action='store_true', help='register one explicitly reviewed, inactive existing server')
+    bootstrap.add_argument('--expected-uid', help='exact reviewed kube-system UID for seed adoption')
+    bootstrap.add_argument('--expected-ca-sha256', help='exact reviewed CA PEM SHA-256 for seed adoption')
+    bootstrap.add_argument('--seed-proof-dir', type=Path, help='fresh private server configuration/datastore inspection')
+    bootstrap.add_argument('--legacy-namespace', action='append', default=[], help='explicitly reviewed inactive legacy namespace; repeat as needed')
     bundle = commands.add_parser('export', help='export a deploy-only directory for taskforge-deploy/k3s')
     bundle.add_argument('out', type=Path)
     bundle.add_argument('--code-only', action='store_true', help='CI tooling artifact only; no fabricated image release')
@@ -524,6 +678,14 @@ def main(argv=None):
             resolve_release(c, args.config, images)
         elif args.command == 'bootstrap':
             from bootstrap import bootstrap_server, install
+            if args.adopt_seed:
+                require(not args.node and args.expected_uid and args.expected_ca_sha256 and args.seed_proof_dir,
+                        'Seed adoption needs UID, CA fingerprint and fresh proof; it cannot join a node')
+                adopt_seed(c, state, Kube(c), args.expected_uid, args.expected_ca_sha256,
+                           args.seed_proof_dir, args.legacy_namespace)
+                return 0
+            require(not (args.expected_uid or args.expected_ca_sha256 or args.seed_proof_dir or args.legacy_namespace),
+                    'Seed verification arguments require --adopt-seed')
             require(not Path(c['kubeconfig']).exists() or args.node, 'Existing kubeconfig is preserved; bootstrap a named new node only')
             require(Path(c['kubeconfig']).exists() or not (state / 'cluster-binding.json').exists(),
                     'Restore the bound kubeconfig before enrolling nodes; an existing cluster must not be reinitialized')

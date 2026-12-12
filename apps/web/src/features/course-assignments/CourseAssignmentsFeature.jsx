@@ -1006,13 +1006,21 @@ export default function CourseAssignmentsPage() {
       const op = importJournal.operation;
       if (!op?.response) return;
       lastImportDiffRef.current = { operationId: op.operationId, diff: jsonImportDiff };
-      setJsonImportDiffOpen(false);
-      // Reload the authoritative map before applying a confirmed rebase.
-      setImportReloadKey((n) => n + 1);
-      installImportedGraph(op, { replaceConflicted: ['map-conflict', 'map-rejected'].includes(op.state), attempt: Date.now(),
-        taskGraph: { ...op.response.taskGraph, apply: { ...op.response.taskGraph.apply,
-          connections: jsonImportOptions.updateConnections, connectionAccess: jsonImportOptions.updateConnectionAccess,
-          layout: jsonImportOptions.updateLayout, connectionMode: jsonImportOptions.connectionMode } } });
+      const context = importContextRef.current;
+      setJsonImportBusy(true);
+      try {
+        // Reload the authoritative map before applying a confirmed rebase.
+        setImportReloadKey((n) => n + 1);
+        await installImportedGraph(op, { replaceConflicted: ['map-conflict', 'map-rejected'].includes(op.state), attempt: Date.now(),
+          taskGraph: { ...op.response.taskGraph, apply: { ...op.response.taskGraph.apply,
+            connections: jsonImportOptions.updateConnections, connectionAccess: jsonImportOptions.updateConnectionAccess,
+            layout: jsonImportOptions.updateLayout, connectionMode: jsonImportOptions.connectionMode } } });
+        if (context === importContextRef.current) setJsonImportDiffOpen(false);
+      } catch (error) {
+        if (context === importContextRef.current) handleApiError(error, notify, 'Не удалось получить импортированные задания. Повторите сохранение карты.');
+      } finally {
+        if (context === importContextRef.current) setJsonImportBusy(false);
+      }
       return;
     }
     await applyJsonImport(jsonImportParsed);

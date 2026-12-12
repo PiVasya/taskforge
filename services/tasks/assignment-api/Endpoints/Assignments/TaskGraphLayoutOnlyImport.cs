@@ -81,7 +81,7 @@ internal static partial class AssignmentApiEndpoints
 
         var existing = await db.Assignments.AsNoTracking()
             .Where(x => taskIds.Contains(x.Id))
-            .Select(x => new { x.Id, x.CourseId, x.Title, x.Type, x.Rating, x.IsVisible })
+            .Select(x => new { x.Id, x.CourseId, x.Type, x.IsVisible })
             .ToListAsync(ct);
         LogImportPhase(http, elapsed, "layout-only.assignments-loaded", existing.Count, graph.Courses.Count);
         var byId = existing.ToDictionary(x => x.Id);
@@ -137,7 +137,6 @@ internal static partial class AssignmentApiEndpoints
             });
 
         var mappedTasks = new JsonArray();
-        var assignmentDtos = new JsonArray();
         foreach (var task in graph.Tasks)
         {
             var id = Guid.Parse(task.Source.GetProperty("id").GetString()!);
@@ -151,16 +150,6 @@ internal static partial class AssignmentApiEndpoints
             };
             if (effectiveCourses.TryGetValue(assignment.CourseId, out var courseRef)) taskReceipt["course"] = courseRef;
             mappedTasks.Add(taskReceipt);
-            // The map client needs IDs and types; layout imports never return or mutate checks/content.
-            assignmentDtos.Add(new JsonObject
-            {
-                ["id"] = id,
-                ["courseId"] = assignment.CourseId,
-                ["type"] = assignment.Type,
-                ["title"] = assignment.Title,
-                ["rating"] = assignment.Rating,
-                ["isVisible"] = visibility.GetValueOrDefault(id, assignment.IsVisible)
-            });
         }
 
         var receipt = new JsonObject
@@ -196,7 +185,6 @@ internal static partial class AssignmentApiEndpoints
             deletedAssignmentIds = Array.Empty<Guid>(),
             createdCourseCount = 0,
             totalCount = graph.Tasks.Count,
-            assignments = assignmentDtos,
             taskGraph = receipt
         });
     }

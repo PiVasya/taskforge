@@ -155,3 +155,29 @@ test('saved graph diff remains available without a browser preview',()=>{
   const diff={previousVersion:7,savedVersion:8,nodes:{added:['n1'],removed:['n2'],changed:['n3']},edges:{added:['e1'],removed:['e2'],changed:[]}};
   assert.deepEqual(helpers.buildTaskGraphAudit({audit:{mapDiff:diff}}).mapDiff,diff);
 });
+
+
+test('compact receipt reads authoritative imported tasks in nested courses, not historic DTOs', async()=>{
+  const operation={operationId:uid(1),courseId:uid(2),state:'data-committed',response:{
+    createdCount:2,assignments:[{id:uid(10),title:'stale'}],
+    taskGraph:{courses:[{key:'sub',id:uid(3)}],tasks:[{key:'a',assignmentId:uid(10)},{key:'b',assignmentId:uid(11),course:'sub'}]}}};
+  let calls=0;
+  const request=await helpers.loadMapRequestFromOperation(operation,async root=>{
+    calls++; assert.equal(root,uid(2));
+    return [{id:uid(10),courseId:uid(2),title:'fresh'}, {id:uid(11),courseId:uid(3),title:'nested'}, {id:uid(12)}];
+  });
+  assert.equal(calls,1); assert.equal(request.operationId,operation.operationId);
+  assert.deepEqual(request.assignments.map(x=>x.title),['fresh','nested']);
+  assert.equal(request.summary.createdCount,2);
+  assert.equal(request.summary.assignments,undefined);
+});
+test('compact receipt rejects missing assignments and read errors without falling back to stale DTOs',async()=>{
+  const operation={operationId:uid(1),courseId:uid(2),response:{assignments:[{id:uid(10)}],taskGraph:{tasks:[{key:'a',assignmentId:uid(10)}]}}};
+  await assert.rejects(helpers.loadMapRequestFromOperation(operation,async()=>[]));
+  await assert.rejects(helpers.loadMapRequestFromOperation(operation,async()=>{throw Error('offline');}),/offline/);
+});
+test('deletion-only receipt needs no assignment read',async()=>{
+  const operation={operationId:uid(1),courseId:uid(2),response:{taskGraph:{tasks:[],deleteTasks:[uid(10)]}}};
+  const request=await helpers.loadMapRequestFromOperation(operation,async()=>{throw Error('unexpected read');});
+  assert.deepEqual(request.assignments,[]); assert.deepEqual(request.taskGraph.deleteTasks,[uid(10)]);
+});

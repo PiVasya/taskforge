@@ -9,6 +9,40 @@ namespace TaskForge.Tasks.Api.Tests;
 public sealed class TaskGraphJournalTests
 {
     [Fact]
+    public void GraphReceiptPreservesAuditAndRecoveryWithoutAssignmentCopies()
+    {
+        var created = Guid.NewGuid();
+        var deleted = Guid.NewGuid();
+        var response = JsonNode.Parse($$$"""
+            {"createdCount":1,"deletedCount":1,"assignments":[{"id":"{{{created:D}}}","testCases":[{"input":"private"}]}],
+             "taskGraph":{"tasks":[{"key":"new","assignmentId":"{{{created:D}}}"}],"connections":[],"deleteTasks":["{{{deleted:D}}}"]},
+             "entityChanges":[{"assignmentId":"{{{created:D}}}","action":"created"}]}
+            """)!.AsObject();
+        var expectedGraph = response["taskGraph"]!.DeepClone();
+        var expectedAudit = response["entityChanges"]!.DeepClone();
+        var compact = AssignmentApiEndpoints.CompactImportJournalResponse(response);
+        Assert.False(compact.ContainsKey("assignments"));
+        Assert.True(JsonNode.DeepEquals(expectedGraph, compact["taskGraph"]));
+        Assert.True(JsonNode.DeepEquals(expectedAudit, compact["entityChanges"]));
+        Assert.Equal(1, compact["createdCount"]!.GetValue<int>());
+        Assert.DoesNotContain("private", compact.ToJsonString());
+        Assert.True(AssignmentApiEndpoints.ImportReceiptAssignmentIds([deleted], compact).SetEquals([created, deleted]));
+        Assert.Same(compact, AssignmentApiEndpoints.CompactImportJournalResponse(compact));
+    }
+
+    [Fact]
+    public void LegacyReceiptStillReturnsAssignmentDtosAndAuditsTheirIds()
+    {
+        var id = Guid.NewGuid();
+        var response = JsonNode.Parse($$$"""
+            {"taskGraph":null,"assignments":[{"id":"{{{id:D}}}","title":"Legacy"}]}
+            """)!.AsObject();
+        var compact = AssignmentApiEndpoints.CompactImportJournalResponse(response);
+        Assert.Single(compact["assignments"]!.AsArray());
+        Assert.True(AssignmentApiEndpoints.ImportReceiptAssignmentIds([], compact).SetEquals([id]));
+    }
+
+    [Fact]
     public void LayoutOnlyImportUsesEffectiveScopesAndHonorsDisabledMutations()
     {
         var layout = JsonSerializer.SerializeToElement(new { positions = new Dictionary<string, object>

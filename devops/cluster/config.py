@@ -64,10 +64,12 @@ def validate(raw):
         require(re.fullmatch(r'(?:[a-z_][a-z0-9_-]*@)?[A-Za-z0-9][A-Za-z0-9.-]*', node['sshHost']), 'Invalid SSH host')
         require('sshPort' not in node or type(node['sshPort']) is int and 1 <= node['sshPort'] <= 65535,
                 'Invalid node SSH port')
+        require('local' not in node or type(node['local']) is bool, 'Invalid local-node setting')
         require(set(node['roles']) == {'server', 'fullApi', 'compute', 'database'}
                 and all(isinstance(v, bool) for v in node['roles'].values()), 'Node roles must be explicit booleans')
         names.add(node['name'])
         addresses.add(str(address))
+    require(sum(node.get('local', False) for node in c['nodes']) <= 1, 'At most one node may use local installation')
     servers = [n for n in c['nodes'] if n['roles']['server']]
     require(len(servers) == 1 or len(servers) >= 3 and len(servers) % 2 == 1,
             'Use one control-plane server (no HA), or an odd number >=3 for embedded etcd')

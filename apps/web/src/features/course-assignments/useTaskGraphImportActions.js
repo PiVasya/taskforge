@@ -2,18 +2,21 @@ import React from 'react';
 import { previewExportOptions, withPreviewMetadata } from './graphTransferModel';
 import { getCourseMap } from '../../api/courseMaps';
 import { captureTaskGraphPreviewSnapshot } from './taskGraphPreviewSnapshot';
-import { exportAssignmentsToJson, previewAssignmentsFromJson } from '../../api/assignments';
+import { exportAssignmentsToJson, previewAssignmentsFromJson, getAssignmentsByCourseTree } from '../../api/assignments';
 import { handleApiError } from '../../utils/handleApiError';
 import { buildTaskGraphImportDiff, DEFAULT_JSON_IMPORT_OPTIONS } from './courseTaskGraphJson';
-import { mapRecoveryPayload, mapRequestFromOperation } from './courseTaskGraphOperation';
+import { mapRecoveryPayload, loadMapRequestFromOperation } from './courseTaskGraphOperation';
 
 export default function useTaskGraphImportActions({ courseId, importContextRef, importJournal, jsonImportDiff, jsonImportOptions,
   lastImportDiffRef, jsonPreviewMapVersionRef, reloadAssignments, reloadCourseData, notify, setContentLayout, setGraphImportRequest,
   setJsonImportBusy, setJsonImportApplyError, setJsonImportDiffOpen, setJsonImportDialogOpen, setJsonImportDiff,
   setJsonImportParsed, setJsonMapRecovery, setJsonImportOptions, setJsonImportCurrentExport, setImportReloadKey }) {
-  const installImportedGraph = (operation, extra = {}) => {
+  const installImportedGraph = async (operation, extra = {}) => {
+    const context = importContextRef.current;
     if (String(operation?.courseId) !== String(courseId)) return;
-    const request = mapRequestFromOperation(operation, { expectedMapVersion: jsonPreviewMapVersionRef.current, ...extra });
+    const request = await loadMapRequestFromOperation(operation, getAssignmentsByCourseTree,
+      { expectedMapVersion: jsonPreviewMapVersionRef.current, ...extra });
+    if (context !== importContextRef.current || importJournal.getSnapshot().operation?.operationId !== operation.operationId) return;
     if (request) { setContentLayout('flow'); setGraphImportRequest(request); }
   };
 
@@ -26,12 +29,13 @@ export default function useTaskGraphImportActions({ courseId, importContextRef, 
       const operation = await importJournal.begin(parsed, { ...jsonImportOptions, expectedMapVersion: jsonPreviewMapVersionRef.current });
       if (context !== importContextRef.current) return;
       lastImportDiffRef.current = { operationId: operation.operationId, diff: jsonImportDiff };
-      setJsonImportDiffOpen(false); setJsonImportDialogOpen(false);
-      setJsonImportDiff(null); setJsonImportParsed(null);
       if (operation.state === 'completed') {
         await Promise.allSettled([reloadAssignments(), reloadCourseData()]);
-        notify.success('Импорт завершён.');
-      } else installImportedGraph(operation);
+        if (context === importContextRef.current) notify.success('Импорт завершён.');
+      } else await installImportedGraph(operation);
+      if (context !== importContextRef.current) return;
+      setJsonImportDiffOpen(false); setJsonImportDialogOpen(false);
+      setJsonImportDiff(null); setJsonImportParsed(null);
     } catch (error) {
       if (context === importContextRef.current) setJsonImportApplyError(handleApiError(error, false,
         'Результат импорта нужно проверить в журнале. Не создавайте новый импорт.'));

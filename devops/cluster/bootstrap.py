@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import tempfile
 from urllib.parse import urlsplit
@@ -61,6 +62,19 @@ command -v systemctl >/dev/null
     subprocess.run([*ssh, host, 'sh', '-s'], input=script, text=True, check=True, timeout=30)
 
 
+def local_preflight(c, node):
+    require(not node['roles']['server'], 'Local installation currently supports an agent only')
+    require(socket.gethostname() == node['name'], 'Local hostname does not match the reviewed node')
+    interface = node.get('vpnInterface', c['vpnInterface'])
+    addresses = json.loads(subprocess.check_output(['ip', '-j', 'address', 'show', 'dev', interface], text=True, timeout=10))
+    require(any(a.get('local') == node['vpnAddress'] for link in addresses for a in link.get('addr_info', [])),
+            'Local VPN interface or address does not match')
+    for path in ('/etc/rancher/k3s', '/var/lib/rancher/k3s', '/etc/systemd/system/k3s.service', '/etc/systemd/system/k3s-agent.service'):
+        require(not Path(path).exists(), 'Existing local K3s state; refusing to overwrite or join another cluster')
+    for name in ('python3', 'curl', 'systemctl', 'sudo'):
+        require(shutil.which(name) is not None, 'Missing local dependency: ' + name)
+
+
 def install(c, state, selected=None):
     selected_nodes = [n for n in c['nodes'] if selected is None or n['name'] == selected]
     require(selected_nodes, 'Unknown node name')
@@ -75,7 +89,10 @@ def install(c, state, selected=None):
     # today's three independent clusters as a group rather than partially joining.
     for node in selected_nodes:
         print(f"Checking clean host: {node['name']}", flush=True)
-        remote_preflight(node['sshHost'], node.get('sshPort'))
+        if node.get('local', False):
+            local_preflight(c, node)
+        else:
+            remote_preflight(node['sshHost'], node.get('sshPort'))
     import secrets
     if not token_file.exists():
         fd = os.open(token_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -101,6 +118,10 @@ def install(c, state, selected=None):
             shutil.copyfile(Path(__file__).with_name('install-node.py'), stage / 'install-node.py')
             for file in stage.iterdir():
                 file.chmod(0o600)
+            if node.get('local', False):
+                # The operator enters sudo locally; no SSH or new credentials.
+                subprocess.run(['sudo', 'python3', str(stage / 'install-node.py')], check=True)
+                continue
             remote = subprocess.check_output([*ssh, node['sshHost'], 'umask 077; mktemp -d /tmp/taskforge-enroll.XXXXXXXX'], text=True, timeout=30).strip()
             require(re.fullmatch(r'/tmp/taskforge-enroll\.[A-Za-z0-9]{8}', remote), 'Unexpected remote temporary path')
             try:

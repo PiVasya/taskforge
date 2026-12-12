@@ -177,11 +177,22 @@ internal static partial class AssignmentApiEndpoints
         return diff;
     }
 
-    private static async Task AddImportEntityAudit(TasksDbContext db, Dictionary<Guid, JsonObject> before, JsonObject response, CancellationToken ct, GraphExportOptions? options = null)
+    internal static HashSet<Guid> ImportReceiptAssignmentIds(IEnumerable<Guid> beforeIds, JsonObject response)
     {
-        var ids = before.Keys.ToHashSet();
+        var ids = beforeIds.ToHashSet();
+        // Canonical receipts carry UUIDs in taskGraph, including newly created
+        // tasks that were not present in the pre-import snapshot.
+        foreach (var row in response["taskGraph"]?["tasks"]?.AsArray() ?? new JsonArray())
+            if (Guid.TryParse(row?["assignmentId"]?.ToString(), out var id)) ids.Add(id);
+        // Compatibility with legacy receipts and non-graph imports.
         foreach (var row in response["assignments"]?.AsArray() ?? new JsonArray())
             if (Guid.TryParse(row?["id"]?.ToString(), out var id)) ids.Add(id);
+        return ids;
+    }
+
+    private static async Task AddImportEntityAudit(TasksDbContext db, Dictionary<Guid, JsonObject> before, JsonObject response, CancellationToken ct, GraphExportOptions? options = null)
+    {
+        var ids = ImportReceiptAssignmentIds(before.Keys, response);
         var after = await SnapshotImportAssignments(db, ids, ct, options);
         var changes = ids.Order().Select(id => ImportEntityChange(id, before.GetValueOrDefault(id), after.GetValueOrDefault(id))).ToArray();
         response["entityChanges"] = new JsonArray(changes.Select(x => (JsonNode)x).ToArray());

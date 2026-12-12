@@ -36,8 +36,33 @@ export function mapRequestFromOperation(operation, extra = {}) {
   const response = operation?.response;
   if (!response?.taskGraph || !operation?.operationId) return null;
   return { key: operation.operationId, operationId: operation.operationId, courseId: operation.courseId,
-    taskGraph: response.taskGraph, assignments: response.assignments || [], taskMappings: response.taskMappings || [],
-    summary: response, status: 'saving', attempt: 0, ...extra };
+    taskGraph: response.taskGraph, assignments: [], taskMappings: response.taskMappings || [],
+    summary: { createdCount: response.createdCount, updatedCount: response.updatedCount,
+      deletedCount: response.deletedCount, createdCourseCount: response.createdCourseCount },
+    status: 'saving', attempt: 0, ...extra };
+}
+
+// A durable receipt identifies tasks, but is not a second store of their DTOs.
+// Fetch the committed rows from the authoritative subtree API before placing
+// nodes, including tasks just created in new nested courses. Never substitute
+// stale editor data when the API cannot confirm a required ID.
+export async function loadMapRequestFromOperation(operation, readAssignments, extra = {}) {
+  const request = mapRequestFromOperation(operation, extra);
+  if (!request) return null;
+  const mappingByKey = new Map((request.taskMappings || []).map(x => [x.key, x.assignmentId]));
+  const required = new Set();
+  for (const task of request.taskGraph.tasks || []) {
+    const id = String(task.assignmentId || mappingByKey.get(task.key) || '').toLowerCase();
+    if (!id) throw new Error('В квитанции импорта отсутствует UUID задания.');
+    required.add(id);
+  }
+  if (!required.size) return request;
+  const rows = await readAssignments(operation.courseId);
+  if (!Array.isArray(rows)) throw new Error('Не удалось получить задания курса после импорта.');
+  const byId = new Map(rows.map(row => [String(row?.id || '').toLowerCase(), row]));
+  if ([...required].some(id => !byId.has(id)))
+    throw new Error('Не все импортированные задания доступны. Повторите сохранение карты через журнал.');
+  return { ...request, assignments: [...required].map(id => byId.get(id)) };
 }
 
 const auditScopes = new Set(['ids', 'content', 'checks', 'visibility', 'connections', 'connectionAccess', 'layout']);
