@@ -54,9 +54,9 @@ internal static class EducationApiAccessService
             };
             var key = cfg["InternalApi:Key"] ?? cfg["TaskForgeInternalApi:ApiKey"] ?? cfg["TaskForge:InternalKey"] ?? Environment.GetEnvironmentVariable("TASKFORGE_INTERNAL_KEY");
             if (!string.IsNullOrWhiteSpace(key)) msg.Headers.TryAddWithoutValidation("X-Internal-Key", key);
-            using var response = await clients.CreateClient().SendAsync(msg, ct);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => clients.CreateClient().SendAsync(msg, ct));
             if (!response.IsSuccessStatusCode) return new List<UserAccessLevelDto>();
-            return await response.Content.ReadFromJsonAsync<List<UserAccessLevelDto>>(cancellationToken: ct) ?? new List<UserAccessLevelDto>();
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadFromJsonAsync<List<UserAccessLevelDto>>(cancellationToken: ct)) ?? new List<UserAccessLevelDto>();
         }
         catch
         {

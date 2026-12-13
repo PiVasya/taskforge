@@ -30,4 +30,7 @@
   <ItemGroup>
     <Compile Include="../../shared/Sql/*.cs" Link="Shared/Sql/%(Filename)%(Extension)" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Diagnostics/TaskForgeLatency.cs" Link="Shared/Diagnostics/TaskForgeLatency.cs" />
+  </ItemGroup>
 </Project>

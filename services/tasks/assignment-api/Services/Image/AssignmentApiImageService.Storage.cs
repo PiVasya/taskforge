@@ -31,8 +31,8 @@ internal static partial class AssignmentApiImageService
             var url = $"{ServiceUrl(cfg, "FilesApi", "http://files-api:8080")}/api/internal/files/{EscapeFileKeyForUrl(test.ExpectedImageKey)}";
             using var msg = new HttpRequestMessage(HttpMethod.Get, url);
             AddInternalKey(msg, cfg);
-            using var response = await client.SendAsync(msg, ct);
-            var bytes = await response.Content.ReadAsByteArrayAsync(ct);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
+            var bytes = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsByteArrayAsync(ct));
             if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"Не удалось получить эталонную картинку из S3/files-api: {(int)response.StatusCode} {System.Text.Encoding.UTF8.GetString(bytes)}");
             var contentType = response.Content.Headers.ContentType?.MediaType ?? test.ExpectedImageContentType ?? "image/png";
             return new LoadedImageBytes(bytes, contentType, test.ExpectedImageFileName ?? Path.GetFileName(test.ExpectedImageKey));
@@ -60,8 +60,8 @@ internal static partial class AssignmentApiImageService
         mp.Add(new StringContent(folder), "folder");
         using var msg = new HttpRequestMessage(HttpMethod.Post, $"{ServiceUrl(cfg, "FilesApi", "http://files-api:8080")}/api/internal/files/images") { Content = mp };
         AddInternalKey(msg, cfg);
-        using var response = await client.SendAsync(msg, ct);
-        var raw = await response.Content.ReadAsStringAsync(ct);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
+        var raw = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync(ct));
         if (!response.IsSuccessStatusCode) throw new InvalidOperationException($"files-api не сохранил expected image в S3: {(int)response.StatusCode} {raw}");
         using var doc = JsonDocument.Parse(raw);
         var root = doc.RootElement;
@@ -114,7 +114,7 @@ internal static partial class AssignmentApiImageService
             actualPart.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(string.IsNullOrWhiteSpace(actual.ContentType) ? "application/octet-stream" : actual.ContentType);
             mp.Add(actualPart, "actual", actual.FileName);
             var response = await client.PostAsync($"{ServiceUrl(cfg, "ImageAnalyzer", "http://image-analyzer:8080")}/compare?threshold={threshold.ToString(System.Globalization.CultureInfo.InvariantCulture)}", mp);
-            var raw = await response.Content.ReadAsStringAsync();
+            var raw = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync());
             if (!response.IsSuccessStatusCode)
             {
                 await RefundTaskEnergyAsync(http, cfg, clients, userId.Value, "image-compare-upload-analyzer-failed", CancellationToken.None);

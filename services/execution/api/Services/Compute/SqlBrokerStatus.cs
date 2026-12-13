@@ -23,7 +23,7 @@ internal static class SqlBrokerStatus
             using var request = new HttpRequestMessage(HttpMethod.Get, management.TrimEnd('/') + $"/api/consumers/{vhost}");
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes(
                 (cfg["RabbitMq:UserName"] ?? "taskforge") + ":" + cfg["RabbitMq:Password"])));
-            using var response = await clients.CreateClient().SendAsync(request, timeout.Token);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => clients.CreateClient().SendAsync(request, timeout.Token));
             response.EnsureSuccessStatusCode();
             using var doc = JsonDocument.Parse(await response.Content.ReadAsStreamAsync(timeout.Token));
             return doc.RootElement.EnumerateArray()

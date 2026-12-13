@@ -309,7 +309,11 @@ map $http_upgrade $tf_connection_upgrade {
   default upgrade;
   '' close;
 }
-log_format tf_metadata 'TFDBG GATEWAY request_id=$request_id status=$status bytes=$body_bytes_sent request_time=$request_time upstream_status=$upstream_status upstream_time=$upstream_response_time';
+map $upstream_http_x_taskforge_trace_id $tf_response_trace {
+  default -;
+  "~^[0-9a-f]{32}$" $upstream_http_x_taskforge_trace_id;
+}
+log_format tf_metadata 'TFDBG GATEWAY request_id=$request_id status=$status bytes=$body_bytes_sent request_time=$request_time upstream_status=$upstream_status upstream_time=$upstream_response_time trace=$tf_response_trace backend=$tf_backend upstream_addr=$upstream_addr connect_time=$upstream_connect_time header_time=$upstream_header_time';
 server {
   access_log /dev/stdout tf_metadata;
   error_log /dev/stderr crit;

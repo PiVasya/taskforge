@@ -38,7 +38,7 @@ public static class TaskForgeCache
             {
                 var options = ConfigurationOptions.Parse(connection!);
                 options.AbortOnConnectFail = false;
-                return ConnectionMultiplexer.Connect(options);
+                return TaskForgeLatency.Measure("redis", "multiplexer.connect", () => ConnectionMultiplexer.Connect(options));
             });
 
             DebugCacheBoot(serviceName, "redis", enabled, hasConnection, instanceName);
@@ -81,7 +81,7 @@ public static class TaskForgeCache
 
         try
         {
-            var cached = await cache.GetStringAsync(key, ct);
+            var cached = await TaskForgeLatency.MeasureAsync("cache", "get", () => cache.GetStringAsync(key, ct));
             if (!string.IsNullOrWhiteSpace(cached))
             {
                 var value = JsonSerializer.Deserialize<T>(cached, CacheJsonOptions);
@@ -111,11 +111,11 @@ public static class TaskForgeCache
         try
         {
             var payload = JsonSerializer.Serialize(fresh, CacheJsonOptions);
-            await cache.SetStringAsync(
+            await TaskForgeLatency.MeasureAsync("cache", "set", () => cache.SetStringAsync(
                 key,
                 payload,
                 new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl },
-                ct);
+                ct));
             DebugCache("SET", key, ttl, $"bytes={payload.Length}");
             logger?.LogInformation("TFDBG CACHE SET ttl={CacheTtlSeconds}s bytes={CacheBytes}", ttl.TotalSeconds, payload.Length);
         }

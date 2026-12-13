@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/files/api/TaskForge.Files.Api.csproj services/files/api/
 RUN dotnet restore services/files/api/TaskForge.Files.Api.csproj
 COPY services/files/api services/files/api
+COPY services/shared/Diagnostics services/shared/Diagnostics
 RUN dotnet publish services/files/api/TaskForge.Files.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0

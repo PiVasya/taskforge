@@ -25,14 +25,14 @@ internal static class ObservabilityApiMappingService
                 Content = JsonContent.Create(new UserIdsRequest(ids), options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode)
             {
                 var empty = new Dictionary<Guid, UserSummaryDto>();
                 TaskForgeDebugTrace.UserSummaryResponse("observability-api", "identity-api", ids, empty);
                 return empty;
             }
-            var rows = await resp.Content.ReadFromJsonAsync<List<UserSummaryDto>>(JsonOptions(), ct) ?? new List<UserSummaryDto>();
+            var rows = await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<List<UserSummaryDto>>(JsonOptions(), ct)) ?? new List<UserSummaryDto>();
             var map = rows.Select(x => { x.Normalize(); return x; }).Where(x => x.UserId != Guid.Empty).GroupBy(x => x.UserId).ToDictionary(x => x.Key, x => x.First());
             TaskForgeDebugTrace.UserSummaryResponse("observability-api", "identity-api", ids, map);
             return map;

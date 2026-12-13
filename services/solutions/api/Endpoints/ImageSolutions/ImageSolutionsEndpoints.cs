@@ -49,13 +49,13 @@ internal static partial class SolutionsApiEndpoints
                     message.Headers.TryAddWithoutValidation(name, values.ToArray());
             }
 
-            using var response = await client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct));
             foreach (var name in new[] { "X-Quota-Bucket", "X-Quota-Remaining", "X-Quota-Capacity", "X-Quota-Retry-After", "X-Quota-Next-Refill-At", "Retry-After" })
             {
                 if (response.Headers.TryGetValues(name, out var values) || response.Content.Headers.TryGetValues(name, out values))
                     http.Response.Headers[name] = values.ToArray();
             }
-            var raw = await response.Content.ReadAsStringAsync(ct);
+            var raw = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync(ct));
             if (!response.IsSuccessStatusCode)
                 return Microsoft.AspNetCore.Http.Results.Content(raw, response.Content.Headers.ContentType?.ToString() ?? "application/json", statusCode: (int)response.StatusCode);
 

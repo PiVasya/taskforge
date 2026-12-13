@@ -208,9 +208,9 @@ internal static class AdminDirectoryService
             using var request = new HttpRequestMessage(body == null ? HttpMethod.Get : HttpMethod.Post, ServiceUrl(cfg, service, fallback) + path);
             if (body != null) request.Content = JsonContent.Create(body);
             AddInternalKey(request, cfg);
-            using var response = await client.SendAsync(request, timeout.Token);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, timeout.Token));
             response.EnsureSuccessStatusCode();
-            return await response.Content.ReadFromJsonAsync<T>(cancellationToken: timeout.Token);
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadFromJsonAsync<T>(cancellationToken: timeout.Token));
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && (ex is HttpRequestException or OperationCanceledException or JsonException or NotSupportedException))
         {

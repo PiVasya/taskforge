@@ -43,7 +43,7 @@ internal static class ExecutionApiResultsService
         try
         {
             using var response = await client.PostAsJsonAsync(url, payload);
-            var text = await response.Content.ReadAsStringAsync();
+            var text = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync());
             return Microsoft.AspNetCore.Http.Results.Content(text, response.Content.Headers.ContentType?.ToString() ?? "application/json", statusCode: (int)response.StatusCode);
         }
         catch (Exception ex)

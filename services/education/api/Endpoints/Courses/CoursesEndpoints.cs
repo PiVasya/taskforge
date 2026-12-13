@@ -216,7 +216,7 @@ internal static partial class EducationApiEndpoints
                 using var message = new HttpRequestMessage(HttpMethod.Post, $"{target}/api/internal/rating/rebuild");
                 var key = cfg["InternalApi:Key"] ?? cfg["TaskForgeInternalApi:ApiKey"] ?? cfg["TaskForge:InternalKey"] ?? Environment.GetEnvironmentVariable("TASKFORGE_INTERNAL_KEY");
                 if (!string.IsNullOrWhiteSpace(key)) message.Headers.TryAddWithoutValidation("X-Internal-Key", key);
-                using var response = await clients.CreateClient().SendAsync(message, ct);
+                using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => clients.CreateClient().SendAsync(message, ct));
                 ratingRebuildQueued = response.IsSuccessStatusCode;
                 if (!ratingRebuildQueued)
                     logger.LogWarning("Rating rebuild enqueue failed after course deletion, HTTP {Status}", (int)response.StatusCode);

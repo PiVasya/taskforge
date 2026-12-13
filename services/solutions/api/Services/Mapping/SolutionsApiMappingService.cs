@@ -39,9 +39,9 @@ internal static class SolutionsApiMappingService
 
         try
         {
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode) return null;
-            return await resp.Content.ReadFromJsonAsync<JudgeSpec>(JsonOptions(), ct);
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<JudgeSpec>(JsonOptions(), ct));
         }
         catch
         {
@@ -145,9 +145,9 @@ internal static class SolutionsApiMappingService
             var client = httpFactory.CreateClient();
             using var msg = new HttpRequestMessage(HttpMethod.Get, baseUrl.TrimEnd('/') + path);
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode) return default;
-            return await resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct);
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct));
         }
         catch
         {

@@ -31,9 +31,9 @@ internal static class AssignmentApiMappingService
             var client = httpFactory.CreateClient();
             using var msg = new HttpRequestMessage(HttpMethod.Get, baseUrl.TrimEnd('/') + path);
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode) return default;
-            return await resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct);
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct));
         }
         catch
         {
@@ -314,9 +314,9 @@ internal static class AssignmentApiMappingService
                 Content = JsonContent.Create(new CourseIdsRequest(new[] { courseId }), options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode) return "Курс";
-            var rows = await resp.Content.ReadFromJsonAsync<List<CourseSummaryDto>>(JsonOptions(), ct) ?? new List<CourseSummaryDto>();
+            var rows = await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<List<CourseSummaryDto>>(JsonOptions(), ct)) ?? new List<CourseSummaryDto>();
             var row = rows.FirstOrDefault();
             return string.IsNullOrWhiteSpace(row?.Title ?? row?.CourseTitle) ? "Курс" : (row!.Title ?? row.CourseTitle)!;
         }
@@ -336,14 +336,14 @@ internal static class AssignmentApiMappingService
                 Content = JsonContent.Create(new UserIdsRequest(ids), options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode)
             {
                 var empty = new Dictionary<Guid, UserSummaryDto>();
                 TaskForgeDebugTrace.UserSummaryResponse("tasks-api", "identity-api", ids, empty);
                 return empty;
             }
-            var rows = await resp.Content.ReadFromJsonAsync<List<UserSummaryDto>>(JsonOptions(), ct) ?? new List<UserSummaryDto>();
+            var rows = await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<List<UserSummaryDto>>(JsonOptions(), ct)) ?? new List<UserSummaryDto>();
             var map = rows.Select(x => { x.Normalize(); return x; }).Where(x => x.UserId != Guid.Empty).GroupBy(x => x.UserId).ToDictionary(x => x.Key, x => x.First());
             TaskForgeDebugTrace.UserSummaryResponse("tasks-api", "identity-api", ids, map);
             return map;

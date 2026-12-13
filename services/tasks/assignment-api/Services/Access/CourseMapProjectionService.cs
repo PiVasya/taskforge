@@ -1344,14 +1344,14 @@ internal sealed class CourseMapProjectionService
                 ("requestedCourse", state.RequestedCourseId),
                 ("version", state.Version));
             _memory.Set(key, tokenBytes, TimeSpan.FromSeconds(30));
-            await _cache.SetAsync(
+            await TaskForgeLatency.MeasureAsync("cache", "set", () => _cache.SetAsync(
                 key,
                 tokenBytes,
                 new DistributedCacheEntryOptions
                 {
                     AbsoluteExpirationRelativeToNow = TaskForgeCache.Ttl(_cfg, "CourseMapProjection", 1800)
                 },
-                ct);
+                ct));
             TaskForgeDebugTrace.Map("POINTER_SAVE_END", ("cacheKey", key), ("projectionToken", state.ProjectionToken));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1384,7 +1384,7 @@ internal sealed class CourseMapProjectionService
     {
         try
         {
-            var payload = await _cache.GetAsync(key, ct);
+            var payload = await TaskForgeLatency.MeasureAsync("cache", "get", () => _cache.GetAsync(key, ct));
             if (payload is null || payload.Length == 0) return default;
             await using var input = new MemoryStream(payload, writable: false);
             await using var gzip = new GZipStream(input, CompressionMode.Decompress, leaveOpen: false);
@@ -1410,11 +1410,11 @@ internal sealed class CourseMapProjectionService
             {
                 await JsonSerializer.SerializeAsync(gzip, value, JsonOptions, ct);
             }
-            await _cache.SetAsync(
+            await TaskForgeLatency.MeasureAsync("cache", "set", () => _cache.SetAsync(
                 key,
                 output.ToArray(),
                 new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = ttl },
-                ct);
+                ct));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -1430,7 +1430,7 @@ internal sealed class CourseMapProjectionService
     {
         try
         {
-            var value = await _cache.GetAsync(key, ct);
+            var value = await TaskForgeLatency.MeasureAsync("cache", "get", () => _cache.GetAsync(key, ct));
             if (value is not null)
             {
                 _memory.Set(key, value, TimeSpan.FromSeconds(30));

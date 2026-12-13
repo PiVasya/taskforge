@@ -151,7 +151,7 @@ internal static class AssignmentApiResultsService
             message.Headers.TryAddWithoutValidation("X-Internal-Key", key);
             using var response = await clients.CreateClient("interactive-attempt-owner").SendAsync(message, ct);
             response.EnsureSuccessStatusCode();
-            var result = await response.Content.ReadFromJsonAsync<SolvedAssignmentsResponse>(cancellationToken: ct)
+            var result = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadFromJsonAsync<SolvedAssignmentsResponse>(cancellationToken: ct))
                 ?? throw new HttpRequestException("Solutions returned an empty solved-progress response.");
             foreach (var id in result.SolvedAssignmentIds ?? [])
                 if (id != Guid.Empty) solved.Add(id);

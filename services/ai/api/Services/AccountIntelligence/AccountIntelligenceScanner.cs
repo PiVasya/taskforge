@@ -431,10 +431,10 @@ internal sealed class AccountIntelligenceScanner(
                 ?? configuration["TaskForgeInternalApi:ApiKey"]
                 ?? Environment.GetEnvironmentVariable("TASKFORGE_AGENT_INTERNAL_KEY");
             if (!string.IsNullOrWhiteSpace(key)) request.Headers.TryAddWithoutValidation("X-Internal-Key", key);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct));
             if (!response.IsSuccessStatusCode)
                 throw new HttpRequestException($"{source} returned {(int)response.StatusCode}");
-            var value = await response.Content.ReadFromJsonAsync<T>(JsonOptions, ct);
+            var value = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadFromJsonAsync<T>(JsonOptions, ct));
             sources[source] = value != null;
             if (value == null) warnings.Add($"Источник {source} вернул пустой ответ.");
             return value;

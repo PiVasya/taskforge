@@ -235,7 +235,7 @@ internal static partial class IdentityApiEndpoints
 
         try
         {
-            var raw = await cache.GetStringAsync(cacheKey, ct);
+            var raw = await TaskForgeLatency.MeasureAsync("cache", "get", () => cache.GetStringAsync(cacheKey, ct));
             attempts = string.IsNullOrWhiteSpace(raw)
                 ? new List<long>()
                 : JsonSerializer.Deserialize<List<long>>(raw) ?? new List<long>();
@@ -254,11 +254,11 @@ internal static partial class IdentityApiEndpoints
         }
 
         attempts.Add(nowMs);
-        await cache.SetStringAsync(
+        await TaskForgeLatency.MeasureAsync("cache", "set", () => cache.SetStringAsync(
             cacheKey,
             JsonSerializer.Serialize(attempts),
             new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = window.Add(TimeSpan.FromMinutes(1)) },
-            ct);
+            ct));
 
         return (true, 0);
     }

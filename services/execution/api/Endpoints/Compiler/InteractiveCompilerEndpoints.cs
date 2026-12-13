@@ -143,7 +143,7 @@ internal static partial class ExecutionApiEndpoints
         deadline.CancelAfter(TimeSpan.FromSeconds(8));
         try
         {
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token));
             return response.StatusCode;
         }
         catch (HttpRequestException) { return HttpStatusCode.ServiceUnavailable; }

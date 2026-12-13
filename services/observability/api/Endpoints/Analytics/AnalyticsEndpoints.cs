@@ -237,10 +237,10 @@ internal static partial class ObservabilityApiEndpoints
             var url = $"{ServiceUrl(cfg, "SupportApi", "http://support-api:8080")}/api/internal/support/analytics/summary?fromUtc={Uri.EscapeDataString(fromUtc.ToString("O"))}&toUtc={Uri.EscapeDataString(toUtc.ToString("O"))}&days={days}";
             using var msg = new HttpRequestMessage(HttpMethod.Get, url);
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (resp.IsSuccessStatusCode)
             {
-                var json = await resp.Content.ReadFromJsonAsync<JsonElement>(JsonOptions(), ct);
+                var json = await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<JsonElement>(JsonOptions(), ct));
                 return json;
             }
         }
@@ -280,9 +280,9 @@ internal static partial class ObservabilityApiEndpoints
             var client = httpFactory.CreateClient();
             using var msg = new HttpRequestMessage(HttpMethod.Get, url);
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode) return null;
-            return await resp.Content.ReadFromJsonAsync<LearningAnalyticsSnapshot>(JsonOptions(), ct);
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<LearningAnalyticsSnapshot>(JsonOptions(), ct));
         }
         catch
         {

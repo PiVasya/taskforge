@@ -74,6 +74,12 @@ class K3sImageImpactTests(unittest.TestCase):
         self.assertEqual(affected('services/shared/Cluster/Foo.cs'),
                          {'tasks-api', 'education-api', 'support-api', 'minecraft-api'})
 
+    def test_latency_shared_source_rebuilds_every_active_api(self):
+        self.assertEqual(affected('services/shared/Diagnostics/TaskForgeLatency.cs'), {
+            'ai-api', 'education-api', 'execution-api', 'files-api', 'identity-api',
+            'notifications-api', 'observability-api', 'solutions-api', 'support-api', 'tasks-api',
+        })
+
     def test_front_gateway_and_language_runners_are_isolated(self):
         self.assertEqual(affected('apps/web/src/App.jsx'), {'front'})
         self.assertEqual(affected('apps/gateway/templates/http.conf'), {'gateway'})

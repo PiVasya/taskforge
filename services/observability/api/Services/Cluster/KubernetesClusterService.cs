@@ -109,7 +109,7 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         {
             using var client = clients.CreateClient(ClientName);
             using var request = await RequestAsync(path + "?limit=500" + (next == null ? "" : "&continue=" + Uri.EscapeDataString(next)), ct);
-            using var response = await client.SendAsync(request, ct);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
             response.EnsureSuccessStatusCode();
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
@@ -192,7 +192,7 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
             deadline.CancelAfter(TimeSpan.FromSeconds(15));
             using var client = clients.CreateClient(ClientName);
             using var request = await RequestAsync($"api/v1/namespaces/{Uri.EscapeDataString(pod.Namespace)}/pods/{Uri.EscapeDataString(pod.Name)}/log?container={Uri.EscapeDataString(container.Name)}&timestamps=true&limitBytes={limit}&previous={previous.ToString().ToLowerInvariant()}", deadline.Token);
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token));
             if (!response.IsSuccessStatusCode) return new LogResult(name, $"http-{(int)response.StatusCode}", 0, false);
             await using var input = await response.Content.ReadAsStreamAsync(deadline.Token);
             await using var target = zip.CreateEntry(name, CompressionLevel.Fastest).Open();

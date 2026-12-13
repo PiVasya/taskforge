@@ -16,7 +16,7 @@ internal sealed class BlockedAccountCacheSynchronizer(
         var value = string.IsNullOrWhiteSpace(status) ? "blocked" : status;
         var cache = services.GetService<IDistributedCache>();
         if (cache != null)
-            await cache.SetStringAsync(CacheKey(userId), value, new DistributedCacheEntryOptions(), ct);
+            await TaskForgeLatency.MeasureAsync("cache", "set", () => cache.SetStringAsync(CacheKey(userId), value, new DistributedCacheEntryOptions(), ct));
 
         var redis = services.GetService<IConnectionMultiplexer>();
         if (redis != null)
@@ -27,7 +27,7 @@ internal sealed class BlockedAccountCacheSynchronizer(
     {
         var cache = services.GetService<IDistributedCache>();
         if (cache != null)
-            await cache.RemoveAsync(CacheKey(userId), ct);
+            await TaskForgeLatency.MeasureAsync("cache", "remove", () => cache.RemoveAsync(CacheKey(userId), ct));
 
         var redis = services.GetService<IConnectionMultiplexer>();
         if (redis != null)

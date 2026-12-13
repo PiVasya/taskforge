@@ -48,7 +48,7 @@ internal static class InteractiveAttemptClient
         if (allowNotFound && response.StatusCode == HttpStatusCode.NotFound) return default;
         if (response.StatusCode == HttpStatusCode.Conflict)
         {
-            var raw = await response.Content.ReadAsStringAsync(ct);
+            var raw = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync(ct));
             string? code = null;
             try { code = JsonDocument.Parse(raw).RootElement.GetProperty("code").GetString(); }
             catch (JsonException) { }
@@ -57,7 +57,7 @@ internal static class InteractiveAttemptClient
         }
         // Never silently assume an empty history on a failed owner request.
         response.EnsureSuccessStatusCode();
-        return await response.Content.ReadFromJsonAsync<T>(Json, ct)
+        return await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadFromJsonAsync<T>(Json, ct))
             ?? throw new HttpRequestException("Solutions returned an empty attempt-owner response.");
     }
 

@@ -361,15 +361,15 @@ internal sealed class AccountLifecycleCoordinator(
         if (!string.IsNullOrWhiteSpace(key)) request.Headers.TryAddWithoutValidation("X-Internal-Key", key);
         if (payload != null) request.Content = JsonContent.Create(payload, options: JsonOptions);
 
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct));
         if (allowNotFound && response.StatusCode == System.Net.HttpStatusCode.NotFound) return default;
         if (!response.IsSuccessStatusCode)
         {
-            var body = await response.Content.ReadAsStringAsync(ct);
+            var body = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync(ct));
             var message = body.Length > 1200 ? body[..1200] : body;
             throw new InvalidOperationException($"{method} {url} returned {(int)response.StatusCode}: {message}");
         }
         if (response.Content.Headers.ContentLength == 0) return default;
-        return await response.Content.ReadFromJsonAsync<T>(JsonOptions, ct);
+        return await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadFromJsonAsync<T>(JsonOptions, ct));
     }
 }

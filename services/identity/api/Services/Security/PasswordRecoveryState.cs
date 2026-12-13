@@ -50,12 +50,12 @@ internal sealed class PasswordRecoveryState(IServiceProvider services)
 
     internal async Task<string?> ReadAsync(string key, CancellationToken ct)
     {
-        var value = await Database.StringGetAsync(key).WaitAsync(ct);
+        var value = await TaskForgeLatency.MeasureAsync("redis", "auth.recovery", () => Database.StringGetAsync(key).WaitAsync(ct));
         return value.IsNull ? null : value.ToString();
     }
 
     internal async Task RemoveAsync(string key, CancellationToken ct) =>
-        _ = await Database.KeyDeleteAsync(key).WaitAsync(ct);
+        _ = await TaskForgeLatency.MeasureAsync("redis", "auth.recovery", () => Database.KeyDeleteAsync(key).WaitAsync(ct));
 
     internal Task<bool> IsCurrentAsync(string key, string userKey, string raw, CancellationToken ct) =>
         EvaluateAsync(CurrentScript, [key, userKey], [raw], ct);
@@ -75,7 +75,7 @@ internal sealed class PasswordRecoveryState(IServiceProvider services)
         EvaluateAsync(CancelScript, [key, userKey], [], ct);
 
     private async Task<bool> EvaluateAsync(string script, RedisKey[] keys, RedisValue[] values, CancellationToken ct) =>
-        (long)await Database.ScriptEvaluateAsync(script, keys, values).WaitAsync(ct) == 1;
+        (long)await TaskForgeLatency.MeasureAsync("redis", "auth.recovery", () => Database.ScriptEvaluateAsync(script, keys, values).WaitAsync(ct)) == 1;
 
     private static long Milliseconds(TimeSpan lifetime) =>
         lifetime > TimeSpan.Zero ? checked((long)System.Math.Ceiling(lifetime.TotalMilliseconds))

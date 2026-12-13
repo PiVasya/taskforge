@@ -37,4 +37,7 @@
   <ItemGroup>
     <Compile Include="../../shared/Cluster/DistributedSignalR.cs" Link="Shared/Cluster/DistributedSignalR.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Diagnostics/TaskForgeLatency.cs" Link="Shared/Diagnostics/TaskForgeLatency.cs" />
+  </ItemGroup>
 </Project>

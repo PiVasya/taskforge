@@ -98,7 +98,7 @@ internal static class AssignmentApiCommonService
         try
         {
             using var response = await client.PostAsJsonAsync($"{baseUrl}/analyze", new AnalyzerRequest(NormalizeLanguage(language) ?? language, "image", code, null, forbidden.Length > 0 ? forbidden : null, required.Length > 0 ? required : null), JsonOptions());
-            var raw = await response.Content.ReadAsStringAsync();
+            var raw = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync());
             if (!response.IsSuccessStatusCode)
             {
                 return new CodePolicyAnalysis(
@@ -182,9 +182,9 @@ internal static class AssignmentApiCommonService
                 Content = JsonContent.Create(new { userId, bucket = "tasks", amount = 1, reason }, options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
-            using var response = await client.SendAsync(msg, ct);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             CopyQuotaHeaders(response, http.Response);
-            var raw = await response.Content.ReadAsStringAsync(ct);
+            var raw = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync(ct));
             if (response.IsSuccessStatusCode) return null;
             if ((int)response.StatusCode == StatusCodes.Status429TooManyRequests)
             {
@@ -225,7 +225,7 @@ internal static class AssignmentApiCommonService
                 Content = JsonContent.Create(new { userId, bucket = "tasks", amount = 1, reason }, options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
-            using var response = await client.SendAsync(msg, ct);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             CopyQuotaHeaders(response, http.Response);
         }
         catch
@@ -313,9 +313,9 @@ internal static class AssignmentApiCommonService
                 Content = JsonContent.Create(payload, options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode) return default;
-            return await resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct);
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct));
         }
         catch
         {

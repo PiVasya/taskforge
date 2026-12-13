@@ -89,8 +89,8 @@ internal static class SolutionsApiCommonService
 
         try
         {
-            using var resp = await client.SendAsync(msg, ct);
-            var text = await resp.Content.ReadAsStringAsync(ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
+            var text = await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadAsStringAsync(ct));
             if (!resp.IsSuccessStatusCode)
             {
                 return new EnqueueResult(false, null, $"Execution API не принял задачу проверки: {(int)resp.StatusCode}.", CloneJson(text));
@@ -196,9 +196,9 @@ internal static class SolutionsApiCommonService
                 Content = JsonContent.Create(payload, options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode) return default;
-            return await resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct);
+            return await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<T>(JsonOptions(), ct));
         }
         catch
         {
@@ -344,7 +344,7 @@ internal static class SolutionsApiCommonService
 
             try
             {
-                var cached = await cache.GetStringAsync(key, ct);
+                var cached = await TaskForgeLatency.MeasureAsync("cache", "get", () => cache.GetStringAsync(key, ct));
                 if (!string.IsNullOrWhiteSpace(cached))
                 {
                     RememberLeaderboardView(key, expiresAt);
@@ -364,11 +364,11 @@ internal static class SolutionsApiCommonService
             RememberLeaderboardView(key, expiresAt);
             try
             {
-                await cache.SetStringAsync(
+                await TaskForgeLatency.MeasureAsync("cache", "set", () => cache.SetStringAsync(
                     key,
                     "1",
                     new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(ttlSeconds) },
-                    ct);
+                    ct));
             }
             catch
             {

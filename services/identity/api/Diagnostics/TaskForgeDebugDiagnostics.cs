@@ -41,6 +41,7 @@ internal static class TaskForgeDebugDiagnostics
     public static IApplicationBuilder UseTaskForgeDebugRequestLogging(this IApplicationBuilder app, string serviceName)
     {
         if (!Enabled) return app;
+        TaskForgeLatency.Start();
         return app.Use(async (context, next) =>
         {
             // Never trust a client-supplied trace ID, path, query, header or body.
@@ -50,6 +51,7 @@ internal static class TaskForgeDebugDiagnostics
             using var traceScope = TaskForgeDebugTrace.PushTraceId(traceId);
             var logger = context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.Debug.Inbound");
             var started = Stopwatch.GetTimestamp();
+            using var latency = TaskForgeLatency.Begin(logger, serviceName, traceId);
             var method = SafeMethod(context.Request.Method);
             var route = (context.GetEndpoint() as Microsoft.AspNetCore.Routing.RouteEndpoint)?.RoutePattern.RawText ?? "unmatched";
             logger.LogInformation("TFDBG IN START trace={TraceId} service={Service} method={Method} route={Route} contentLength={ContentLength}",
@@ -69,6 +71,7 @@ internal static class TaskForgeDebugDiagnostics
                 logger.LogInformation("TFDBG IN END trace={TraceId} service={Service} method={Method} route={Route} status={Status} durationMs={DurationMs:F2} responseLength={ResponseLength}",
                     traceId, serviceName, method, route, context.Response.StatusCode,
                     Stopwatch.GetElapsedTime(started).TotalMilliseconds, context.Response.ContentLength);
+                latency.Complete(method, route, context.Response.StatusCode);
             }
         });
     }
@@ -87,8 +90,8 @@ internal static class TaskForgeDebugDiagnostics
 
     internal static string NewTraceId(string serviceName)
     {
-        var raw = $"{serviceName}-{DateTimeOffset.UtcNow:HHmmssfff}-{Guid.NewGuid():N}";
-        return raw[..System.Math.Min(48, raw.Length)];
+        // An independent, full-entropy server ID; never reuse an incoming header.
+        return Guid.NewGuid().ToString("N");
     }
 
 
@@ -134,12 +137,15 @@ internal sealed class TaskForgeDebugHttpHandler : DelegatingHandler
         request.Headers.Remove("X-TaskForge-Caller-Service");
         request.Headers.TryAddWithoutValidation("X-TaskForge-Caller-Service", _serviceName.Value);
         var method = TaskForgeDebugDiagnostics.SafeMethod(request.Method.Method);
+        var peer = TaskForgeLatency.Peer(request.RequestUri);
         _logger.LogInformation("TFDBG OUT START trace={TraceId} caller={Caller} method={Method} contentLength={ContentLength}",
             traceId, _serviceName.Value, method, request.Content?.Headers.ContentLength);
         var started = Stopwatch.GetTimestamp();
         try
         {
             var response = await base.SendAsync(request, cancellationToken);
+            TaskForgeLatency.Record("http.headers", method, started, "ok", peer: peer,
+                child: TaskForgeLatency.ChildTrace(peer, response));
             _logger.LogInformation("TFDBG OUT END trace={TraceId} caller={Caller} method={Method} status={Status} durationMs={DurationMs:F2} responseLength={ResponseLength}",
                 traceId, _serviceName.Value, method, (int)response.StatusCode,
                 Stopwatch.GetElapsedTime(started).TotalMilliseconds, response.Content.Headers.ContentLength);
@@ -147,6 +153,8 @@ internal sealed class TaskForgeDebugHttpHandler : DelegatingHandler
         }
         catch (Exception ex)
         {
+            TaskForgeLatency.Record("http.headers", method, started,
+                ex is OperationCanceledException ? "canceled" : "error", peer: peer);
             _logger.LogError("TFDBG OUT EXCEPTION trace={TraceId} caller={Caller} method={Method} exceptionType={ExceptionType}",
                 traceId, _serviceName.Value, method, ex.GetType().Name);
             throw;

@@ -27,4 +27,7 @@
       <_Parameter1>TaskForge.Ai.Api.Tests</_Parameter1>
     </AssemblyAttribute>
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Diagnostics/TaskForgeLatency.cs" Link="Shared/Diagnostics/TaskForgeLatency.cs" />
+  </ItemGroup>
 </Project>

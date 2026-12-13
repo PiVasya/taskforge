@@ -329,7 +329,7 @@ internal static partial class AssignmentApiEndpoints
         HttpResponseMessage httpResponse;
         try
         {
-            httpResponse = await clients.CreateClient().SendAsync(request, ct);
+            httpResponse = await TaskForgeLatency.MeasureAsync("http.send", "send", () => clients.CreateClient().SendAsync(request, ct));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -338,7 +338,7 @@ internal static partial class AssignmentApiEndpoints
         }
         using var response = httpResponse;
         LogImportPhase(http, mapElapsed, $"map.http-status-{(int)response.StatusCode}");
-        var text = await response.Content.ReadAsStringAsync(ct);
+        var text = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync(ct));
         LogImportPhase(http, mapElapsed, "map.response-body-read");
         JsonElement result;
         try { result = ImportJsonIdentity.Read(text); }

@@ -78,8 +78,8 @@ public sealed class IdentityAuthRateLimiter(IServiceProvider services, ILogger<I
         try
         {
             var seconds = System.Math.Max(1, (int)System.Math.Ceiling(window.TotalSeconds));
-            var result = await _redis.GetDatabase().ScriptEvaluateAsync(IncrementScript,
-                new RedisKey[] { key }, new RedisValue[] { limit, seconds }).WaitAsync(ct);
+            var result = await TaskForgeLatency.MeasureAsync("redis", "auth.rate-limit", () => _redis.GetDatabase().ScriptEvaluateAsync(IncrementScript,
+                new RedisKey[] { key }, new RedisValue[] { limit, seconds }).WaitAsync(ct));
             var values = (RedisResult[]?)result;
             if (values is null || values.Length != 2)
                 throw new InvalidOperationException("Invalid rate limiter response.");

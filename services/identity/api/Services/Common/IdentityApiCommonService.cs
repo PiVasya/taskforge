@@ -229,7 +229,7 @@ internal static class IdentityApiCommonService
             var client = httpFactory.CreateClient();
             using var msg = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl.TrimEnd('/')}/api/internal/users/{userId}/activity-summary");
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode)
             {
                 logger?.LogWarning(
@@ -240,7 +240,7 @@ internal static class IdentityApiCommonService
                 return (ActivitySummaryDto.Empty, false);
             }
 
-            var summary = await resp.Content.ReadFromJsonAsync<ActivitySummaryDto>(JsonOptions(), ct);
+            var summary = await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<ActivitySummaryDto>(JsonOptions(), ct));
             if (summary == null)
             {
                 logger?.LogWarning(
@@ -277,14 +277,14 @@ internal static class IdentityApiCommonService
             using var msg = new HttpRequestMessage(HttpMethod.Get,
                 $"{baseUrl}/api/internal/users/{userId:D}/public-statistics");
             AddInternalKey(msg, cfg);
-            using var resp = await client.SendAsync(msg, ct);
+            using var resp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             if (!resp.IsSuccessStatusCode)
             {
                 logger?.LogWarning("Public statistics unavailable for user {UserId}: HTTP {StatusCode}",
                     userId, (int)resp.StatusCode);
                 return (null, false);
             }
-            var data = await resp.Content.ReadFromJsonAsync<UserPublicStatisticsDto>(JsonOptions(), ct);
+            var data = await TaskForgeLatency.MeasureAsync("http.read", "content", () => resp.Content.ReadFromJsonAsync<UserPublicStatisticsDto>(JsonOptions(), ct));
             if (data?.DailyResults is null || data.ResultTypes is null)
             {
                 logger?.LogWarning("Public statistics Solutions API is missing full-result projection for {UserId}", userId);
@@ -297,14 +297,14 @@ internal static class IdentityApiCommonService
             using var tasksMsg = new HttpRequestMessage(HttpMethod.Get,
                 $"{tasksUrl}/api/internal/users/{userId:D}/public-attempt-statistics");
             AddInternalKey(tasksMsg, cfg);
-            using var tasksResp = await client.SendAsync(tasksMsg, ct);
+            using var tasksResp = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(tasksMsg, ct));
             if (!tasksResp.IsSuccessStatusCode)
             {
                 logger?.LogWarning("Public statistics Tasks API unavailable for {UserId}: HTTP {StatusCode}",
                     userId, (int)tasksResp.StatusCode);
                 return (null, false);
             }
-            var tasksData = await tasksResp.Content.ReadFromJsonAsync<PublicTaskStatisticsDto>(JsonOptions(), ct);
+            var tasksData = await TaskForgeLatency.MeasureAsync("http.read", "content", () => tasksResp.Content.ReadFromJsonAsync<PublicTaskStatisticsDto>(JsonOptions(), ct));
             if (tasksData?.DailyResults is null || tasksData.ResultTypes is null)
                 return (null, false);
             return (MergePublicStatistics(data, tasksData), true);

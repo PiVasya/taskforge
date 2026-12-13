@@ -283,8 +283,8 @@ public static class TaskForgeRequestSecurity
             return 1
             """;
         var userId = UserIdFromPrincipal(principal)!.Value;
-        return (long)await redis.GetDatabase().ScriptEvaluateAsync(activeScript,
-            new StackExchange.Redis.RedisKey[] { key, $"tf:auth:generation:v2:{{{userId:N}}}" }) == 1;
+        return (long)await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => redis.GetDatabase().ScriptEvaluateAsync(activeScript,
+            new StackExchange.Redis.RedisKey[] { key, $"tf:auth:generation:v2:{{{userId:N}}}" })) == 1;
     }
 
     internal static ClaimsPrincipal? ValidateAccessCredential(HttpContext context, IConfiguration config)
@@ -351,7 +351,7 @@ public static class TaskForgeRequestSecurity
         // registry. An unavailable store must never authorize an existing token.
         var redis = context.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>()
             ?? throw new InvalidOperationException("Account status requires Redis.");
-        return redis.GetDatabase().KeyExistsAsync($"tf:auth:blocked:{userId:N}");
+        return TaskForgeLatency.MeasureAsync("redis", "auth.blocked", () => redis.GetDatabase().KeyExistsAsync($"tf:auth:blocked:{userId:N}"));
     }
 
     private static bool IsInternalRequest(HttpContext context, IConfiguration config)

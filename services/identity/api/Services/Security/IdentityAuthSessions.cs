@@ -79,31 +79,31 @@ internal static class IdentityAuthSessions
     // BEFORE changing SQL, so a delayed old-password login cannot mint a new
     // generation's session after a password change.
     internal static async Task<bool> CreateAsync(IDatabase db, string key, string? refresh, TimeSpan lifetime) =>
-        (long)await db.ScriptEvaluateAsync(CreateScript, new RedisKey[] { key, GenerationKey(key) },
-            new RedisValue[] { Digest(refresh), (long)WithSkew(lifetime).TotalMilliseconds, Guid.NewGuid().ToString("N") }) == 1;
+        (long)await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.ScriptEvaluateAsync(CreateScript, new RedisKey[] { key, GenerationKey(key) },
+            new RedisValue[] { Digest(refresh), (long)WithSkew(lifetime).TotalMilliseconds, Guid.NewGuid().ToString("N") })) == 1;
 
     internal static async Task<bool> ChangeRememberAsync(IDatabase db, string key, string? refresh, TimeSpan lifetime) =>
-        (long)await db.ScriptEvaluateAsync(RememberScript, new RedisKey[] { key, GenerationKey(key) },
-            new RedisValue[] { Digest(refresh), (long)WithSkew(lifetime).TotalMilliseconds }) == 1;
+        (long)await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.ScriptEvaluateAsync(RememberScript, new RedisKey[] { key, GenerationKey(key) },
+            new RedisValue[] { Digest(refresh), (long)WithSkew(lifetime).TotalMilliseconds })) == 1;
 
     internal static async Task<bool> RotateAsync(IDatabase db, string key, string oldRefresh, string newRefresh, TimeSpan lifetime) =>
-        (long)await db.ScriptEvaluateAsync(RotateScript, new RedisKey[] { key, GenerationKey(key) },
-            new RedisValue[] { Digest(oldRefresh), Digest(newRefresh), (long)WithSkew(lifetime).TotalMilliseconds }) == 1;
+        (long)await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.ScriptEvaluateAsync(RotateScript, new RedisKey[] { key, GenerationKey(key) },
+            new RedisValue[] { Digest(oldRefresh), Digest(newRefresh), (long)WithSkew(lifetime).TotalMilliseconds })) == 1;
 
     internal static async Task<bool> MatchesRefreshAsync(IDatabase db, string key, string refresh) =>
-        (long)await db.ScriptEvaluateAsync(MatchesScript, new RedisKey[] { key, GenerationKey(key) },
-            new RedisValue[] { Digest(refresh) }) == 1;
+        (long)await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.ScriptEvaluateAsync(MatchesScript, new RedisKey[] { key, GenerationKey(key) },
+            new RedisValue[] { Digest(refresh) })) == 1;
 
     internal static async Task<bool> IsActiveAsync(IDatabase db, string key) =>
-        (long)await db.ScriptEvaluateAsync(ActiveScript, new RedisKey[] { key, GenerationKey(key) }) == 1;
+        (long)await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.ScriptEvaluateAsync(ActiveScript, new RedisKey[] { key, GenerationKey(key) })) == 1;
 
     internal static async Task RevokeAllAsync(IDatabase db, Guid userId)
     {
-        if (!await db.StringSetAsync(GenerationKey(userId), Guid.NewGuid().ToString("N")))
+        if (!await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.StringSetAsync(GenerationKey(userId), Guid.NewGuid().ToString("N"))))
             throw new InvalidOperationException("Session revocation was not confirmed.");
     }
 
-    internal static async Task RevokeAsync(IDatabase db, string key) => _ = await db.KeyDeleteAsync(key);
+    internal static async Task RevokeAsync(IDatabase db, string key) => _ = await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.KeyDeleteAsync(key));
 
     internal static IResult Unavailable() => Microsoft.AspNetCore.Http.Results.Json(new
     {

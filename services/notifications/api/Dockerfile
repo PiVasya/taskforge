@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/notifications/api/TaskForge.Notifications.Api.csproj services/notifications/api/
 RUN dotnet restore services/notifications/api/TaskForge.Notifications.Api.csproj
 COPY services/notifications/api services/notifications/api
+COPY services/shared/Diagnostics services/shared/Diagnostics
 RUN dotnet publish services/notifications/api/TaskForge.Notifications.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0

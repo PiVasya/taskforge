@@ -70,7 +70,7 @@ internal static partial class AssignmentApiImageService
             var client = clients.CreateClient();
             client.Timeout = TimeSpan.FromSeconds(90);
             var response = await client.PostAsJsonAsync($"http://{runner}:8080/render/debug", new { source = request.Code ?? string.Empty, stdin = request.Input, timeoutSeconds = request.TimeoutSeconds ?? 20, debug = true, attestation });
-            var raw = await response.Content.ReadAsStringAsync();
+            var raw = await TaskForgeLatency.MeasureAsync("http.read", "content", () => response.Content.ReadAsStringAsync());
             return Microsoft.AspNetCore.Http.Results.Content(raw, response.Content.Headers.ContentType?.ToString() ?? "application/json", statusCode: (int)response.StatusCode);
         }
         catch (Exception ex)
