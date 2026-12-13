@@ -90,6 +90,11 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
 - Keep Minecraft item/death recovery fail-closed on unknown or unlinked
   accounts; preserve idempotent charges, exact UUID ownership, single-choice
   offers and user-level shared balances. Keep only the supported plugins.
+- Keep all existing safe diagnostic logging enabled by default in build and
+  deployment, including Production. Do not force `TASKFORGE_DEBUG_LOGS=0`
+  unless the operator explicitly requests quiet logging. Minecraft is temporarily
+  paused in the unified cluster; its legacy raw logger stays off if explicitly
+  re-enabled. Preserve its database and integration code.
 - Do not log tokens, raw link codes, passwords, user-submitted private answers
   or full item payloads. Diagnostics must be metadata-only: no raw paths, query values, headers, request/response bodies, source text or exception messages. Retain bounded counts, status, duration and server-generated trace IDs.
 

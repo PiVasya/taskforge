@@ -54,9 +54,9 @@ function refreshCachedConfig() {
     configLoaded = true;
     return cachedConfig;
   }
-  let enabled = false;
+  let enabled = true;
   let limitMb = DEFAULT_FRONTEND_LOG_LIMIT_MB;
-  try { enabled = window.localStorage.getItem(ENABLED_KEY) === '1'; } catch {}
+  try { enabled = window.localStorage.getItem(ENABLED_KEY) !== '0'; } catch {}
   try { limitMb = clampFrontendLogLimitMb(window.localStorage.getItem(LIMIT_KEY)); } catch {}
   cachedConfig = { enabled, limitMb };
   configLoaded = true;

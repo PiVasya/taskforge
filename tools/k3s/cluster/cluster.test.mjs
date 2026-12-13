@@ -9,7 +9,7 @@ import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX} from '../local/gene
 
 const images=Object.fromEntries(localImageNames('all-api').map(name=>[name,`${LOCAL_IMAGE_PREFIX}/${name}:${'a'.repeat(40)}`]));
 function config(){return {schemaVersion:1,clusterId:'11111111-2222-3333-4444-555555555555',clusterName:'taskforge',namespace:'taskforge-v2',dbNamespace:'taskforge-v2-db',releaseId:'r-test',clusterDomain:'cluster.local',
- publicUrl:'https://stage.taskforge.example',storageNode:'node-a',apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
+ publicUrl:'https://stage.taskforge.example',minecraftEnabled:true,storageNode:'node-a',apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
  sqlImages:{postgres:`postgres@sha256:${'b'.repeat(64)}`,mysql:`mysql@sha256:${'c'.repeat(64)}`},
  nodes:[{name:'node-a',roles:{server:true,fullApi:true,compute:true,database:true}},
  {name:'node-b',roles:{server:true,fullApi:true,compute:true,database:true},computeReplicas:{'cpp-runner':4}},
@@ -156,4 +156,30 @@ test('optional registry credentials are kubelet imagePullSecrets, never sandbox 
   }
  }
  assert.throws(()=>buildClusterManifests({...config(),imagePullSecret:'foreign/secret'},images),/imagePullSecret/);
+});
+
+// The production generator must not undo the operator's diagnostics policy.
+test('safe diagnostics remain enabled in Production while Minecraft can be paused without dropping its data',()=>{
+ const c=config();delete c.minecraftEnabled;
+ for(const enabled of [undefined,false,true]){
+  if(enabled===undefined)delete c.minecraftEnabled;else c.minecraftEnabled=enabled;
+  const m=buildClusterManifests(c,images), active=enabled===true;
+  const env=m.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config').data;
+  assert.equal(env.ASPNETCORE_ENVIRONMENT,'Production');
+  assert.equal(env.TASKFORGE_DEBUG_LOGS,'1');
+  assert.equal(env.AdminDirectory__MinecraftEnabled,String(active));
+  assert.ok(m.dbNames.includes('taskforge_k3s_minecraft'));
+  assert.ok(m.apps.some(o=>o.kind==='Service'&&o.metadata.name==='minecraft-api'));
+  assert.equal(m.apps.some(o=>o.kind==='DaemonSet'&&o.metadata.name==='minecraft-api'),active);
+  assert.equal(m.jobs.some(o=>o.metadata.name==='migrate-minecraft-api-r-test'),active);
+  const gateway=m.web.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='local-gateway-config').data['site.conf'];
+  for(const route of ['^/api/minecraft','^/api/integrations/minecraft','^/api/admin/minecraft-links','^/hubs/minecraft-chat'])
+   assert.equal(gateway.includes(`location ~* ${route}(?:/|$) { return 503; }`),!active);
+  for(const o of all(m).filter(pod))for(const container of pod(o).containers){
+   const logs=container.env?.find(e=>e.name==='TASKFORGE_DEBUG_LOGS');
+   if(container.name==='minecraft-api')assert.equal(logs?.value,'0');
+   else if(logs)assert.equal(logs.value,'1',o.metadata.name);
+   if(EXECUTION_IMAGES.some(n=>o.metadata.name.startsWith(n+'--')))assert.equal(logs?.value,'1',o.metadata.name);
+  }
+ }
 });

@@ -588,7 +588,8 @@ class DeployTests(unittest.TestCase):
     def test_up_integrates_render_secrets_database_and_exactly_once_migrations(self):
         kube = self.exercise_up()
         migrations = [e for e in kube.events if e[0] == 'create' and e[1] == 'Job']
-        self.assertEqual(len(migrations), 11)
+        self.assertEqual(len(migrations), 10)
+        self.assertFalse(any('minecraft-api' in e[2] for e in migrations))
         ensure = kube.events.index(('database', 'ensure', ''))
         first_workload = next(i for i, e in enumerate(kube.events) if e[0] == 'apply' and e[1] in ('Deployment', 'DaemonSet'))
         self.assertLess(ensure, first_workload)

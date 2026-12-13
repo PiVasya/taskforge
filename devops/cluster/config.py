@@ -28,6 +28,7 @@ def validate(raw):
     c = copy.deepcopy(raw)
     require(c.get('schemaVersion') == 1, 'Expected single-cluster schemaVersion=1')
     require('sites' not in c, 'Three separate Kubernetes sites cannot be used as one cluster')
+    require(type(c.get('minecraftEnabled', False)) is bool, 'minecraftEnabled must be a boolean')
     require(str(uuid.UUID(c['clusterId'])) == c['clusterId'], 'Invalid clusterId UUID')
     for key in ('clusterName', 'namespace', 'dbNamespace'):
         require(isinstance(c.get(key), str) and NAME.fullmatch(c[key]), f'Invalid {key}')

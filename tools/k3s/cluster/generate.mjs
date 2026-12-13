@@ -8,7 +8,7 @@ import {isIP} from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {DATABASE_SERVICES,toYaml} from '../manifest.mjs';
 import {buildLocalManifests,localImageNames,LOCAL_NAMESPACE,LOCAL_IMAGE_PREFIX,
-  LOCAL_IMAGE_TAG,EXECUTION_IMAGES,LANGUAGE_RUNNERS} from '../local/generate.mjs';
+  LOCAL_IMAGE_TAG,EXECUTION_IMAGES,LANGUAGE_RUNNERS,gatewayConfig as renderGatewayConfig} from '../local/generate.mjs';
 
 const member='taskforge.io/member', owner='taskforge.io/node', workload='taskforge.io/workload';
 const apiNames=new Set(DATABASE_SERVICES.map(s=>s.name));
@@ -25,6 +25,7 @@ export function workloadName(name,node){
 }
 export function validateClusterOptions(c,images){
  assert(c && c.schemaVersion===1 && !('sites' in c),'Expected single-cluster schemaVersion 1 (no per-site clusters)');
+ assert(c.minecraftEnabled===undefined||typeof c.minecraftEnabled==='boolean','minecraftEnabled must be a boolean');
  assert(dns(c.clusterName),'clusterName must be a DNS label');
  assert(typeof c.clusterId==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(c.clusterId),'clusterId must be a UUID');
  for(const field of ['namespace','dbNamespace'])assert(dns(c[field])&&c[field].length<=47,`${field} must be a DNS label up to 47 characters`);
@@ -152,11 +153,18 @@ export function buildClusterManifests(config,imageMap){
  // immutable SQL profiles, fixed HTTP endpoints and normal Kubernetes Services.
  const files=rebase(buildLocalManifests('all-api',config.apiAccess,config.sqlImages),config);
  files.profile='single-cluster';
+ const minecraftEnabled=config.minecraftEnabled===true;
+ // Keep service and DB inventory intact; only pause the Minecraft workload.
+ // Pruning removes the retired DaemonSet, not its database or credentials.
+ if(!minecraftEnabled){
+  files.apps=files.apps.filter(o=>!(o.kind==='Deployment'&&o.metadata.name==='minecraft-api'));
+  files.jobs=files.jobs.filter(o=>o.metadata.name!=='migrate-minecraft-api-lab1');
+ }
  files.dbNames=DATABASE_SERVICES.map(service=>'taskforge_k3s_'+service.name.replace(/-api$/,''));
  const ns=files.infra.find(x=>x.kind==='Namespace');ns.metadata.labels={'taskforge.io/use':'k3s-v2','taskforge.io/cluster':config.clusterName};
  ns.metadata.annotations={'taskforge.io/cluster-id':config.clusterId};
  const appConfig=files.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config');
- Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'0',Cluster__Namespace:config.namespace,
+ Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
   KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,
   S3__PublicEndpoint:config.publicUrl.replace(/\/$/,''),Jwt__Issuer:`TaskForge/${config.clusterName}`,Jwt__Audience:`TaskForge/${config.clusterName}`});
  files.apps=files.apps.flatMap(obj=>{
@@ -170,7 +178,7 @@ export function buildClusterManifests(config,imageMap){
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
- const site=configuredGateway(gatewayConfig.data['site.conf'],config.publicUrl);
+ const site=configuredGateway(minecraftEnabled?gatewayConfig.data['site.conf']:rebase(renderGatewayConfig(false),config),config.publicUrl);
  gatewayConfig.data['site.conf']=site;
  gateway.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256']=createHash('sha256').update(site).digest('hex');
  // Explicit ingress is opt-in. The default is reachable by port-forward only.
@@ -204,7 +212,6 @@ export function buildClusterManifests(config,imageMap){
     assert(imageMap[name],'Application image not in release map: '+name);container.image=imageMap[name];
    }
    container.imagePullPolicy='IfNotPresent';
-   for(const env of container.env||[])if(env.name==='TASKFORGE_DEBUG_LOGS')env.value='0';
   }
  }
  return files;

@@ -91,7 +91,7 @@ function executionWorker(){
  c.securityContext=security(1654);
  pod.securityContext={runAsNonRoot:true,runAsUser:1654,runAsGroup:1654,fsGroup:1654};
  pod.volumes=[tmpVolume];c.volumeMounts=[{name:'tmp',mountPath:'/tmp'}];
- c.env=[{name:'Cluster__Namespace',value:LOCAL_NAMESPACE},{name:'HOME',value:'/tmp'},{name:'DOTNET_EnableDiagnostics',value:'0'},
+ c.env=[{name:'Cluster__Namespace',value:LOCAL_NAMESPACE},{name:'HOME',value:'/tmp'},{name:'DOTNET_EnableDiagnostics',value:'0'},{name:'TASKFORGE_DEBUG_LOGS',value:'1'},
   {name:'CodeAnalyzer__Enabled',value:'true'},{name:'CodeAnalyzer__FailClosed',value:'true'},
   {name:'CodeAnalyzer__Url',value:'http://code-analyzer:8080'},
   {name:'Services__ExecutionApi',value:'http://execution-api:8080'},
@@ -142,7 +142,7 @@ function sqlWorker(){
  c.startupProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4,failureThreshold:100};
  c.readinessProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4};
  c.livenessProbe={httpGet:{path:'/health',port:'http'},periodSeconds:15,timeoutSeconds:3,failureThreshold:4};
- c.env=[{name:'TASKFORGE_NODE_ID',valueFrom:{fieldRef:{fieldPath:'metadata.uid'}}},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'2'},{name:'SQL_REQUIRE_ALL_ENGINES',value:'1'},
+ c.env=[{name:'TASKFORGE_DEBUG_LOGS',value:'1'},{name:'TASKFORGE_NODE_ID',valueFrom:{fieldRef:{fieldPath:'metadata.uid'}}},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'2'},{name:'SQL_REQUIRE_ALL_ENGINES',value:'1'},
   {name:'TASKS_API_URL',value:'http://tasks-api:8080'},{name:'EXECUTION_API_URL',value:'http://execution-api:8080'},
   {name:'RABBITMQ_HOST',value:'rabbitmq'},{name:'RABBITMQ_USER',value:'taskforge'},
   envSecret('TASKFORGE_INTERNAL_KEY','InternalApi__Key'),envSecret('RABBITMQ_PASSWORD','RABBITMQ_PASSWORD')];
@@ -285,7 +285,7 @@ function proxyLocation(location,service,port,opts={}){
  return lines.join('\n');
 }
 
-export function gatewayConfig(){
+export function gatewayConfig(minecraftEnabled=true){
  const base=`# One-node K3s direct HTTP edge. Never trust client-supplied forwarding headers.
 # Retain the exact browser authority (including non-default ports) for CSRF
 # origin validation and S3 signatures. Default port follows the public scheme.
@@ -326,12 +326,15 @@ server {
   rewrite ^(/api/.+)/+$ $1 last;
   location = /health/gateway { default_type text/plain; return 200 'ok'; }
 `;
- const config=routes.map(([pattern,service,opts])=>service
-  ?proxyLocation(`~* ${pattern}`,service,8080,opts)
+ const config=routes.map(([pattern,service,opts])=>!minecraftEnabled&&service==='minecraft-api'
+  ?`  location ~* ${pattern} { return 503; }`
+  :service?proxyLocation(`~* ${pattern}`,service,8080,opts)
   :`  location ~* ${pattern} { return 404; }`).join('\n');
  // The four currently implemented SignalR hubs belong to distinct APIs.
  const hubs=[['course-map','education-api'],['support','support-api'],['minecraft-chat','minecraft-api'],['assignment-analytics','tasks-api']]
-  .map(([hub,service])=>proxyLocation(`~* ^/hubs/${hub}(?:/|$)`,service,8080,{socket:true,timeout:'3600s'})).join('\n');
+  .map(([hub,service])=>!minecraftEnabled&&service==='minecraft-api'
+   ?`  location ~* ^/hubs/${hub}(?:/|$) { return 503; }`
+   :proxyLocation(`~* ^/hubs/${hub}(?:/|$)`,service,8080,{socket:true,timeout:'3600s'})).join('\n');
  const bucket=proxyLocation(`^~ /${STORAGE_BUCKET}/`,'seaweedfs',8333,{unbufferedRequest:true,timeout:'300s'});
  const front=proxyLocation('/','front',80);
  const fallback=`  location /api/ { return 404; }
@@ -492,10 +495,12 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  for(const obj of [...jobs,...apps]){
   if(['Job','Deployment'].includes(obj.kind))obj.spec.template.spec.automountServiceAccountToken=false;
   if(obj.kind==='Job')obj.spec.template.spec.containers[0].imagePullPolicy='Never';
+  // Minecraft still has legacy payload logging. Do not enable it.
+  if((obj.kind==='Deployment'&&obj.metadata.name==='minecraft-api')||(obj.kind==='Job'&&obj.metadata.name===`migrate-minecraft-api-${LOCAL_RELEASE}`))
+   obj.spec.template.spec.containers[0].env.push({name:'TASKFORGE_DEBUG_LOGS',value:'0'});
   if(obj.kind==='Deployment'){
     const c=obj.spec.template.spec.containers[0];c.imagePullPolicy='Never';
     c.resources={requests:{cpu:'50m',memory:'128Mi'},limits:{memory:'768Mi'}};
-    if(obj.metadata.name==='minecraft-api') c.env.push({name:'TASKFORGE_DEBUG_LOGS',value:'0'});
   }
  }
  const observability=apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='observability-api');
