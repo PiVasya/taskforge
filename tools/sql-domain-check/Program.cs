@@ -267,69 +267,74 @@ internal static class Program
         });
         Test("legacy build-only SQL profile changes remain semantically compatible", () =>
         {
-            var old = LegacyRuntimeProfile(SqlEngineNames.PostgreSql, new string('1', 64), "libpq-18");
-            var rebuilt = LegacyRuntimeProfile(SqlEngineNames.PostgreSql, new string('2', 64), "libpq-18");
+            var old = LegacyRuntimeProfile(SqlEngineNames.PostgreSql, new string('1', 64), "180000");
+            var rebuilt = LegacyRuntimeProfile(SqlEngineNames.PostgreSql, new string('2', 64), "180001");
             Assert(old.Fingerprint != rebuilt.Fingerprint);
             Assert(SqlProfileCompatibility.IsCompatible(old, rebuilt));
+            Assert(SqlProfileCompatibility.IsCompatible(rebuilt, old));
         });
-        Test("legacy compatibility ignores unrelated client libraries but not the engine client", () =>
+        Test("legacy client library updates do not strand otherwise compatible profiles", () =>
         {
-            var old = LegacyRuntimeProfile(SqlEngineNames.MySql, new string('3', 64), "mariadb-3.3");
-            var unrelated = LegacyRuntimeProfile(SqlEngineNames.MySql, new string('4', 64), "mariadb-3.3", sqliteVersion: "3.99");
-            var relevant = LegacyRuntimeProfile(SqlEngineNames.MySql, new string('5', 64), "mariadb-3.4");
+            var old = LegacyRuntimeProfile(SqlEngineNames.MySql, new string('3', 64), "3.3.19");
+            var unrelated = LegacyRuntimeProfile(SqlEngineNames.MySql, new string('4', 64), "3.3.19", sqliteVersion: "3.99");
+            var relevant = LegacyRuntimeProfile(SqlEngineNames.MySql, new string('5', 64), "3.3.20");
             Assert(SqlProfileCompatibility.IsCompatible(old, unrelated));
+            Assert(SqlProfileCompatibility.IsCompatible(old, relevant));
+            ChangeProfileSetting(relevant, "collation", "utf8mb4_0900_ai_ci");
             Assert(!SqlProfileCompatibility.IsCompatible(old, relevant));
         });
-        Test("server runtime digest and engine version are compatibility boundaries", () =>
+        Test("PostgreSQL build and patch releases are compatible but major and metadata changes are not", () =>
         {
-            var old = LegacyRuntimeProfile(SqlEngineNames.PostgreSql, new string('6', 64), "libpq-18");
-            var imageChanged = LegacyRuntimeProfile(SqlEngineNames.PostgreSql, new string('7', 64), "libpq-18");
-            imageChanged.RuntimeDigest = "sha256:" + new string('b', 64);
-            imageChanged.Fingerprint = SqlContentKeys.Profile(imageChanged);
-            Assert(!SqlProfileCompatibility.IsCompatible(old, imageChanged));
-            imageChanged.RuntimeDigest = old.RuntimeDigest;
-            imageChanged.EngineVersion = "18.1";
-            imageChanged.Fingerprint = SqlContentKeys.Profile(imageChanged);
-            Assert(!SqlProfileCompatibility.IsCompatible(old, imageChanged));
+            var old = CurrentRuntimeProfile(SqlEngineNames.PostgreSql, "180000", "sha256:" + new string('a', 64));
+            var rebuilt = CurrentRuntimeProfile(SqlEngineNames.PostgreSql, "180001", "sha256:" + new string('b', 64), "18.1 (Debian 18.1-1.pgdg12+1)");
+            rebuilt.RuntimeDigest = "sha256:" + new string('b', 64);
+            rebuilt.Fingerprint = SqlContentKeys.Profile(rebuilt);
+            Assert(old.Fingerprint != rebuilt.Fingerprint);
+            Assert(SqlProfileCompatibility.IsCompatible(old, rebuilt));
+            Assert(SqlProfileCompatibility.IsCompatible(rebuilt, old));
+
+            var differentMajor = CurrentRuntimeProfile(SqlEngineNames.PostgreSql, "170008", "sha256:" + new string('b', 64), "17.8");
+            Assert(!SqlProfileCompatibility.IsCompatible(old, differentMajor));
+
+            ChangeProfileSetting(rebuilt, "serverVersionNum", "180099");
+            Assert(!SqlProfileCompatibility.IsCompatible(old, rebuilt));
+            ChangeProfileSetting(rebuilt, "serverVersionNum", "180001");
+            Assert(SqlProfileCompatibility.IsCompatible(old, rebuilt));
+            ChangeProfileSetting(rebuilt, "localeProvider", "icu");
+            Assert(!SqlProfileCompatibility.IsCompatible(old, rebuilt));
         });
-        Test("certified TaskForge MySQL runtime family preserves immutable published profiles", () =>
+        Test("MySQL 8.4 release family preserves the historical published profiles from the cluster incident", () =>
         {
-            var historical = CurrentRuntimeProfile(SqlEngineNames.MySql, "mariadb-3.4", "sha256:" + new string('c', 64));
-            var ol9 = CurrentRuntimeProfile(SqlEngineNames.MySql, "mariadb-3.4", "sha256:" + new string('c', 64));
-            var ol8 = CurrentRuntimeProfile(SqlEngineNames.MySql, "mariadb-3.4", "sha256:" + new string('c', 64));
-            historical.EngineVersion = "8.4.11";
+            var historical = CurrentRuntimeProfile(SqlEngineNames.MySql, "3.3.19",
+                "sha256:8ff2e2234d00e2b4c6dd10af81f123a64d5647300f966032cd9b59abfef40615", "8.4.11");
             historical.RuntimeDigest = "sha256:3466ba4a4828aa8d46fb7c3bc16b67b781c98413cf4ea0fac6feaa6e881faa26";
-            ol9.EngineVersion = "8.4.0";
-            ol9.RuntimeDigest = "sha256:dab7049abafe3a0e12cbe5e49050cf149881c0cd9665c289e5808b9dad39c9e0";
-            ol8.EngineVersion = "8.4.0";
-            ol8.RuntimeDigest = "sha256:f7a8e140a7d6d1e6e0c99eeb0489c50a186ee4ac44ff55323a176529b9a43d33";
             historical.Fingerprint = SqlContentKeys.Profile(historical);
-            ol9.Fingerprint = SqlContentKeys.Profile(ol9);
-            ol8.Fingerprint = SqlContentKeys.Profile(ol8);
-            Assert(historical.Fingerprint != ol9.Fingerprint && ol9.Fingerprint != ol8.Fingerprint);
-            Assert(SqlProfileCompatibility.IsCompatible(historical, ol9));
-            Assert(SqlProfileCompatibility.IsCompatible(ol9, historical));
-            Assert(SqlProfileCompatibility.IsCompatible(historical, ol8));
-            Assert(SqlProfileCompatibility.IsCompatible(ol8, historical));
-            Assert(SqlProfileCompatibility.IsCompatible(ol9, ol8));
-            Assert(SqlProfileCompatibility.IsCompatible(ol8, ol9));
+            var current = CurrentRuntimeProfile(SqlEngineNames.MySql, "3.3.20",
+                "sha256:8cae952fe40c5f1bff545fab9ed8e524c909d4cc58eb2c41e6da1163414bbe2f", "8.4.0");
+            current.RuntimeDigest = "sha256:f7a8e140a7d6d1e6e0c99eeb0489c50a186ee4ac44ff55323a176529b9a43d33";
+            current.Fingerprint = SqlContentKeys.Profile(current);
+            var historicalFingerprint = historical.Fingerprint;
+            var historicalSettings = historical.SettingsJson;
+            Assert(historicalFingerprint != current.Fingerprint);
+            Assert(SqlProfileCompatibility.IsCompatible(current, historical));
+            Assert(SqlProfileCompatibility.IsCompatible(historical, current));
+            Assert(historical.Fingerprint == historicalFingerprint && SqlContentKeys.Profile(historical) == historicalFingerprint);
+            Assert(historical.SettingsJson == historicalSettings);
 
-            var unknownDigest = CurrentRuntimeProfile(SqlEngineNames.MySql, "mariadb-3.4", "sha256:" + new string('c', 64));
-            unknownDigest.EngineVersion = "8.4.11";
-            unknownDigest.RuntimeDigest = "sha256:" + new string('d', 64);
-            unknownDigest.Fingerprint = SqlContentKeys.Profile(unknownDigest);
-            Assert(!SqlProfileCompatibility.IsCompatible(historical, unknownDigest));
-            Assert(!SqlProfileCompatibility.IsCompatible(ol9, unknownDigest));
+            var rebuilt = CurrentRuntimeProfile(SqlEngineNames.MySql, "3.3.21", "sha256:" + new string('d', 64), "8.4.12");
+            rebuilt.RuntimeDigest = "sha256:" + new string('e', 64);
+            rebuilt.Fingerprint = SqlContentKeys.Profile(rebuilt);
+            Assert(SqlProfileCompatibility.IsCompatible(current, rebuilt));
+            Assert(SqlProfileCompatibility.IsCompatible(rebuilt, historical));
 
-            var unknownVersion = CurrentRuntimeProfile(SqlEngineNames.MySql, "mariadb-3.4", "sha256:" + new string('c', 64));
-            unknownVersion.EngineVersion = "8.4.1";
-            unknownVersion.RuntimeDigest = ol8.RuntimeDigest;
-            unknownVersion.Fingerprint = SqlContentKeys.Profile(unknownVersion);
-            Assert(!SqlProfileCompatibility.IsCompatible(ol9, unknownVersion));
-
-            // Exact unknown identities remain self-compatible; only cross-runtime
-            // bridging is restricted to the explicit audited family.
-            Assert(SqlProfileCompatibility.IsCompatible(unknownDigest, unknownDigest));
+            var differentFamily = CurrentRuntimeProfile(SqlEngineNames.MySql, "3.3.20", "sha256:" + new string('d', 64), "9.0.0");
+            Assert(!SqlProfileCompatibility.IsCompatible(current, differentFamily));
+            ChangeProfileSetting(rebuilt, "sqlMode", "ANSI");
+            Assert(!SqlProfileCompatibility.IsCompatible(current, rebuilt));
+            ChangeProfileSetting(rebuilt, "sqlMode", MySqlMode);
+            Assert(SqlProfileCompatibility.IsCompatible(current, rebuilt));
+            rebuilt.AdapterVersion = "2.0.0";
+            Assert(!SqlProfileCompatibility.IsCompatible(current, rebuilt));
         });
         Test("current server runtimes can serve matching legacy Go profiles", () =>
         {
@@ -376,14 +381,18 @@ internal static class Program
             future.Fingerprint = SqlContentKeys.Profile(future);
             Assert(!SqlProfileCompatibility.IsCompatible(future, old));
         });
-        Test("new SQL profiles compare semantic client runtime digests strictly", () =>
+        Test("SQL client identity changes do not alter compatibility but execution settings do", () =>
         {
-            var a = CurrentRuntimeProfile(SqlEngineNames.PostgreSql, "libpq-18", "sha256:" + new string('e', 64));
-            var b = CurrentRuntimeProfile(SqlEngineNames.PostgreSql, "libpq-18", "sha256:" + new string('f', 64));
-            Assert(!SqlProfileCompatibility.IsCompatible(a, b));
-            b.SettingsJson = a.SettingsJson;
-            b.Fingerprint = SqlContentKeys.Profile(b);
+            var a = CurrentRuntimeProfile(SqlEngineNames.PostgreSql, "180000", "sha256:" + new string('e', 64));
+            var b = CurrentRuntimeProfile(SqlEngineNames.PostgreSql, "180001", "sha256:" + new string('f', 64));
+            Assert(a.Fingerprint != b.Fingerprint);
             Assert(SqlProfileCompatibility.IsCompatible(a, b));
+            ChangeProfileSetting(b, "unicodeVersion", "16.0.0");
+            Assert(!SqlProfileCompatibility.IsCompatible(a, b));
+            ChangeProfileSetting(b, "unicodeVersion", "15.0.0");
+            Assert(SqlProfileCompatibility.IsCompatible(a, b));
+            ChangeProfileSetting(b, "timezone", "+03:00");
+            Assert(!SqlProfileCompatibility.IsCompatible(a, b));
         });
         Test("engine and adapter changes invalidate materialization identity", () =>
         {
@@ -545,6 +554,16 @@ internal static class Program
         return profile;
     }
 
+    private const string MySqlMode = "STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,ERROR_FOR_DIVISION_BY_ZERO,NO_ZERO_DATE,NO_ZERO_IN_DATE,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES";
+
+    private static void ChangeProfileSetting(SqlEngineProfile profile, string key, string value)
+    {
+        var settings = JsonSerializer.Deserialize<Dictionary<string, object?>>(profile.SettingsJson)!;
+        settings[key] = value;
+        profile.SettingsJson = JsonSerializer.Serialize(settings);
+        profile.Fingerprint = SqlContentKeys.Profile(profile);
+    }
+
     private static SqlEngineProfile LegacyRuntimeProfile(string engine, string executor, string relevantClient,
         string sqliteVersion = "sqlite-3.50")
     {
@@ -567,15 +586,16 @@ internal static class Program
         if (engine == SqlEngineNames.PostgreSql)
         {
             settings["encoding"] = "UTF8"; settings["collation"] = "C"; settings["localeProvider"] = "libc";
-            settings["serverVersionNum"] = "180000"; settings["serverBuild"] = "PostgreSQL fixture";
+            settings["serverVersionNum"] = "180000"; settings["serverBuild"] = "PostgreSQL 18.0 on x86_64-pc-linux-gnu, 64-bit";
             settings["storageStrategy"] = "template-database-v1";
         }
         else if (engine == SqlEngineNames.MySql)
         {
             settings["encoding"] = "utf8mb4"; settings["collation"] = "utf8mb4_0900_as_cs";
-            settings["serverBuild"] = "MySQL fixture"; settings["lowerCaseTableNames"] = 0;
+            settings["serverBuild"] = "MySQL Community Server - GPL"; settings["lowerCaseTableNames"] = 0;
+            settings["timezone"] = "+00:00";
             settings["storageStrategy"] = "logical-script-v1";
-            settings["sqlMode"] = "STRICT_ALL_TABLES";
+            settings["sqlMode"] = MySqlMode;
         }
         else
         {
@@ -593,8 +613,10 @@ internal static class Program
         return profile;
     }
 
-    private static SqlEngineProfile CurrentRuntimeProfile(string engine, string relevantClient, string clientRuntimeDigest)
+    private static SqlEngineProfile CurrentRuntimeProfile(string engine, string relevantClient, string clientRuntimeDigest,
+        string? engineVersion = null)
     {
+        engineVersion ??= engine == SqlEngineNames.PostgreSql ? "18.0" : engine == SqlEngineNames.MySql ? "8.4.6" : "3.50.0";
         var settings = new Dictionary<string, object?>
         {
             ["implementation"] = "go-native-v1",
@@ -610,14 +632,17 @@ internal static class Program
         if (engine == SqlEngineNames.PostgreSql)
         {
             settings["encoding"] = "UTF8"; settings["collation"] = "C"; settings["localeProvider"] = "libc";
-            settings["serverVersionNum"] = "180000"; settings["serverBuild"] = "PostgreSQL fixture";
+            var version = Version.Parse(engineVersion.Split(' ', 2)[0]);
+            settings["serverVersionNum"] = (version.Major * 10000 + version.Minor).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            settings["serverBuild"] = $"PostgreSQL {engineVersion} on x86_64-pc-linux-gnu, 64-bit";
             settings["storageStrategy"] = "template-database-v1";
         }
         else if (engine == SqlEngineNames.MySql)
         {
             settings["encoding"] = "utf8mb4"; settings["collation"] = "utf8mb4_0900_as_cs";
-            settings["serverBuild"] = "MySQL fixture"; settings["lowerCaseTableNames"] = 0;
-            settings["storageStrategy"] = "logical-script-v1"; settings["sqlMode"] = "STRICT_ALL_TABLES";
+            settings["serverBuild"] = "MySQL Community Server - GPL"; settings["lowerCaseTableNames"] = 0;
+            settings["timezone"] = "+00:00";
+            settings["storageStrategy"] = "logical-script-v1"; settings["sqlMode"] = MySqlMode;
         }
         else
         {
@@ -627,7 +652,7 @@ internal static class Program
         var profile = new SqlEngineProfile
         {
             Key = engine, DisplayName = engine, Engine = engine,
-            EngineVersion = engine == SqlEngineNames.PostgreSql ? "18.0" : engine == SqlEngineNames.MySql ? "8.4.6" : "3.50.0",
+            EngineVersion = engineVersion,
             RuntimeDigest = engine == SqlEngineNames.Sqlite ? "sha256:" + new string('9', 64) : "sha256:" + new string('a', 64),
             AdapterVersion = "1.0.0", SettingsJson = JsonSerializer.Serialize(settings)
         };
