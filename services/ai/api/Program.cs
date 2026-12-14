@@ -1,3 +1,5 @@
+using TaskForge.Database;
+using Npgsql;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Ai.Api.Data;
 using TaskForge.Ai.Api.Services.AccountIntelligence;
@@ -27,9 +29,10 @@ builder.Services.AddSingleton<AccountIntelligenceScanner>();
 builder.Services.AddSingleton<AccountLifecycleCoordinator>();
 builder.Services.AddHostedService<AccountIntelligenceWorker>();
 builder.Services.AddHostedService<AccountLifecycleWorker>();
-builder.Services.AddDbContext<AiDbContext>(options =>
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
+builder.Services.AddDbContext<AiDbContext>((sp, options) =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
     if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
         builder.Configuration.GetValue("Database:MigrationJobOnly", false))
         options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
@@ -91,5 +94,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 1);
     app.Run();
 }

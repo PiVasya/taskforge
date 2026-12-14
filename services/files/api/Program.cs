@@ -1,3 +1,5 @@
+using TaskForge.Database;
+using Npgsql;
 using Amazon.S3;
 using Amazon.S3.Model;
 using Microsoft.AspNetCore.Http.Features;
@@ -41,9 +43,10 @@ builder.Services.Configure<FormOptions>(options =>
     options.ValueLengthLimit = 1024 * 1024;
     options.MultipartHeadersLengthLimit = 64 * 1024;
 });
-builder.Services.AddDbContext<FilesDbContext>(options =>
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
+builder.Services.AddDbContext<FilesDbContext>((sp, options) =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
     if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
         builder.Configuration.GetValue("Database:MigrationJobOnly", false))
         options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
@@ -121,5 +124,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 1);
     app.Run();
 }

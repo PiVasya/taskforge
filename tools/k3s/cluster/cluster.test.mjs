@@ -197,3 +197,13 @@ test('safe diagnostics remain enabled in Production while Minecraft can be pause
   }
  }
 });
+
+
+test('core DB pool policy changes only the corresponding API Pod templates',()=>{
+ const m=buildClusterManifests(config(),images);
+ const core=new Set(['identity-api','education-api','tasks-api','solutions-api','execution-api']);
+ const marked=all(m).filter(o=>o.spec?.template?.metadata?.annotations?.['taskforge.io/db-pool-profile']);
+ assert.deepEqual(new Set(marked.map(o=>o.metadata.name)),core);
+ assert.ok(marked.every(o=>o.kind==='DaemonSet'&&o.spec.template.metadata.annotations['taskforge.io/db-pool-profile']==='core-8-v1'));
+ assert.equal(marked.length,core.size);
+});

@@ -17,7 +17,7 @@ namespace TaskForge.Tasks.Api.Services.Access;
 /// <summary>Fresh permissions for submission; no cached positive authorization.</summary>
 internal static class AssignmentSubmissionAccessService
 {
-    internal sealed record Decision(bool CanView, bool CanEdit);
+    internal sealed record Decision(bool CanView, bool CanEdit, bool? IsSolved = null);
 
     internal sealed class Context
     {
@@ -33,7 +33,7 @@ internal static class AssignmentSubmissionAccessService
     }
 
     internal static async Task<Decision> LoadAsync(Assignment assignment, Guid userId,
-        TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+        TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool forRead = false)
     {
         var url = ServiceUrl(cfg, "EducationApi", "http://education-api:8080").TrimEnd('/');
         using var request = new HttpRequestMessage(HttpMethod.Get,
@@ -46,18 +46,19 @@ internal static class AssignmentSubmissionAccessService
             // update. Only a missing route uses the original authoritative path;
             // transport/auth failures never turn into a permissive decision.
             var course = await LoadCourseAccessAsync(assignment.CourseId, userId, clients, cfg, ct);
+            if (forRead && course?.CanEdit == true) return new Decision(true, true);
             var evaluation = assignment.IsVisible && course?.CanView == true
                 ? await CourseMapProgressionService.LoadEvaluationAsync(assignment.CourseId, userId, db, clients, cfg, ct)
                 : null;
             return new Decision(assignment.IsVisible && evaluation?.VisibleAssignmentIds.Contains(assignment.Id) == true,
-                course?.CanEdit == true);
+                course?.CanEdit == true, evaluation?.SolvedAssignmentIds.Contains(assignment.Id));
         }
         response.EnsureSuccessStatusCode();
         var context = await response.Content.ReadFromJsonAsync<Context>(JsonOptions(), ct)
             ?? throw new HttpRequestException("Education returned no submission context.");
 
         var basic = BasicDecision(assignment, userId, context);
-        if (!basic.CanView || !RequiresProgression(context)) return basic;
+        if ((forRead && basic.CanEdit) || !basic.CanView || !RequiresProgression(context)) return basic;
         var accessible = AccessibleCourseIds(context, userId);
         var rows = await db.Assignments.AsNoTracking()
             .Where(x => accessible.Contains(x.CourseId) && x.IsVisible
@@ -67,7 +68,7 @@ internal static class AssignmentSubmissionAccessService
                 x.Id, x.CourseId, x.Title, x.Type, x.Language, x.Tags, x.Description, x.IsVisible, x.Sort))
             .ToListAsync(ct);
         var solved = await LoadSolvedAssignmentIdsAsync(userId, rows.Select(x => x.Id), db, clients, cfg, ct);
-        return Evaluate(assignment, userId, context, rows, solved);
+        return Evaluate(assignment, userId, context, rows, solved) with { IsSolved = solved.Contains(assignment.Id) };
     }
 
     internal static bool RequiresProgression(Context context)
@@ -94,7 +95,7 @@ internal static class AssignmentSubmissionAccessService
         if (!basic.CanView || !RequiresProgression(context)) return basic;
         var evaluation = CourseMapProgressionService.EvaluatePrepared(context.RootCourseId, assignment.CourseId,
             context.Version, context.Document!.Value, context.Tree, AccessibleCourseIds(context, userId), rows,
-            solved, context.UpdatedAt, context.UpdatedBy, userId);
+            solved, context.UpdatedAt, context.UpdatedBy, userId, includeLearningDocument: false);
         return new Decision(evaluation.VisibleCourseIds.Contains(assignment.CourseId)
             && evaluation.VisibleAssignmentIds.Contains(assignment.Id), basic.CanEdit);
     }

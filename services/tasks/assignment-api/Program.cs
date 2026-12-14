@@ -1,3 +1,5 @@
+using TaskForge.Database;
+using Npgsql;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -51,15 +53,20 @@ builder.Services.AddHttpClient("interactive-attempt-owner")
     });
 builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Transfer.GraphTransferWorker>();
 builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Sql.SqlValidationDispatcher>();
-builder.Services.AddDbContext<TasksDbContext>(options =>
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));
+builder.Services.AddDbContext<TasksDbContext>((sp, options) =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
     if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
         builder.Configuration.GetValue("Database:MigrationJobOnly", false))
         options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
             TaskForge.Yugabyte.SingleJobYugabyteHistoryRepository>();
 });
 builder.Services.AddScoped<TaskForge.Tasks.Api.Services.Access.CourseMapProjectionService>();
+builder.Services.AddSingleton<TaskForge.Tasks.Api.Services.Runtime.SqlPublicAssignmentReader>();
+builder.Services.AddSingleton<TaskForge.Tasks.Api.Services.Analytics.AssignmentAnalyticsCleanupQueue>();
+builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Analytics.AssignmentAnalyticsCleanupQueue>(sp =>
+    sp.GetRequiredService<TaskForge.Tasks.Api.Services.Analytics.AssignmentAnalyticsCleanupQueue>());
 var app = builder.Build();
 
 // Explicit, opt-in protection for the new K3s environment: never silently send
@@ -131,5 +138,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 4);
     app.Run();
 }

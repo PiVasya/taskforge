@@ -79,6 +79,21 @@ for (const app of applications) {
     assert.equal('accessToken' in updates[0], false);
   });
 
+  test(`${app}: obsolete refresh cannot publish the previous account after login starts`, async () => {
+    const pending = deferred(); const updates = [];
+    const client = core.createCookieSessionClient(url => url.endsWith('/refresh') ? pending.promise
+      : Promise.resolve(info({ user: { id: 'new-account' }, uiSettings: { mode: 'dark' } })), value => updates.push(value));
+    const refreshing = client.refresh();
+    await Promise.resolve();
+    const login = client.login({ login: 'new-account' });
+    pending.resolve(info({ user: { id: 'old-account' } }));
+    await refreshing;
+    const result = await login;
+    assert.equal(result.user.id, 'new-account');
+    assert.equal(result.uiSettings.mode, 'dark');
+    assert.deepEqual(updates, []);
+  });
+
   test(`${app}: logout waits for an in-flight refresh and rejects new refreshes`, async () => {
     const pending = deferred(); const calls = [];
     const client = core.createCookieSessionClient(url => {
@@ -174,6 +189,17 @@ for (const app of applications) {
     await Promise.all([api({ url: '/api/a' }), api({ url: '/api/b' })]);
     assert.equal(requests.filter(request => request.url === '/api/auth/refresh').length, 1);
     assert.equal(requests.length, 5);
+  });
+
+  test(`${app}: pending 401 never replays a mutation after the account changes`, async t => {
+    const { default: api, cookieSession, requests } = await httpClient(t);
+    const pending = api({ url: '/api/private-mutation', method: 'POST' });
+    // Wait until the old request actually starts its refresh.
+    for (let i = 0; i < 100 && !requests.some(request => request.url === '/api/auth/refresh'); i++) await Promise.resolve();
+    assert.ok(requests.some(request => request.url === '/api/auth/refresh'));
+    cookieSession.invalidate();
+    await assert.rejects(pending, error => error.code === 'ERR_CANCELED');
+    assert.deepEqual(requests.map(request => request.url), ['/api/private-mutation', '/api/auth/refresh']);
   });
 
   test(`${app}: failed refresh rejects every queued caller without recursion`, async t => {

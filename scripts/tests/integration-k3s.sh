@@ -51,6 +51,7 @@ run_ysql_gate() {
     --logger 'trx;LogFileName=ysql.trx' --results-directory "$results/$service"
   python3 scripts/tests/require-executed-tests.py "$report"
 }
+run_ysql_gate identity services/identity/api/tests/TaskForge.Identity.Api.Tests/TaskForge.Identity.Api.Tests.csproj
 run_ysql_gate ai services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj
 run_ysql_gate education services/education/api/tests/TaskForge.Education.Api.Tests/TaskForge.Education.Api.Tests.csproj
 run_ysql_gate tasks services/tasks/assignment-api/tests/TaskForge.Tasks.Api.Tests/TaskForge.Tasks.Api.Tests.csproj

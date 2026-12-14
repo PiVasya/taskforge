@@ -8,8 +8,7 @@ import SqlTaskSolve from '../sql-task/SqlTaskSolve';
 import { MathTaskSolve } from '../math-task';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import StatementViewer from '../../components/tiptap/StatementViewer';
-import { getAssignmentRuntimeMeta } from '../../api/assignments';
-import { apiForAssignmentType } from '../../api/assignmentKindApi';
+import { getAssignmentSolve } from '../../api/assignments';
 import { listCodeSubmissions, submitCodeSolution as submitCodeSolutionRequest } from '../../api/codeSolutions';
 import { runImageCode } from '../../api/imageAssignments';
 import { submitImageSolution } from '../../api/imageSolutions';
@@ -28,7 +27,6 @@ import {
   ALL_LANGS,
   normalizeLang,
   parseAllowedLanguages,
-  ASSIGNMENT_MIN_REVEAL_MS,
   wait,
   useStableEvent,
   isPendingSolution,
@@ -49,11 +47,6 @@ import {
 import {
   displayText,
   InputTextPreview,
-  clampNumber,
-  TypewriterText,
-  AnimatedHeading,
-  SmoothHeightReveal,
-  AnimatedStatementViewer,
   SolveSkeletonLines,
   SolvePart,
   AssignmentSolveHeader,
@@ -94,6 +87,11 @@ async function recoverRecentCodeSubmission(assignmentId, language, code, submitS
 }
 export default function AssignmentSolvePage() {
   const { assignmentId } = useParams();
+  return <AssignmentSolveScreen key={assignmentId} />;
+}
+
+function AssignmentSolveScreen() {
+  const { assignmentId } = useParams();
   const nav = useNavigate();
   const location = useLocation();
   const { user } = useAuth();
@@ -104,7 +102,6 @@ export default function AssignmentSolvePage() {
   const [loading, setLoading] = useState(true);
   const [assignmentSwitching, setAssignmentSwitching] = useState(false);
   const [partLoading, setPartLoading] = useState({ shell: true, statement: true, tests: true });
-  const [revealFlow, setRevealFlow] = useState({ key: '', titleDone: false, statementDone: false });
 
   
 
@@ -127,7 +124,6 @@ export default function AssignmentSolvePage() {
   const latestActivityRef = React.useRef({ code: '', language: 'cpp', type: 'code-test' });
   const codeSolveLayoutRef = React.useRef(codeSolveLayout);
   codeSolveLayoutRef.current = codeSolveLayout;
-  const currentAssignmentIdRef = React.useRef('');
 
   React.useEffect(() => {
     const rootCourseId = location.state?.courseMapRootId;
@@ -185,9 +181,6 @@ export default function AssignmentSolvePage() {
     return draftStore.subscribe(syncDraftActivity);
   }, [a?.type, draftStore]);
 
-  useEffect(() => {
-    currentAssignmentIdRef.current = a?.id ? String(a.id) : '';
-  }, [a?.id]);
 
   const flushActivity = React.useCallback((useBeacon = false) => {
     const events = activityQueueRef.current.splice(0, activityQueueRef.current.length);
@@ -217,7 +210,7 @@ export default function AssignmentSolvePage() {
   }, [assignmentId]);
 
   const queueActivity = React.useCallback((eventType, event = {}) => {
-    if (!a?.id || !sameAssignmentId(a.id, assignmentId)) return;
+    if (!a?.id || a.activityEnabled === false || !sameAssignmentId(a.id, assignmentId)) return;
     if (!activitySessionIdRef.current) activitySessionIdRef.current = createActivitySessionId(assignmentId);
     const stats = activityStatsRef.current || {};
     const now = Date.now();
@@ -240,10 +233,10 @@ export default function AssignmentSolvePage() {
     if (activityQueueRef.current.length >= 25 || important.includes(eventType)) {
       flushActivity(false);
     }
-  }, [a?.id, assignmentId, flushActivity]);
+  }, [a?.id, a?.activityEnabled, assignmentId, flushActivity]);
 
   useEffect(() => {
-    if (!a?.id || !sameAssignmentId(a.id, assignmentId)) return undefined;
+    if (!a?.id || a.activityEnabled === false || !sameAssignmentId(a.id, assignmentId)) return undefined;
     activitySessionIdRef.current = createActivitySessionId(assignmentId);
     activityStatsRef.current = { startedAt: Date.now(), hiddenAt: 0, blurAt: 0, hiddenDurationMs: 0, blurDurationMs: 0 };
     activitySeqRef.current = 0;
@@ -288,7 +281,7 @@ export default function AssignmentSolvePage() {
   }, [a?.id, assignmentId, queueActivity, flushActivity]);
 
   useEffect(() => {
-    if (!a?.id) return undefined;
+    if (!a?.id || a.activityEnabled === false) return undefined;
 
     const onVisibility = () => {
       const stats = activityStatsRef.current;
@@ -385,7 +378,7 @@ export default function AssignmentSolvePage() {
       document.removeEventListener('fullscreenchange', onFullscreen);
       window.removeEventListener('beforeunload', onBeforeUnload);
     };
-  }, [a?.id, queueActivity, flushActivity]);
+  }, [a?.id, a?.activityEnabled, queueActivity, flushActivity]);
 
   useEffect(() => {
     if (!a?.id || !draftStore) return undefined;
@@ -428,41 +421,23 @@ export default function AssignmentSolvePage() {
 
   useEffect(() => {
     let alive = true;
-    const mergeAssignmentPart = (part) => {
-      if (!alive || !part) return;
-      setA((prev) => {
-        if (!prev || !sameAssignmentId(prev.id, assignmentId)) return prev;
-        if (!sameAssignmentId(part.id, assignmentId)) return prev;
-        return { ...prev, ...part };
-      });
-    };
-
+    const controller = new AbortController();
+    setA(null);
+    setLoading(true);
+    setAssignmentSwitching(true);
+    setPartLoading({ shell: true, statement: true, tests: true });
+    setError('');
+    setResult(null);
+    setCheckedDraftKey('');
+    setSubmitPhase('idle');
+    setImgError('');
+    setImgCompare(null);
+    setImageInput('');
     (async () => {
-      const revealDelay = wait(ASSIGNMENT_MIN_REVEAL_MS);
-      const firstLoad = !currentAssignmentIdRef.current;
-      setLoading(firstLoad);
-      setAssignmentSwitching(true);
-      setPartLoading({ shell: true, statement: true, tests: true });
-      setRevealFlow({ key: String(assignmentId || ''), titleDone: false, statementDone: false });
-      setError('');
-      setResult(null);
-      setCheckedDraftKey('');
-      setSubmitPhase('idle');
-      setImgError('');
-      setImgCompare(null);
-      setImageInput('');
-
       try {
-        const runtimeMeta = await getAssignmentRuntimeMeta(assignmentId);
-        const runtimeApi = apiForAssignmentType(runtimeMeta?.type);
-        let shell = null;
-        try {
-          shell = await runtimeApi.shell(assignmentId);
-        } catch {
-          shell = await runtimeApi.get(assignmentId);
-        }
-        if (!alive) return;
-
+        const shell = await getAssignmentSolve(assignmentId, { signal: controller.signal });
+        if (!alive || controller.signal.aborted) return;
+        if (!sameAssignmentId(shell?.id, assignmentId)) throw new Error('Invalid assignment response');
         const defaultLangFromApi = normalizeLang(shell?.language || shell?.defaultLanguage) || 'cpp';
         const parsedAllowed = parseAllowedLanguages(
           shell?.allowedLanguages ??
@@ -492,73 +467,21 @@ export default function AssignmentSolvePage() {
           tests: shell?.tests ?? shell?.testCases ?? [],
           testCases: shell?.testCases ?? shell?.tests ?? [],
         });
-        setPartLoading((prev) => ({ ...prev, shell: false }));
-
-        const statementPromise = runtimeApi.statement(assignmentId)
-          .then((part) => {
-            if (!alive) return;
-            mergeAssignmentPart(part);
-          })
-          .catch(async () => {
-            if (!alive) return;
-            try {
-              const full = await runtimeApi.get(assignmentId);
-              mergeAssignmentPart({
-                id: full?.id || assignmentId,
-                title: full?.title,
-                description: full?.description,
-                tags: full?.tags,
-                rating: full?.rating,
-              });
-            } catch {}
-          })
-          .finally(async () => {
-            await revealDelay;
-            if (alive) setPartLoading((prev) => ({ ...prev, statement: false }));
-          });
-
-        const testsPromise = runtimeApi.tests(assignmentId)
-          .then((part) => {
-            if (!alive) return;
-            mergeAssignmentPart(part);
-          })
-          .catch(async () => {
-            if (!alive) return;
-            try {
-              const full = await runtimeApi.get(assignmentId);
-              mergeAssignmentPart({
-                id: full?.id || assignmentId,
-                tests: full?.tests,
-                testCases: full?.testCases ?? full?.tests,
-                testsJson: full?.testsJson,
-                imageTestReferenceKey: full?.imageTestReferenceKey,
-                imageTestSimilarityThreshold: full?.imageTestSimilarityThreshold,
-              });
-            } catch {}
-          })
-          .finally(async () => {
-            await revealDelay;
-            if (alive) setPartLoading((prev) => ({ ...prev, tests: false }));
-          });
-
-        await Promise.allSettled([statementPromise, testsPromise, revealDelay]);
       } catch (e) {
-        const msg = getApiErrorMessage(e, 'Не удалось загрузить задание');
-        if (alive) {
+        if (alive && !controller.signal.aborted) {
+          const msg = getApiErrorMessage(e, 'Не удалось загрузить задание');
           setError(msg);
           notify.error(msg);
-          if (!currentAssignmentIdRef.current) setA(null);
         }
       } finally {
-        await revealDelay;
-        if (alive) {
+        if (alive && !controller.signal.aborted) {
           setLoading(false);
           setAssignmentSwitching(false);
-          setPartLoading((prev) => ({ ...prev, shell: false, statement: false, tests: false }));
+          setPartLoading({ shell: false, statement: false, tests: false });
         }
       }
     })();
-    return () => { alive = false; };
+    return () => { alive = false; controller.abort(); };
   }, [assignmentId, draftStore, notify]);
 
   useEffect(() => () => releaseSolveDraftStore(assignmentId), [assignmentId]);
@@ -921,41 +844,14 @@ export default function AssignmentSolvePage() {
     );
   };
 
-  const revealKey = String(a?.id || assignmentId || '');
-  const sequenceStatementBeforeTests = !!a && a.type !== 'test' && a.type !== 'math';
-  const titleAnimationDone = !sequenceStatementBeforeTests || (revealFlow.key === revealKey && revealFlow.titleDone);
-  const statementAnimationDone = !sequenceStatementBeforeTests || (revealFlow.key === revealKey && revealFlow.statementDone);
-  const testsContentLoading = partLoading.tests || (sequenceStatementBeforeTests && !statementAnimationDone);
-
-  const completeTitleReveal = () => {
-    if (!sequenceStatementBeforeTests) return;
-    setRevealFlow((prev) => {
-      if (prev.key === revealKey && prev.titleDone) return prev;
-      return { key: revealKey, titleDone: true, statementDone: false };
-    });
-  };
-
-  const completeStatementReveal = () => {
-    if (!sequenceStatementBeforeTests) return;
-    setRevealFlow((prev) => {
-      if (prev.key === revealKey && prev.statementDone) return prev;
-      return { key: revealKey, titleDone: true, statementDone: true };
-    });
-  };
-
-  const renderAssignmentStatement = (minLines = 3, compact = false) => (
-    <AnimatedStatementViewer
-      value={a.description}
-      playKey={revealKey}
-      active={titleAnimationDone}
-      loading={partLoading.statement}
-      collapsedHeight={compact ? 72 : 84}
-      skeletonLines={Math.max(2, Math.min(minLines, 4))}
-      onDone={completeStatementReveal}
-    />
+  const testsContentLoading = partLoading.tests;
+  const renderAssignmentStatement = (minLines = 3) => (
+    partLoading.statement ? <SolveSkeletonLines lines={Math.max(2, Math.min(minLines, 4))} /> : <StatementViewer value={a.description} />
   );
 
-  if (loading && !a) {
+  // Do not display the previous assignment even for the render before its
+  // loading effect runs. Old callbacks cannot submit a previous definition.
+  if ((a && !sameAssignmentId(a.id, assignmentId)) || (loading && !a)) {
     return <AssignmentFirstLoadSkeleton />;
   }
   if (!a) {
@@ -970,7 +866,7 @@ export default function AssignmentSolvePage() {
   if (a.type === 'sql-test') {
     const sqlStatement = (
       <Card className="assignment-reveal" data-taskforge-automation-id="assignment-statement" data-taskforge-agent-role="assignment-statement" data-taskforge-agent-kind="sql-test">
-        <AnimatedHeading text={a.title} playKey={revealKey} onDone={completeTitleReveal} />
+        <h1 className="text-2xl font-semibold mb-1">{a.title}</h1>
         {partLoading.statement ? <SolveSkeletonLines lines={2} /> : <StatementViewer value={a.description} />}
       </Card>
     );
@@ -1181,8 +1077,8 @@ export default function AssignmentSolvePage() {
           
           <div className="solve-content-column space-y-5">
             <Card className="assignment-reveal" data-taskforge-automation-id="assignment-statement" data-taskforge-agent-role="assignment-statement" data-taskforge-agent-kind={a?.type || "code-test"}>
-              <SolvePart loading={partLoading.statement} delay={60}>
-                <AnimatedHeading text={a.title} playKey={revealKey} onDone={completeTitleReveal} />
+              <SolvePart loading={partLoading.statement} delay={0}>
+                <h1 className="text-2xl font-semibold mb-1">{a.title}</h1>
                 {a.tags && (
                   <div className="flex flex-wrap gap-2 mb-3">
                     {a.tags
@@ -1366,8 +1262,7 @@ export default function AssignmentSolvePage() {
     return (
       <div
         key={`${a.id || assignmentId}-test-${i}`}
-        className={`solve-test-case-reveal solve-test-case-panel rounded p-3${isHiddenTestCase(t) ? ' is-hidden-test' : ''}`}
-        style={{ '--solve-test-delay': `${Math.min(i, 18) * 78}ms` }}
+        className={`solve-test-case-panel rounded p-3${isHiddenTestCase(t) ? ' is-hidden-test' : ''}`}
       >
         <div className="flex items-center justify-between gap-2 mb-1">
           <div className="text-xs text-neutral-500">Ввод</div>
@@ -1391,22 +1286,17 @@ export default function AssignmentSolvePage() {
         <div className="font-medium">{assignmentTestsTitle}</div>
       </div>
 
-      <SmoothHeightReveal
-        active={!testsContentLoading}
-        loading={testsContentLoading}
-        playKey={`tests:${revealKey}:${visibleTests.length}:${partLoading.tests ? 'loading' : 'ready'}`}
-        collapsedHeight={72}
-        skeletonLines={4}
-        className="solve-tests-height-reveal"
-      >
-        {visibleTests.length === 0 ? (
+      {testsContentLoading ? <SolveSkeletonLines lines={4} /> : (
+        <div className="solve-tests-height-reveal">
+          {visibleTests.length === 0 ? (
           <div className="text-neutral-500">{emptyAssignmentTestsText}</div>
         ) : (
           <div className="solve-test-list space-y-3">
             {visibleTests.map(renderCodeTestCase)}
           </div>
         )}
-      </SmoothHeightReveal>
+        </div>
+      )}
     </Card>
   );
 
@@ -1426,8 +1316,8 @@ export default function AssignmentSolvePage() {
           
           <div className="solve-content-column space-y-5">
             <Card className="assignment-reveal" data-taskforge-automation-id="assignment-statement" data-taskforge-agent-role="assignment-statement" data-taskforge-agent-kind={a?.type || "code-test"}>
-              <SolvePart loading={partLoading.statement} delay={60}>
-                <AnimatedHeading text={a.title} playKey={revealKey} onDone={completeTitleReveal} />
+              <SolvePart loading={partLoading.statement} delay={0}>
+                <h1 className="text-2xl font-semibold mb-1">{a.title}</h1>
                 {a.tags && (
                   <div className="flex flex-wrap gap-2 mb-3">
                     {a.tags
@@ -1498,7 +1388,7 @@ export default function AssignmentSolvePage() {
             <div className="grid gap-3">
               <div>
                 <div className="flex items-center justify-between gap-3 mb-2">
-                  <TypewriterText as="div" text={a.title} playKey={`${revealKey}:compact-title`} durationMs={clampNumber(String(a.title || '').length * 14, 160, 480)} className="font-semibold text-lg" onDone={completeTitleReveal} />
+                  <div className="font-semibold text-lg">{a.title}</div>
                   {result && (
                     <div className="flex items-center gap-2 text-sm">
                       {result.__allPassed ? (
@@ -1552,7 +1442,7 @@ export default function AssignmentSolvePage() {
           </Card>
 
           <Card className="assignment-reveal" data-taskforge-automation-id="assignment-statement" data-taskforge-agent-role="assignment-statement" data-taskforge-agent-kind={a?.type || "code-test"}>
-            <SolvePart loading={partLoading.statement} delay={90}>
+            <SolvePart loading={partLoading.statement} delay={0}>
               {renderAssignmentStatement(5, true)}
               <AssignmentTaskConstraints constraints={a?.taskConstraints} />
             </SolvePart>

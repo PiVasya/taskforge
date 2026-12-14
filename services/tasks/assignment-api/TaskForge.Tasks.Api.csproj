@@ -40,4 +40,7 @@
   <ItemGroup>
     <Compile Include="../../shared/Diagnostics/TaskForgeLatency.cs" Link="Shared/Diagnostics/TaskForgeLatency.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Database/PersistentDatabasePool.cs" Link="Shared/Database/PersistentDatabasePool.cs" />
+  </ItemGroup>
 </Project>

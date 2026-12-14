@@ -1,3 +1,5 @@
+using TaskForge.Database;
+using Npgsql;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
@@ -34,9 +36,10 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddTaskForgeSignalR(builder.Configuration, "education-api");
 builder.Services.AddHttpClient();
-builder.Services.AddDbContext<EducationDbContext>(options =>
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));
+builder.Services.AddDbContext<EducationDbContext>((sp, options) =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
     if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
         builder.Configuration.GetValue("Database:MigrationJobOnly", false))
         options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
@@ -106,5 +109,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 4);
     app.Run();
 }

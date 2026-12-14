@@ -5,7 +5,7 @@ using NpgsqlTypes;
 
 namespace TaskForge.Solutions.RatingWorker;
 
-public sealed class Worker(ILogger<Worker> logger, IConfiguration configuration, IHttpClientFactory httpClientFactory) : BackgroundService
+public sealed class Worker(ILogger<Worker> logger, IConfiguration configuration, IHttpClientFactory httpClientFactory, NpgsqlDataSource dataSource) : BackgroundService
 {
     private const string FullRebuildCheckpoint = "UserRatingsFullRebuild";
     private const string FullRebuildRequestCheckpoint = "UserRatingsFullRebuildRequested";
@@ -61,13 +61,8 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration configuration,
     private int BatchSize()
         => Math.Clamp(configuration.GetValue("Rating:DirtyBatchSize", 500), 50, 5000);
 
-    private string ConnectionString()
-        => configuration.GetConnectionString("DefaultConnection")
-            ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is not configured.");
-
     private async Task<(bool Due, long RequestGeneration)> GetFullRebuildPlanAsync(CancellationToken ct)
     {
-        await using var dataSource = NpgsqlDataSource.Create(ConnectionString());
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         await using var cmd = new NpgsqlCommand("""
@@ -114,7 +109,6 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration configuration,
     {
         var startedAt = DateTimeOffset.UtcNow;
         var batchSize = BatchSize();
-        await using var dataSource = NpgsqlDataSource.Create(ConnectionString());
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         var userIds = new List<Guid>();
@@ -153,7 +147,6 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration configuration,
     private async Task<int> RebuildAllRatingsAsync(long requestGeneration, CancellationToken ct)
     {
         var startedAt = DateTimeOffset.UtcNow;
-        await using var dataSource = NpgsqlDataSource.Create(ConnectionString());
         await using var connection = await dataSource.OpenConnectionAsync(ct);
 
         // All five attempt kinds now live in this database. The worker no longer

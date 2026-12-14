@@ -13,10 +13,11 @@ function isTransientRequestError(error) {
   return !status || status >= 500 || status === 429;
 }
 
-async function retryTransient(action, attempts = 3) {
+async function retryTransient(action, attempts = 3, isCurrent = () => true) {
   for (let attempt = 0; ; attempt += 1) {
+    if (!isCurrent()) throw Object.assign(new Error("Session changed."), { code: "ERR_CANCELED" });
     try { return await action(); } catch (error) {
-      if (!isTransientRequestError(error) || attempt >= attempts - 1) throw error;
+      if (!isCurrent() || error?.code === "ERR_CANCELED" || !isTransientRequestError(error) || attempt >= attempts - 1) throw error;
       await new Promise(resolve => window.setTimeout(resolve, 250 * (attempt + 1)));
     }
   }
@@ -32,13 +33,17 @@ export default function AuthProvider({ children }) {
   const [rememberMe, setRememberMe] = useState(isRememberedDevice);
   const epoch = useRef(0);
   const loggingOut = useRef(false);
+  const loggingIn = useRef(false);
+  const refreshInFlight = useRef(null);
   const currentUserId = useRef(null);
   const user = session?.user || null;
   const isAuthenticated = session?.authenticated === true;
 
   const clearSession = useCallback(() => {
     epoch.current += 1;
+    AuthApi.invalidatePending();
     currentUserId.current = null;
+    loggingIn.current = false;
     setSession(null);
     setRememberMe(false);
     storeRememberedDevice(false);
@@ -67,16 +72,23 @@ export default function AuthProvider({ children }) {
   const doLogin = useCallback(async (login, password, remember = false) => {
     if (remember && !canRememberDevice()) throw new Error('\u0411\u0440\u0430\u0443\u0437\u0435\u0440 \u043d\u0435 \u043f\u043e\u0437\u0432\u043e\u043b\u044f\u0435\u0442 \u0437\u0430\u043f\u043e\u043c\u043d\u0438\u0442\u044c \u0432\u0445\u043e\u0434.');
     const version = ++epoch.current;
-    const info = await AuthApi.login({ login, password, rememberMe: Boolean(remember) });
-    if (version === epoch.current) {
-      applySession(info);
-      publishSessionChange('changed');
+    loggingIn.current = true;
+    try {
+      const info = await AuthApi.login({ login, password, rememberMe: Boolean(remember) });
+      if (version === epoch.current) {
+        applySession(info);
+        setReady(true);
+        publishSessionChange('changed');
+      }
+      return info;
+    } finally {
+      if (version === epoch.current) loggingIn.current = false;
     }
-    return info;
   }, [applySession]);
 
   const doLogout = useCallback(async () => {
     loggingOut.current = true;
+    loggingIn.current = false;
     const version = ++epoch.current;
     try {
       // The server must confirm cookie removal before the UI declares logout.
@@ -90,18 +102,25 @@ export default function AuthProvider({ children }) {
     }
   }, [clearSession]);
 
-  const doRefresh = useCallback(async () => {
-    if (loggingOut.current) return null;
+  const doRefresh = useCallback(() => {
+    if (loggingOut.current || loggingIn.current) return Promise.resolve(null);
     const version = epoch.current;
-    try {
-      // An ordinary session may re-read its profile but may not extend its life.
-      const info = await retryTransient(() => isRememberedDevice() ? AuthApi.refresh() : AuthApi.session());
-      if (version === epoch.current && !loggingOut.current) applySession(info);
-      return info;
-    } catch (error) {
-      if (version === epoch.current && [401, 403, 423].includes(Number(error?.response?.status))) clearSession();
-      throw error;
-    }
+    if (refreshInFlight.current?.version === version) return refreshInFlight.current.promise;
+    const pending = (async () => {
+      try {
+        // An ordinary session may re-read its profile but may not extend its life.
+        const info = await retryTransient(() => isRememberedDevice() ? AuthApi.refresh() : AuthApi.session(), 3, () => version === epoch.current);
+        if (version === epoch.current && !loggingOut.current && !loggingIn.current) applySession(info);
+        return info;
+      } catch (error) {
+        if (version === epoch.current && [401, 403, 423].includes(Number(error?.response?.status))) clearSession();
+        throw error;
+      } finally {
+        if (refreshInFlight.current?.promise === pending) refreshInFlight.current = null;
+      }
+    })();
+    refreshInFlight.current = { version, promise: pending };
+    return pending;
   }, [applySession, clearSession]);
 
   const changeRememberMe = useCallback(async (enabled) => {
@@ -118,9 +137,9 @@ export default function AuthProvider({ children }) {
 
   useEffect(() => {
     const updated = event => {
-      if (!loggingOut.current) applySession(event.detail);
+      if (!loggingOut.current && !loggingIn.current) applySession(event.detail);
     };
-    const required = () => clearSession();
+    const required = () => { if (!loggingIn.current && !loggingOut.current) clearSession(); };
     window.addEventListener(COOKIE_SESSION_UPDATED_EVENT, updated);
     window.addEventListener(AUTH_REQUIRED_EVENT, required);
     return () => {
@@ -135,9 +154,9 @@ export default function AuthProvider({ children }) {
     (async () => {
       try {
         let info;
-        try { info = await retryTransient(() => AuthApi.session()); } catch (error) {
+        try { info = await retryTransient(() => AuthApi.session(), 3, () => !disposed && version === epoch.current); } catch (error) {
           if (Number(error?.response?.status) !== 401 || !isRememberedDevice()) throw error;
-          info = await retryTransient(() => AuthApi.refresh());
+          info = await retryTransient(() => AuthApi.refresh(), 3, () => !disposed && version === epoch.current);
         }
         if (!disposed && version === epoch.current) applySession(info);
       } catch (error) {
@@ -156,7 +175,7 @@ export default function AuthProvider({ children }) {
       let kind;
       try { kind = JSON.parse(event.newValue || '{}').kind; } catch { return; }
       if (kind === 'logout') clearSession();
-      else if (kind === 'changed') doRefresh().catch(() => {});
+      else if (kind === 'changed') { epoch.current += 1; AuthApi.invalidatePending(); loggingIn.current = false; doRefresh().catch(() => {}); }
     };
     const onVisible = () => {
       if (document.visibilityState === 'visible' && ready) doRefresh().catch(() => {});
@@ -184,7 +203,7 @@ export default function AuthProvider({ children }) {
   }, [isAuthenticated, clearSession, rememberMe, session]);
 
   const value = useMemo(
-    () => ({ ready, user, isAuthenticated, expiresAtUtc: session?.expiresAtUtc || null, rememberMe, setRememberMe: changeRememberMe, login: doLogin, logout: doLogout, refresh: doRefresh }),
+    () => ({ ready, user, uiSettings: session?.uiSettings, isAuthenticated, expiresAtUtc: session?.expiresAtUtc || null, rememberMe, setRememberMe: changeRememberMe, login: doLogin, logout: doLogout, refresh: doRefresh }),
     [changeRememberMe, doLogin, doLogout, doRefresh, isAuthenticated, ready, rememberMe, session, user],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

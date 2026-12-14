@@ -170,7 +170,9 @@ internal static partial class IdentityApiEndpoints
             });
             await db.SaveChangesAsync();
 
-            var roles = await RolesForUser(db, user);
+            var snapshot = await BrowserSessionSnapshot.LoadAsync(db, user.Id, http.RequestAborted)
+                ?? throw new InvalidOperationException("Account disappeared during login.");
+            var roles = snapshot.Roles;
             var credentials = CreateLoginCredentials(user, cfg, roles, request.RememberMe);
             try
             {
@@ -186,7 +188,7 @@ internal static partial class IdentityApiEndpoints
             {
                 aiTelemetry.RecordAiAccountEvent(http, user.Id, user.Login, "ai-account-login");
             }
-            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(access, ToProfile(user, roles), request.RememberMe));
+            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(access, ToProfile(user, roles), request.RememberMe, snapshot.UiSettingsJson));
         });
 
         // Describe the still-valid cookie session without exposing its credential.
@@ -200,11 +202,9 @@ internal static partial class IdentityApiEndpoints
                 return Unauthorized("Сессия истекла. Войдите заново.");
 
             var uid = TryGetUserId(principal);
-            var user = uid == null ? null : await db.Users.FindAsync(uid.Value);
-            if (user == null || !string.Equals(user.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
-                return Unauthorized("Сессия истекла. Войдите заново.");
-            var block = await db.BlockedAccounts.AsNoTracking().FirstOrDefaultAsync(x => x.UserId == user.Id);
-            if (block != null && (!block.ExpiresAtUtc.HasValue || block.ExpiresAtUtc > DateTimeOffset.UtcNow))
+            var snapshot = uid is null ? null : await BrowserSessionSnapshot.LoadAsync(db, uid.Value, http.RequestAborted);
+            if (snapshot is null || !string.Equals(snapshot.User.AccountStatus, "active", StringComparison.OrdinalIgnoreCase)
+                || snapshot.IsBlocked(DateTimeOffset.UtcNow))
                 return Unauthorized("Сессия истекла. Войдите заново.");
 
             var refreshToken = ReadCookie(http, "tf_rt");
@@ -219,7 +219,7 @@ internal static partial class IdentityApiEndpoints
                     && await IdentityAuthSessions.MatchesRefreshAsync(IdentityAuthSessions.Database(http), key, refreshToken!);
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
-            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(access!, ToProfile(user, await RolesForUser(db, user)), remembered));
+            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(access!, ToProfile(snapshot.User, snapshot.Roles), remembered, snapshot.UiSettingsJson));
         });
 
         // The cookie session is authenticated here; middleware verifies browser CSRF.
@@ -271,7 +271,8 @@ internal static partial class IdentityApiEndpoints
 
             if (RateLimitResult(http, await CheckAuthAccountAsync(http, "refresh", uid.Value)) is { } limited) return limited;
 
-            var user = await db.Users.FindAsync(uid.Value);
+            var snapshot = await BrowserSessionSnapshot.LoadAsync(db, uid.Value, http.RequestAborted);
+            var user = snapshot?.User;
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
             if (!string.Equals(user.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
             {
@@ -282,7 +283,7 @@ internal static partial class IdentityApiEndpoints
                     code = user.AccountStatus == "merged" ? "ACCOUNT_MERGED" : "ACCOUNT_DELETED"
                 }, statusCode: StatusCodes.Status423Locked);
             }
-            var refreshBlock = await db.BlockedAccounts.AsNoTracking().FirstOrDefaultAsync(x => x.UserId == user.Id);
+            var refreshBlock = snapshot!.Block;
             if (refreshBlock != null && (!refreshBlock.ExpiresAtUtc.HasValue || refreshBlock.ExpiresAtUtc > DateTimeOffset.UtcNow))
             {
                 ClearAuthCookies(http);
@@ -298,7 +299,7 @@ internal static partial class IdentityApiEndpoints
             var key = TaskForgeRequestSecurity.SessionKey(principal!);
             if (key is null || !Guid.TryParse(principal!.FindFirstValue("tf_sid"), out var sid))
                 return Unauthorized("Сессия истекла. Войдите заново.");
-            var roles = await RolesForUser(db, user);
+            var roles = snapshot!.Roles;
             var credentials = CreateLoginCredentials(user, cfg, roles, true, sid);
             try
             {
@@ -307,7 +308,7 @@ internal static partial class IdentityApiEndpoints
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
             SetAuthCookies(http, credentials.Access, credentials.Refresh, credentials.AccessLifetime, credentials.RefreshLifetime);
-            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(credentials.Access, ToProfile(user, roles), true));
+            return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(credentials.Access, ToProfile(user, roles), true, snapshot!.UiSettingsJson));
         });
 
         app.MapPost("/api/auth/logout", async (HttpContext http, IConfiguration cfg) =>

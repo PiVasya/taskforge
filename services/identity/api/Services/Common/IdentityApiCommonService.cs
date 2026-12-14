@@ -519,7 +519,7 @@ internal static class IdentityApiCommonService
     }
 
     // Only non-credential metadata may cross the JSON/browser boundary.
-    internal static object BrowserSessionInfo(string access, object profile, bool rememberMe)
+    internal static object BrowserSessionInfo(string access, object profile, bool rememberMe, string? uiSettingsJson = null)
     {
         var expiry = new JwtSecurityTokenHandler().ReadJwtToken(access).ValidTo;
         return new
@@ -527,8 +527,23 @@ internal static class IdentityApiCommonService
             authenticated = true,
             expiresAtUtc = new DateTimeOffset(DateTime.SpecifyKind(expiry, DateTimeKind.Utc)),
             rememberMe,
-            user = profile
+            user = profile,
+            uiSettings = ReadBrowserUiSettings(uiSettingsJson)
         };
+    }
+
+    private static JsonElement? ReadBrowserUiSettings(string? json)
+    {
+        if (json is null) return null; // older callers retain the fallback GET
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind == JsonValueKind.Object)
+                return document.RootElement.Clone();
+        }
+        catch (JsonException) { }
+        using var defaults = JsonDocument.Parse(DefaultUiSettingsJson());
+        return defaults.RootElement.Clone();
     }
 
     internal static void SetAuthCookies(HttpContext http, string access, string? refresh, TimeSpan accessLifetime, TimeSpan refreshLifetime)

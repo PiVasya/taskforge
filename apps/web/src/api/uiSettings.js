@@ -2,8 +2,8 @@ import api from './http';
 
 
 
-export async function getMyUiSettings() {
-  const res = await api.get('/api/me/ui-settings');
+export async function getMyUiSettings(options = {}) {
+  const res = await api.get('/api/me/ui-settings', options);
   return res.data;
 }
 

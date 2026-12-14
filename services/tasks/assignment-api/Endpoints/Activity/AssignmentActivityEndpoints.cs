@@ -19,7 +19,7 @@ internal static partial class AssignmentApiEndpoints
 {
     private static WebApplication MapAssignmentActivityEndpoints(WebApplication app)
     {
-        app.MapPost("/api/assignments/{assignmentId:guid}/activity/batch", async (Guid assignmentId, AssignmentActivityBatchRequest request, HttpContext http, IConfiguration cfg, TasksDbContext db, IHttpClientFactory clients, IHubContext<AssignmentAnalyticsHub> hub, CancellationToken ct) =>
+        app.MapPost("/api/assignments/{assignmentId:guid}/activity/batch", async (Guid assignmentId, AssignmentActivityBatchRequest request, HttpContext http, IConfiguration cfg, TasksDbContext db, IHttpClientFactory clients, IHubContext<AssignmentAnalyticsHub> hub, AssignmentAnalyticsCleanupQueue cleanup, CancellationToken ct) =>
         {
             var userId = TaskForgeRequestSecurity.UserId(http, cfg);
             if (!userId.HasValue) return Unauthorized();
@@ -126,7 +126,7 @@ internal static partial class AssignmentApiEndpoints
                 if (snapshots.Count > 0) db.AssignmentCodeSnapshots.AddRange(snapshots);
                 await AssignmentActivityAggregationService.UpsertSessionsAsync(db, events, ct);
                 await db.SaveChangesAsync(ct);
-                await MaybeCleanupOldAnalyticsAsync(db, assignmentId, settings.RetentionDays, ct);
+                cleanup.Schedule(assignmentId, settings.RetentionDays);
 
                 if (settings.TrackLiveActivity || string.Equals(settings.Mode, "proctoring", StringComparison.OrdinalIgnoreCase))
                 {
@@ -229,17 +229,6 @@ internal static partial class AssignmentApiEndpoints
         });
 
         return app;
-    }
-
-    private static async Task MaybeCleanupOldAnalyticsAsync(TasksDbContext db, Guid assignmentId, int retentionDays, CancellationToken ct)
-    {
-        if (retentionDays <= 0) return;
-        // Cheap probabilistic cleanup: no background worker required, no extra migration required.
-        if (Random.Shared.Next(0, 25) != 0) return;
-        var cutoff = DateTimeOffset.UtcNow.AddDays(-retentionDays);
-        await db.AssignmentActivityEvents.Where(x => x.AssignmentId == assignmentId && x.CreatedAt < cutoff).ExecuteDeleteAsync(ct);
-        await db.AssignmentCodeSnapshots.Where(x => x.AssignmentId == assignmentId && x.CreatedAt < cutoff).ExecuteDeleteAsync(ct);
-        await db.AssignmentWorkSessions.Where(x => x.AssignmentId == assignmentId && x.LastActivityAt < cutoff).ExecuteDeleteAsync(ct);
     }
 
     private static string CleanSessionId(string? value)

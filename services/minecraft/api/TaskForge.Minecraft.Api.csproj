@@ -23,4 +23,7 @@
   <ItemGroup>
     <Compile Include="../../shared/Cluster/DistributedSignalR.cs" Link="Shared/Cluster/DistributedSignalR.cs" />
   </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Database/PersistentDatabasePool.cs" Link="Shared/Database/PersistentDatabasePool.cs" />
+  </ItemGroup>
 </Project>

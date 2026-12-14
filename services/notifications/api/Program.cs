@@ -1,3 +1,5 @@
+using TaskForge.Database;
+using Npgsql;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Notifications.Api.Data;
 using TaskForge.Notifications.Api.Domain;
@@ -26,9 +28,10 @@ builder.Services.AddTaskForgeRedisCache(builder.Configuration, "notifications-ap
 builder.Services.AddHealthChecks();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
-builder.Services.AddDbContext<NotificationsDbContext>(options =>
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
+builder.Services.AddDbContext<NotificationsDbContext>((sp, options) =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
     if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
         builder.Configuration.GetValue("Database:MigrationJobOnly", false))
         options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
@@ -99,5 +102,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 1);
     app.Run();
 }

@@ -4,6 +4,7 @@ COPY services/minecraft/api/TaskForge.Minecraft.Api.csproj services/minecraft/ap
 RUN dotnet restore services/minecraft/api/TaskForge.Minecraft.Api.csproj
 COPY services/minecraft/api services/minecraft/api
 COPY services/shared/Cluster services/shared/Cluster
+COPY services/shared/Database services/shared/Database
 RUN dotnet publish services/minecraft/api/TaskForge.Minecraft.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0

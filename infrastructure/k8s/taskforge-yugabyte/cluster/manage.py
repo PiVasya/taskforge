@@ -32,6 +32,11 @@ UNIVERSE_ANNOTATION = 'taskforge.io/yugabyte-universe'
 STATE = 'taskforge-yugabyte-state'
 SECRET = 'taskforge-db-connections'
 SQL_SERVICE = 'taskforge-ysql'
+# Keep auxiliary and background pools small; the five request-path APIs may
+# use more connections under concurrency without raising their idle minima.
+CORE_POOL_SERVICES = frozenset(('identity', 'education', 'tasks', 'solutions', 'execution'))
+DEFAULT_MAX_POOL_SIZE = 4
+CORE_MAX_POOL_SIZE = 8
 DEFAULT_DATABASE = {'release': 'tf-yugabyte-v2', 'prefix': 'taskforge-v2-yb',
                     'chartVersion': '2026.1.2', 'storageClass': 'local-path',
                     'masterStorage': '10Gi', 'tserverStorage': '30Gi'}
@@ -383,10 +388,23 @@ def verify_auth(c, credentials):
         print(f'PASS: tablet server {i}: 11 roles, passwords and database isolation')
 
 
-def connections(c, credentials):
-    result = {service+'-api': f'Host={service_host(c)};Port=5433;Database={db_name(service)};Username={role_name(service)};Password={credentials[service]["password"]};SSL Mode=Disable;Timeout=60;Command Timeout=90;Maximum Pool Size=4' for service in SERVICES}
-    result['rating-worker'] = result['solutions-api']
+def connections(c, credentials, *, legacy_pool_limits=False):
+    def connection(service, maximum):
+        return (f'Host={service_host(c)};Port=5433;Database={db_name(service)};'
+                f'Username={role_name(service)};Password={credentials[service]["password"]};'
+                f'SSL Mode=Disable;Timeout=60;Command Timeout=90;Maximum Pool Size={maximum}')
+
+    result = {service+'-api': connection(service, CORE_MAX_POOL_SIZE
+              if not legacy_pool_limits and service in CORE_POOL_SERVICES else DEFAULT_MAX_POOL_SIZE)
+              for service in SERVICES}
+    # The worker shares the Solutions role and database, not its request pool.
+    result['rating-worker'] = connection('solutions', DEFAULT_MAX_POOL_SIZE)
     return result
+
+
+def connection_payload(c, credentials, *, legacy_pool_limits=False):
+    return {k: base64.b64encode(v.encode()).decode()
+            for k, v in connections(c, credentials, legacy_pool_limits=legacy_pool_limits).items()}
 
 
 def publish(c, credentials, *, verified=False):
@@ -395,13 +413,31 @@ def publish(c, credentials, *, verified=False):
     ensure_namespace(c, c['namespace'])
     if not verified: verify_auth(c, credentials)
     annotations = {CLUSTER_ANNOTATION: c['clusterId'], UNIVERSE_ANNOTATION: universe}
-    payload = {k: base64.b64encode(v.encode()).decode() for k, v in connections(c, credentials).items()}
+    payload = connection_payload(c, credentials)
     raw = kubectl(c, '-n', c['namespace'], 'get', 'secret', SECRET, '--ignore-not-found', '-o', 'json')
     if raw:
         obj = json.loads(raw)
-        require(all(obj['metadata'].get('annotations', {}).get(k) == v for k, v in annotations.items())
-                and obj.get('data') == payload, 'Existing database secret differs; explicit credential migration is required')
-        print('Authenticated database secret already matches.')
+        meta = obj['metadata']
+        require(all(meta.get('annotations', {}).get(k) == v for k, v in annotations.items()),
+                'Existing database secret differs; explicit credential migration is required')
+        if obj.get('data') == payload:
+            print('Authenticated database secret already matches.')
+            return
+
+        # One reviewed configuration-only upgrade. Compare the ENTIRE previous
+        # payload, including every credential, endpoint, role and option. Never
+        # adopt, rotate or normalize a different Secret to make this pass.
+        require(obj.get('data') == connection_payload(c, credentials, legacy_pool_limits=True),
+                'Existing database secret differs; explicit credential migration is required')
+        require(obj.get('type') == 'Opaque' and obj.get('immutable', False) is False
+                and meta.get('name') == SECRET and meta.get('namespace') == c['namespace']
+                and isinstance(meta.get('resourceVersion'), str) and bool(meta['resourceVersion']),
+                'Existing database secret cannot be safely updated in place')
+        obj['data'] = payload
+        # Optimistic concurrency via resourceVersion; no --force, deletion or
+        # creation on conflict. Secret material is passed only through stdin.
+        kubectl(c, 'replace', '-f', '-', data=json.dumps(obj), label='Update application pool limits')
+        print('Updated only application connection pool limits (core 4 -> 8; auxiliary unchanged).')
         return
     obj = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': metadata(c, SECRET, c['namespace']), 'type': 'Opaque', 'data': payload}
     obj['metadata']['annotations'] = annotations

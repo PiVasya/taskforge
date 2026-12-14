@@ -61,7 +61,7 @@ export default function SqlTaskSolve({
     mounted.current = true;
     (async () => {
       try {
-        const data = await getSqlAssignment(assignment.id);
+        const data = assignment.sqlSpec ?? await getSqlAssignment(assignment.id);
         if (!live) return;
         setSpec(data);
         const savedEngine = read(`${key}:engine`);
@@ -81,7 +81,7 @@ export default function SqlTaskSolve({
       live = false;
       mounted.current = false;
     };
-  }, [assignment.id, key]);
+  }, [assignment.id, assignment.sqlSpec, key]);
 
   useEffect(() => {
     if (currentDraftKey && !loading) write(currentDraftKey, source);

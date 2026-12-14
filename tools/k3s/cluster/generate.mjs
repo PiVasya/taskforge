@@ -220,6 +220,13 @@ export function buildClusterManifests(config,imageMap){
   if(config.imagePullSecret)pod.imagePullSecrets=[{name:config.imagePullSecret}];
   object.spec.template.metadata.labels[workload]=object.metadata.name;
   if(object.spec.template.metadata.labels['taskforge.io/release'])object.spec.template.metadata.labels['taskforge.io/release']=config.releaseId;
+  // Secret-backed environment variables are read only at Pod startup. Roll
+  // the affected APIs even when only the pool configuration changed, without
+  // restarting the database or unrelated workloads. Bump this marker on any
+  // future change to the pool policy in cluster/manage.py.
+  if(object.kind==='DaemonSet'&&['identity-api','education-api','tasks-api','solutions-api','execution-api'].includes(object.metadata.name)){
+   object.spec.template.metadata.annotations={...(object.spec.template.metadata.annotations||{}),'taskforge.io/db-pool-profile':'core-8-v1'};
+  }
   for(const container of [...pod.containers,...(pod.initContainers||[])]){
    if(container.image.startsWith(`${LOCAL_IMAGE_PREFIX}/`)){
     const name=container.image.slice(LOCAL_IMAGE_PREFIX.length+1,-(`:${LOCAL_IMAGE_TAG}`).length);

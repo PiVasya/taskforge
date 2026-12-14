@@ -261,7 +261,14 @@ export function normalizeApiError(error, fallback = 'Не удалось вып�
   return error;
 }
 
+const sessionChanged = config => config?.__sessionGeneration !== undefined
+  && config.__sessionGeneration !== cookieSession.currentGeneration();
+const cancelledSession = () => Object.assign(new Error('Session changed.'), { name: 'CanceledError', code: 'ERR_CANCELED' });
+
 api.interceptors.request.use((config) => {
+  // In particular, never replay a previous account's mutation after login.
+  if (sessionChanged(config)) throw cancelledSession();
+  config.__sessionGeneration = cookieSession.currentGeneration();
   config.headers = config.headers || {};
   const requestId = config?.metadata?.diagnosticsRequestId || `http-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   config.metadata = { ...(config.metadata || {}), startedAt: Date.now(), diagnosticsRequestId: requestId };
@@ -275,19 +282,9 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-let isRefreshing = false;
-let refreshQueue = [];
-
-function resolveQueue(err) {
-  refreshQueue.forEach(({ resolve, reject }) => {
-    if (err) reject(err);
-    else resolve();
-  });
-  refreshQueue = [];
-}
-
 api.interceptors.response.use(
   (response) => {
+    if (sessionChanged(response?.config)) throw cancelledSession();
     emitQuotaFromHeaders(response?.headers);
     trackApiTelemetry(response?.config || {}, response?.status);
     const config = response?.config || {};
@@ -302,6 +299,7 @@ api.interceptors.response.use(
   },
   async (error) => {
     const original = error.config || {};
+    if (sessionChanged(original)) return Promise.reject(cancelledSession());
     const status = error?.response?.status;
     const url = (original.url || '').toLowerCase();
     logFrontendEvent('api', 'error', {
@@ -363,24 +361,14 @@ api.interceptors.response.use(
     // until its rate limiter answers 429.
     original.__authRefreshAttempted = true;
 
-    if (isRefreshing) {
-      return new Promise((resolve, reject) => {
-        refreshQueue.push({ resolve, reject });
-      }).then(() => api(original));
-    }
-
-    isRefreshing = true;
     try {
+      // cookieSession already coalesces refreshes within the same generation.
       await cookieSession.refresh();
-
-      resolveQueue(null);
+      if (sessionChanged(original) || original.signal?.aborted) throw cancelledSession();
       return api(original);
     } catch (e) {
-      normalizeApiError(e);
-      resolveQueue(e);
+      if (e?.code !== 'ERR_CANCELED') normalizeApiError(e);
       return Promise.reject(e);
-    } finally {
-      isRefreshing = false;
     }
   }
 );

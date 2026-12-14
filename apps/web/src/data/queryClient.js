@@ -100,7 +100,10 @@ export class QueryClient {
   setQueryData(queryKey, updater) {
     const entry = this.getEntry(queryKey);
     const next = typeof updater === 'function' ? updater(entry.data) : updater;
-    if (Object.is(next, entry.data) && entry.status === 'success') return entry.data;
+    entry.abortController?.abort();
+    entry.abortController = null;
+    entry.promise = null;
+    if (Object.is(next, entry.data) && entry.status === 'success' && entry.fetchStatus === 'idle') return entry.data;
     entry.data = next;
     entry.error = null;
     entry.status = 'success';
@@ -113,6 +116,9 @@ export class QueryClient {
 
   setQueryError(queryKey, error) {
     const entry = this.getEntry(queryKey);
+    entry.abortController?.abort();
+    entry.abortController = null;
+    entry.promise = null;
     entry.error = error;
     entry.status = 'error';
     entry.fetchStatus = 'idle';
@@ -137,7 +143,7 @@ export class QueryClient {
   }) {
     const entry = this.getEntry(queryKey);
     if (!force && !this.isStale(entry, staleTime)) return entry.data;
-    if (entry.promise) return entry.promise;
+    if (entry.promise && !entry.abortController?.signal.aborted) return entry.promise;
 
     entry.abortController?.abort();
     const controller = new AbortController();
@@ -160,7 +166,9 @@ export class QueryClient {
       }, { once: true });
     });
 
+    const ownsRequest = () => this.entries.get(entry.hash) === entry && entry.abortController === controller;
     const settleAborted = () => {
+      if (!ownsRequest()) return undefined;
       entry.fetchStatus = 'idle';
       if (entry.status === 'pending' && entry.data === undefined) entry.status = 'idle';
       updateSnapshot(entry);
@@ -182,7 +190,10 @@ export class QueryClient {
         let data;
         while (true) {
           try {
-            data = await queryFn({ signal: controller.signal, queryKey: entry.queryKey });
+            data = await Promise.resolve().then(() => {
+              if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+              return queryFn({ signal: controller.signal, queryKey: entry.queryKey });
+            });
             break;
           } catch (error) {
             attempt += 1;
@@ -193,7 +204,7 @@ export class QueryClient {
           }
         }
 
-        if (controller.signal.aborted) return settleAborted();
+        if (controller.signal.aborted || !ownsRequest()) return settleAborted();
         entry.data = data;
         entry.error = null;
         entry.status = 'success';
@@ -206,6 +217,7 @@ export class QueryClient {
       } catch (error) {
         if (
           controller.signal.aborted
+          || !ownsRequest()
           || error?.name === 'CanceledError'
           || error?.name === 'AbortError'
           || error?.code === 'ERR_CANCELED'
@@ -234,7 +246,7 @@ export class QueryClient {
     if (entry.gcTimer) clearTimeout(entry.gcTimer);
     entry.gcTimer = setTimeout(() => {
       entry.gcTimer = null;
-      if (entry.observerCount === 0) {
+      if (entry.observerCount === 0 && this.entries.get(entry.hash) === entry) {
         entry.abortController?.abort();
         this.entries.delete(entry.hash);
         logFrontendEvent('query', 'gc', { queryKey: entry.queryKey, source: 'prefetch-or-unobserved' });

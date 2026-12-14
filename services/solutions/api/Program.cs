@@ -1,3 +1,5 @@
+using TaskForge.Database;
+using Npgsql;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -39,9 +41,10 @@ builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
 builder.Services.AddSingleton<TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal>());
-builder.Services.AddDbContext<SolutionsDbContext>(options =>
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));
+builder.Services.AddDbContext<SolutionsDbContext>((sp, options) =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
     if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
         builder.Configuration.GetValue("Database:MigrationJobOnly", false))
         options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
@@ -107,5 +110,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 4);
     app.Run();
 }

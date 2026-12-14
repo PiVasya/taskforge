@@ -153,14 +153,8 @@ internal static partial class IdentityApiEndpoints
         {
             var user = await FindCurrentUserAsync(http, db, cfg);
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
-            var row = await db.UiSettings.FindAsync(user.Id);
-            if (row == null)
-            {
-                row = new UserUiSettings { UserId = user.Id, DataJson = DefaultUiSettingsJson() };
-                db.UiSettings.Add(row);
-                await db.SaveChangesAsync();
-            }
-            return Microsoft.AspNetCore.Http.Results.Text(row.DataJson, "application/json");
+            var row = await db.UiSettings.AsNoTracking().SingleOrDefaultAsync(x => x.UserId == user.Id, http.RequestAborted);
+            return Microsoft.AspNetCore.Http.Results.Text(row?.DataJson ?? DefaultUiSettingsJson(), "application/json");
         });
 
         app.MapPut("/api/me/ui-settings", async (JsonElement payload, HttpContext http, IdentityDbContext db, IConfiguration cfg) =>

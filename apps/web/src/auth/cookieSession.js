@@ -16,6 +16,8 @@ export function readSessionInfo(value) {
     user: value.user,
     rememberMe: value.rememberMe === true,
     expiresAtUtc: value.expiresAtUtc,
+    ...(value.uiSettings && typeof value.uiSettings === 'object' && !Array.isArray(value.uiSettings)
+      ? { uiSettings: value.uiSettings } : {}),
   };
 }
 
@@ -41,6 +43,8 @@ export function createCookieSessionClient(send, onSession = () => {}) {
   let tail = Promise.resolve();
   let refreshPromise = null;
   let logoutPromise = null;
+  let generation = 0;
+  let refreshGeneration = -1;
   const enqueue = (action) => {
     const result = tail.then(() => {
       const locks = typeof navigator !== 'undefined' ? navigator.locks : null;
@@ -49,24 +53,33 @@ export function createCookieSessionClient(send, onSession = () => {}) {
     tail = result.catch(() => {});
     return result;
   };
-  const receive = (data) => {
+  const receive = (data, version) => {
     const session = readSessionInfo(data);
-    onSession(session);
+    if (version === generation) onSession(session);
     return session;
   };
   return {
-    login: (payload) => enqueue(() => send('/api/auth/login', payload).then(readSessionInfo)),
+    currentGeneration: () => generation,
+    invalidate: () => { generation += 1; },
+    login: (payload) => {
+      generation += 1;
+      return enqueue(() => send('/api/auth/login', payload).then(readSessionInfo));
+    },
     remember: (rememberMe) => enqueue(() => send('/api/auth/remember', { rememberMe })),
     refresh() {
       if (logoutPromise) return Promise.reject(new Error('Logout is in progress.'));
-      if (!refreshPromise) {
-        refreshPromise = enqueue(() => send('/api/auth/refresh', null).then(receive))
-          .finally(() => { refreshPromise = null; });
+      if (!refreshPromise || refreshGeneration !== generation) {
+        const version = generation;
+        refreshGeneration = version;
+        const pending = enqueue(() => send('/api/auth/refresh', null).then(data => receive(data, version)))
+          .finally(() => { if (refreshPromise === pending) refreshPromise = null; });
+        refreshPromise = pending;
       }
       return refreshPromise;
     },
     logout() {
       if (!logoutPromise) {
+        generation += 1;
         logoutPromise = enqueue(() => send('/api/auth/logout', null))
           .finally(() => { logoutPromise = null; });
       }

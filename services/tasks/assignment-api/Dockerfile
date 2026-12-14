@@ -8,6 +8,7 @@ COPY services/shared/Realtime services/shared/Realtime
 COPY services/shared/Import services/shared/Import
 COPY services/shared/Cluster services/shared/Cluster
 COPY services/shared/Diagnostics services/shared/Diagnostics
+COPY services/shared/Database services/shared/Database
 RUN dotnet publish services/tasks/assignment-api/TaskForge.Tasks.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0

@@ -80,6 +80,13 @@ class K3sImageImpactTests(unittest.TestCase):
             'notifications-api', 'observability-api', 'solutions-api', 'support-api', 'tasks-api',
         })
 
+    def test_database_pool_rebuilds_every_consumer(self):
+        self.assertEqual(affected('services/shared/Database/PersistentDatabasePool.cs'), {
+            'ai-api', 'education-api', 'execution-api', 'files-api', 'identity-api',
+            'minecraft-api', 'notifications-api', 'observability-api', 'solutions-api',
+            'support-api', 'tasks-api', 'rating-worker',
+        })
+
     def test_front_gateway_and_language_runners_are_isolated(self):
         self.assertEqual(affected('apps/web/src/App.jsx'), {'front'})
         self.assertEqual(affected('apps/gateway/templates/http.conf'), {'gateway'})

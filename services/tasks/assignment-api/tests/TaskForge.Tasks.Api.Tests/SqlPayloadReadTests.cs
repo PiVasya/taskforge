@@ -5,6 +5,7 @@ using TaskForge.Tasks.Api.Data;
 using TaskForge.Tasks.Api.Domain;
 using TaskForge.Tasks.Api.Domain.Sql;
 using TaskForge.Tasks.Api.Services.Sql;
+using TaskForge.Tasks.Api.Services.Runtime;
 using TaskForge.Testing;
 using Xunit;
 
@@ -81,6 +82,19 @@ public sealed class SqlPayloadReadTests
         Assert.Equal(fixture.Profile.Fingerprint, payload.Profile.Fingerprint);
         Assert.Equal(fixture.Expected.ContentHash, payload.ExpectedContentHash);
         Assert.Null(payload.ReferenceSql);
+
+        using var publicReader = new SqlPublicAssignmentReader();
+        counter.Reads = 0;
+        var publicSpec = await publicReader.ReadAsync(db, assignment.Id, fixture.Spec.Id, default);
+        Assert.NotNull(publicSpec);
+        Assert.Equal(1, counter.Reads);
+        Assert.Equal(fixture.Spec.Id, publicSpec.Value.GetProperty("specVersionId").GetGuid());
+        Assert.DoesNotContain("referenceSql", publicSpec.Value.GetRawText(), StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("SELECT 2", publicSpec.Value.GetRawText());
+        Assert.Equal(publicSpec.Value.GetRawText(), (await publicReader.ReadAsync(db, assignment.Id, fixture.Spec.Id, default))!.Value.GetRawText());
+        Assert.Equal(1, counter.Reads);
+        Assert.Null(await publicReader.ReadAsync(db, Guid.NewGuid(), fixture.Spec.Id, default));
+        Assert.Null(await publicReader.ReadAsync(db, assignment.Id, Guid.NewGuid(), default));
 
         await Assert.ThrowsAsync<SqlNotFoundException>(() => SqlTaskService.Payload(db, fixture.Spec.Id, Guid.NewGuid(), true, default));
         validation.Status = "invalid";

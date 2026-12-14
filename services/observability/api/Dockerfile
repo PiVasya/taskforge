@@ -4,6 +4,7 @@ COPY services/observability/api/TaskForge.Observability.Api.csproj services/obse
 RUN dotnet restore services/observability/api/TaskForge.Observability.Api.csproj
 COPY services/observability/api services/observability/api
 COPY services/shared/Diagnostics services/shared/Diagnostics
+COPY services/shared/Database services/shared/Database
 RUN dotnet publish services/observability/api/TaskForge.Observability.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0

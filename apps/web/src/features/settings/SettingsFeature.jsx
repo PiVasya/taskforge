@@ -40,8 +40,8 @@ const TELEGRAM_QUERY_KEY = ['integrations', 'telegram'];
 const MESSENGERS_QUERY_KEY = ['integrations', 'messengers'];
 const MINECRAFT_QUERY_KEY = ['integrations', 'minecraft'];
 
-const loadProfile = () => getProfile();
-const loadUiSettings = () => getMyUiSettings();
+const loadProfile = ({ signal }) => getProfile({ signal });
+const loadUiSettings = ({ signal }) => getMyUiSettings({ signal });
 const loadTelegram = () => getTelegramStatus();
 const loadMessengers = () => getMessengerStatus();
 const loadMinecraft = () => getMinecraftStatus();
@@ -98,32 +98,32 @@ export default function SettingsFeature() {
   const initialSection = SETTINGS_SECTION_KEYS.has(requestedSection) ? requestedSection : 'appearance';
   const [activeSection, setActiveSection] = useState(initialSection);
   const [saving, setSaving] = useState(false);
-  const [profile, setProfile] = useState(null);
+  const [profile, setProfile] = useState(() => queryClient.getQueryData(PROFILE_QUERY_KEY) ?? null);
   const profileId = profile?.id ?? profile?.userId ?? null;
-  const [extra, setExtra] = useState(() => parseProfileExtra(null));
+  const [extra, setExtra] = useState(() => parseProfileExtra(queryClient.getQueryData(PROFILE_QUERY_KEY)?.additionalDataJson));
   const [profileDirty, setProfileDirty] = useState(false);
   const [uiDirty, setUiDirty] = useState(false);
-  const [form, setForm] = useState(defaultUiSettings);
+  const [form, setForm] = useState(() => normalizeRemoteUiSettings(queryClient.getQueryData(UI_SETTINGS_QUERY_KEY), defaultUiSettings()));
 
   const profileQuery = useQuery({ queryKey: PROFILE_QUERY_KEY, queryFn: loadProfile, staleTime: 60_000, refetchOnWindowFocus: true });
   const profileActivityQuery = useQuery({
     queryKey: ['profile', 'activity-summary', profileId || 'pending'],
     queryFn: getProfileActivitySummary,
-    enabled: Boolean(profileId),
+    enabled: Boolean(profileId) && activeSection === 'preview',
     staleTime: 15_000,
     refetchOnWindowFocus: true,
   });
   const profileBadgesQuery = useQuery({
     queryKey: ['profile', 'badges', profileId || 'pending'],
     queryFn: () => getUserBadges(profileId),
-    enabled: Boolean(profileId),
+    enabled: Boolean(profileId) && activeSection === 'preview',
     staleTime: 60_000,
     refetchOnWindowFocus: true,
   });
   const uiSettingsQuery = useQuery({ queryKey: UI_SETTINGS_QUERY_KEY, queryFn: loadUiSettings, staleTime: 60_000 });
-  const telegramQuery = useQuery({ queryKey: TELEGRAM_QUERY_KEY, queryFn: loadTelegram, staleTime: 20_000 });
-  const messengersQuery = useQuery({ queryKey: MESSENGERS_QUERY_KEY, queryFn: loadMessengers, staleTime: 20_000 });
-  const minecraftQuery = useQuery({ queryKey: MINECRAFT_QUERY_KEY, queryFn: loadMinecraft, staleTime: 20_000 });
+  const telegramQuery = useQuery({ queryKey: TELEGRAM_QUERY_KEY, queryFn: loadTelegram, enabled: activeSection === 'integrations', staleTime: 20_000 });
+  const messengersQuery = useQuery({ queryKey: MESSENGERS_QUERY_KEY, queryFn: loadMessengers, enabled: activeSection === 'integrations', staleTime: 20_000 });
+  const minecraftQuery = useQuery({ queryKey: MINECRAFT_QUERY_KEY, queryFn: loadMinecraft, enabled: activeSection === 'integrations', staleTime: 20_000 });
   const refetchTelegramStatus = telegramQuery.refetch;
   const refetchMessengersStatus = messengersQuery.refetch;
   const refetchMinecraftStatus = minecraftQuery.refetch;
@@ -146,8 +146,8 @@ export default function SettingsFeature() {
   }, [uiDirty, uiSettingsQuery.data]);
 
   useEffect(() => {
-    applyUiSettings(form);
-  }, [applyUiSettings, form]);
+    if (uiDirty) applyUiSettings(form);
+  }, [applyUiSettings, form, uiDirty]);
 
   useEffect(() => {
     const next = searchParams.get('section');

@@ -1,3 +1,5 @@
+using TaskForge.Database;
+using Npgsql;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -39,9 +41,10 @@ if (builder.Configuration.GetValue("KubernetesTelemetry:Enabled", false))
     }).ConfigurePrimaryHttpMessageHandler(KubernetesClusterService.CreateHandler);
     builder.Services.AddSingleton<KubernetesClusterService>();
 }
-builder.Services.AddDbContext<ObservabilityDbContext>(options =>
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
+builder.Services.AddDbContext<ObservabilityDbContext>((sp, options) =>
 {
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection"));
+    options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
     if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
         builder.Configuration.GetValue("Database:MigrationJobOnly", false))
         options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
@@ -91,5 +94,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 1);
     app.Run();
 }

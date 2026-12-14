@@ -5,11 +5,11 @@ import React, {
   useEffect,
   useLayoutEffect,
   useMemo,
-  useRef,
   useState,
 } from 'react';
 import { useAuth } from '../auth/AuthContext';
 import { getMyUiSettings } from '../api/uiSettings';
+import useQuery from '../hooks/useQuery';
 
 const UI_SETTINGS_KEY = 'uiSettings';
 const PALETTES = new Set(['blue', 'pink', 'apple', 'red', 'honey', 'violet']);
@@ -184,32 +184,18 @@ export function UiSettingsProvider({ children }) {
   const { isAuthenticated } = useAuth();
   const authenticated = Boolean(isAuthenticated);
   const [settings, setSettings] = useState(() => normalizeSettings());
-  const loadedRemoteSettingsRef = useRef(false);
-
+  const remote = useQuery({
+    queryKey: ['ui-settings', 'me'],
+    queryFn: ({ signal }) => getMyUiSettings({ signal }),
+    enabled: authenticated,
+    staleTime: 60_000,
+  });
   useEffect(() => {
-    if (!authenticated) {
-      loadedRemoteSettingsRef.current = false;
-      return undefined;
-    }
-    if (loadedRemoteSettingsRef.current) return undefined;
-
-    loadedRemoteSettingsRef.current = true;
-    let active = true;
-
-    getMyUiSettings()
-      .then((remoteSettings) => {
-        if (!active || !remoteSettings || typeof remoteSettings !== 'object') return;
-        const next = normalizeSettings(remoteSettings);
-        persistSettingsSnapshot(next);
-        setSettings((previous) => (equalSettings(previous, next) ? previous : next));
-      })
-      .catch(() => {
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [authenticated]);
+    if (!authenticated || !remote.data || typeof remote.data !== 'object') return;
+    const next = normalizeSettings(remote.data);
+    persistSettingsSnapshot(next);
+    setSettings(previous => equalSettings(previous, next) ? previous : next);
+  }, [authenticated, remote.data]);
 
   useLayoutEffect(() => {
     applyThemeClasses(settings.mode, settings.colorTheme, settings.uiStyle);

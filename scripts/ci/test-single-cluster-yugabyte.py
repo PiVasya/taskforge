@@ -3,6 +3,7 @@
 
 These tests never contact Kubernetes and are not live RF3/failover evidence.
 """
+import base64
 import copy
 import csv
 import importlib.util
@@ -79,7 +80,7 @@ class SingleCluster(unittest.TestCase):
         self.assertEqual(m.active_hba()[-1], 'host all all all reject')
         connections = m.connections(self.c, self.creds)
         self.assertEqual(len(connections), 12)
-        self.assertEqual(connections['rating-worker'], connections['solutions-api'])
+        self.assertEqual(connections['rating-worker'], m.connections(self.c, self.creds, legacy_pool_limits=True)['solutions-api'])
         self.assertTrue(all('Host=taskforge-ysql.taskforge-v2-db.svc.cluster.local;' in x for x in connections.values()))
         self.assertTrue(all('Username=yugabyte;' not in x for x in connections.values()))
 
@@ -137,6 +138,82 @@ class SingleCluster(unittest.TestCase):
              patch.object(m, 'ensure_namespace'), patch.object(m, 'verify_auth', side_effect=ValueError('bad auth')), patch.object(m, 'kubectl') as k:
             with self.assertRaisesRegex(ValueError, 'bad auth'): m.publish(self.c, self.creds)
             k.assert_not_called()
+
+    def _existing_secret(self, *, legacy=True):
+        return {'apiVersion': 'v1', 'kind': 'Secret', 'type': 'Opaque',
+                'metadata': {'name': m.SECRET, 'namespace': self.c['namespace'],
+                             'resourceVersion': '42', 'uid': 'existing-secret-uid',
+                             'annotations': {m.CLUSTER_ANNOTATION: self.c['clusterId'],
+                                             m.UNIVERSE_ANNOTATION: 'universe', 'other': 'keep'}},
+                'data': m.connection_payload(self.c, self.creds, legacy_pool_limits=legacy)}
+
+    def test_pool_increase_is_limited_to_request_path_apis(self):
+        before = m.connections(self.c, self.creds, legacy_pool_limits=True)
+        after = m.connections(self.c, self.creds)
+        core = {s+'-api' for s in ('identity', 'education', 'tasks', 'solutions', 'execution')}
+        self.assertEqual(set(before), set(after))
+        self.assertEqual({k for k in before if before[k] != after[k]}, core)
+        for k in core:
+            self.assertTrue(before[k].endswith(';Maximum Pool Size=4'))
+            self.assertEqual(after[k], before[k].removesuffix('4')+'8')
+        self.assertTrue(all(after[k].endswith(';Maximum Pool Size=4') for k in after.keys()-core))
+
+    def test_publish_updates_exact_legacy_pool_secret_without_credential_rotation(self):
+        old = self._existing_secret()
+        with patch.object(m, 'verify_cluster', return_value='universe'), patch.object(m, 'verify_service'), \
+             patch.object(m, 'ensure_namespace'), patch.object(m, 'verify_auth') as auth, \
+             patch.object(m, 'kubectl', side_effect=[json.dumps(old), 'replaced']) as k:
+            m.publish(self.c, self.creds)
+            auth.assert_called_once_with(self.c, self.creds)
+            self.assertEqual(k.call_count, 2)
+            self.assertEqual(k.call_args.args[1:], ('replace', '-f', '-'))
+            updated = json.loads(k.call_args.kwargs['data'])
+            self.assertEqual(updated['metadata'], old['metadata'])
+            self.assertEqual(updated['data'], m.connection_payload(self.c, self.creds))
+            self.assertEqual({key for key in old['data'] if updated['data'][key] != old['data'][key]},
+                             {s+'-api' for s in ('identity', 'education', 'tasks', 'solutions', 'execution')})
+
+    def test_publish_pool_update_is_idempotent_and_initial_creation_uses_new_limits(self):
+        with patch.object(m, 'verify_cluster', return_value='universe'), patch.object(m, 'verify_service'), \
+             patch.object(m, 'ensure_namespace'), patch.object(m, 'verify_auth'), \
+             patch.object(m, 'kubectl', return_value=json.dumps(self._existing_secret(legacy=False))) as k:
+            m.publish(self.c, self.creds)
+            self.assertEqual(k.call_count, 1)
+        with patch.object(m, 'verify_cluster', return_value='universe'), patch.object(m, 'verify_service'), \
+             patch.object(m, 'ensure_namespace'), patch.object(m, 'verify_auth'), \
+             patch.object(m, 'kubectl', side_effect=['', 'created']) as k:
+            m.publish(self.c, self.creds)
+            self.assertEqual(k.call_args.args[1:], ('create', '-f', '-'))
+            self.assertEqual(json.loads(k.call_args.kwargs['data'])['data'], m.connection_payload(self.c, self.creds))
+
+    def test_publish_refuses_any_non_pool_secret_change(self):
+        old = self._existing_secret()
+        variants = []
+        for field in ('Host=', 'Password=', 'Username=', 'Database=', 'Timeout=60'):
+            changed = copy.deepcopy(old)
+            value = base64.b64decode(changed['data']['identity-api']).decode()
+            changed['data']['identity-api'] = base64.b64encode(value.replace(field, field+'unexpected', 1).encode()).decode()
+            variants.append(changed)
+        changed = copy.deepcopy(old); changed['data']['unknown'] = 'eA=='; variants.append(changed)
+        changed = copy.deepcopy(old); changed['metadata']['annotations'][m.UNIVERSE_ANNOTATION] = 'foreign'; variants.append(changed)
+        changed = copy.deepcopy(old); changed['immutable'] = True; variants.append(changed)
+        changed = copy.deepcopy(old); del changed['metadata']['resourceVersion']; variants.append(changed)
+        for changed in variants:
+            with self.subTest(case=variants.index(changed)), \
+                 patch.object(m, 'verify_cluster', return_value='universe'), patch.object(m, 'verify_service'), \
+                 patch.object(m, 'ensure_namespace'), patch.object(m, 'verify_auth'), \
+                 patch.object(m, 'kubectl', return_value=json.dumps(changed)) as k:
+                with self.assertRaisesRegex(ValueError, 'Existing database secret'):
+                    m.publish(self.c, self.creds)
+                self.assertEqual(k.call_count, 1)
+
+    def test_publish_does_not_retry_or_replace_on_resource_version_conflict(self):
+        with patch.object(m, 'verify_cluster', return_value='universe'), patch.object(m, 'verify_service'), \
+             patch.object(m, 'ensure_namespace'), patch.object(m, 'verify_auth'), \
+             patch.object(m, 'kubectl', side_effect=[json.dumps(self._existing_secret()), ValueError('conflict')]) as k:
+            with self.assertRaisesRegex(ValueError, 'conflict'):
+                m.publish(self.c, self.creds)
+            self.assertEqual(k.call_count, 2)
 
     def test_ysql_password_is_stdin_only_and_queries_do_not_use_shell_substitution(self):
         with patch.object(m, 'kubectl', return_value='ok') as k:

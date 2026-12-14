@@ -57,7 +57,6 @@ export function parseAllowedLanguages(raw) {
 }
 
 const PENDING_SOLUTION_STATUSES = new Set(['preparing', 'queued', 'running', 'pending']);
-export const ASSIGNMENT_MIN_REVEAL_MS = 500;
 
 export function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));

@@ -75,7 +75,7 @@ public sealed class CourseSubmissionContextTests
 
     [PostgresFact]
     [Trait("Category", "Ysql")]
-    public async Task DatabaseContextUsesThreeReadsOneIdentityRequestAndSeesRevocationImmediately()
+    public async Task DatabaseContextLoadsOnlyAncestorsWithoutMapAndFullTreeWithMap()
     {
         var counter = new ReaderCounter();
         await using var db = new EducationDbContext(new DbContextOptionsBuilder<EducationDbContext>()
@@ -84,8 +84,8 @@ public sealed class CourseSubmissionContextTests
         var root = new Course { Title = "Root" };
         var child = new Course { Title = "Child", ParentCourseId = root.Id };
         var grandchild = new Course { Title = "Grandchild", ParentCourseId = child.Id };
-        db.Courses.AddRange(root, child, grandchild, new Course { Title = "Other root" });
-        db.CourseMaps.Add(new CourseMap { RootCourseId = root.Id, Version = 4 });
+        var sibling = new Course { Title = "Sibling", ParentCourseId = root.Id };
+        db.Courses.AddRange(root, child, grandchild, sibling, new Course { Title = "Other root" });
         await db.SaveChangesAsync();
 
         var user = Guid.NewGuid();
@@ -101,19 +101,28 @@ public sealed class CourseSubmissionContextTests
         Assert.Equal(3, counter.Reads);
         Assert.Equal(1, handler.Requests);
 
+        db.CourseMaps.Add(new CourseMap { RootCourseId = root.Id, Version = 4, DocumentJson = "{\"nodes\":[],\"edges\":[]}" });
+        await db.SaveChangesAsync();
+        counter.Reads = 0;
+        var mapped = await CourseSubmissionContextService.LoadAsync(grandchild.Id, user, db, factory, config, default);
+        Assert.NotNull(mapped);
+        Assert.Contains(sibling.Id, mapped.Tree.CourseIds);
+        Assert.Equal(4, counter.Reads);
+        Assert.Equal(2, handler.Requests);
+
         root.IsHiddenFromStudents = true;
         await db.SaveChangesAsync();
         var revoked = await CourseSubmissionContextService.LoadAsync(grandchild.Id, user, db, factory, config, default);
         Assert.NotNull(revoked);
         Assert.All(revoked.Access, row => Assert.False(row.CanView));
-        Assert.Equal(2, handler.Requests);
+        Assert.Equal(3, handler.Requests);
 
         // A cycle or orphan cannot silently become its own root. The CTE must
         // terminate and refuse the context before consulting user roles.
         root.ParentCourseId = grandchild.Id;
         await db.SaveChangesAsync();
         Assert.Null(await CourseSubmissionContextService.LoadAsync(grandchild.Id, user, db, factory, config, default));
-        Assert.Equal(2, handler.Requests);
+        Assert.Equal(3, handler.Requests);
     }
 
     private sealed class ReaderCounter : DbCommandInterceptor

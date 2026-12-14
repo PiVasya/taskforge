@@ -7,6 +7,8 @@ export async function registerUser(payload) {
 }
 
 export const AuthApi = {
+  invalidatePending() { cookieSession.invalidate(); },
+
   login(payload) {
     return cookieSession.login(payload);
   },

@@ -5,6 +5,7 @@ RUN dotnet restore services/execution/api/TaskForge.Execution.Api.csproj
 COPY services/execution/api services/execution/api
 COPY services/shared/Sql services/shared/Sql
 COPY services/shared/Diagnostics services/shared/Diagnostics
+COPY services/shared/Database services/shared/Database
 RUN dotnet publish services/execution/api/TaskForge.Execution.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0

@@ -227,7 +227,8 @@ internal static class CourseMapProgressionService
         HashSet<Guid> solvedIds,
         DateTimeOffset? updatedAt,
         Guid? updatedBy,
-        Guid? diagnosticUserId = null)
+        Guid? diagnosticUserId = null,
+        bool includeLearningDocument = true)
     {
         var requestedSubtreeCourseIds = BuildSubtreeCourseIds(requestedCourseId, tree.Courses);
         requestedSubtreeCourseIds.IntersectWith(accessibleCourseIds);
@@ -243,7 +244,8 @@ internal static class CourseMapProgressionService
             solvedIds,
             updatedAt,
             updatedBy,
-            diagnosticUserId);
+            diagnosticUserId,
+            includeLearningDocument);
     }
 
     private static Evaluation EvaluateDocument(
@@ -258,7 +260,8 @@ internal static class CourseMapProgressionService
         HashSet<Guid> solvedIds,
         DateTimeOffset? updatedAt,
         Guid? updatedBy,
-        Guid? diagnosticUserId)
+        Guid? diagnosticUserId,
+        bool includeLearningDocument = true)
     {
         var assignmentById = assignmentRows.ToDictionary(x => x.Id);
         var courseById = tree.Courses.ToDictionary(x => x.Id);
@@ -576,6 +579,16 @@ internal static class CourseMapProgressionService
             .Select(node => node.EntityId!.Value)
             .Where(accessibleCourseIds.Contains)
             .ToHashSet();
+
+        if (!includeLearningDocument)
+        {
+            TaskForgeDebugTrace.Map("EVAL_ACCESS_END",
+                ("user", diagnosticUserId), ("rootCourse", rootCourseId),
+                ("requestedCourse", requestedCourseId), ("version", version),
+                ("visibleAssignmentCount", visibleAssignments.Count), ("visibleCourseCount", visibleCourses.Count));
+            return new Evaluation(rootCourseId, requestedCourseId, version, requestedSubtreeCourseIds,
+                visibleCourses, visibleAssignments, solvedIds, null, updatedAt, updatedBy);
+        }
 
         var outputNodes = new List<object>();
         if (document.TryGetProperty("nodes", out var sourceNodes) && sourceNodes.ValueKind == JsonValueKind.Array)

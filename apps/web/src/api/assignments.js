@@ -29,6 +29,11 @@ export async function getCourseProgressByCourses(courseIds) {
 }
 
 
+export async function getAssignmentSolve(assignmentId, options = {}) {
+  const res = await api.get(`/api/assignments/${assignmentId}/solve`, options);
+  return res.data;
+}
+
 export async function getAssignmentRuntimeMeta(assignmentId) {
   const res = await api.get(`/api/assignments/${assignmentId}/runtime-meta`);
   return res.data;

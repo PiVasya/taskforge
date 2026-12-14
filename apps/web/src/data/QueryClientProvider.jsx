@@ -10,8 +10,17 @@ function getSessionKey(isAuthenticated, user) {
   return String(user?.id || user?.userId || user?.uuid || user?.login || 'authenticated');
 }
 
-function SessionQueryClientProvider({ children }) {
-  const client = useMemo(() => new QueryClient(), []);
+function SessionQueryClientProvider({ children, user, uiSettings }) {
+  // New private cache for every account. Seed it from the fresh session
+  // response, not from localStorage or the previous account.
+  const client = useMemo(() => {
+    const next = new QueryClient();
+    if (user) next.setQueryData(['profile', 'me'], user);
+    if (user && uiSettings) next.setQueryData(['ui-settings', 'me'], uiSettings);
+    return next;
+    // Account changes remount this provider; do not overwrite local edits on refresh.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => () => client.clear(), [client]);
 
@@ -19,9 +28,9 @@ function SessionQueryClientProvider({ children }) {
 }
 
 export function QueryClientProvider({ children }) {
-  const { isAuthenticated, user } = useAuth();
+  const { isAuthenticated, user, uiSettings } = useAuth();
   const sessionKey = getSessionKey(isAuthenticated, user);
-  return <SessionQueryClientProvider key={sessionKey}>{children}</SessionQueryClientProvider>;
+  return <SessionQueryClientProvider key={sessionKey} user={isAuthenticated ? user : null} uiSettings={uiSettings}>{children}</SessionQueryClientProvider>;
 }
 
 export function useQueryClient() {

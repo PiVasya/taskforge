@@ -21,35 +21,34 @@ internal static class CourseSubmissionContextService
     {
         if (courseId == Guid.Empty || userId == Guid.Empty) return null;
 
-        // UNION (not UNION ALL) bounds cycles. A broken ancestry cannot produce a
-        // root, so a direct child URL never bypasses its unavailable parent.
-        // Read the complete relevant hierarchy once, including private audience
-        // fields used below; none of those fields leave this service.
-        // Nest the ancestor traversal so each WITH has only one recursive CTE,
-        // as required by the YSQL recursive-CTE grammar.
+        // A graphless course only needs its ancestors for fresh visibility.
+        // UNION bounds malformed cycles. A graph may contain prerequisites in
+        // siblings, so only that case loads the entire root subtree.
         var courses = await db.Courses.FromSqlInterpolated($"""
-            WITH RECURSIVE subtree AS (
-                SELECT root.* FROM (
-                    WITH RECURSIVE ancestors AS (
-                        SELECT c.* FROM "Courses" c WHERE c."Id" = {courseId}
-                        UNION
-                        SELECT parent.* FROM "Courses" parent
-                        JOIN ancestors child ON parent."Id" = child."ParentCourseId"
-                    )
-                    SELECT a.* FROM ancestors a WHERE a."ParentCourseId" IS NULL
-                ) root
+            WITH RECURSIVE ancestors AS (
+                SELECT c.* FROM "Courses" c WHERE c."Id" = {courseId}
                 UNION
-                SELECT child.* FROM "Courses" child
-                JOIN subtree parent ON child."ParentCourseId" = parent."Id"
-            )
-            SELECT * FROM subtree
+                SELECT parent.* FROM "Courses" parent
+                JOIN ancestors child ON parent."Id" = child."ParentCourseId"
+            ) SELECT * FROM ancestors
             """).AsNoTracking().ToListAsync(ct);
         var root = courses.SingleOrDefault(x => x.ParentCourseId is null);
         if (root is null || courses.All(x => x.Id != courseId)) return null;
-
+        var map = await db.CourseMaps.AsNoTracking().SingleOrDefaultAsync(x => x.RootCourseId == root.Id, ct);
+        if (ReadDocument(map?.DocumentJson) is { ValueKind: JsonValueKind.Object })
+        {
+            courses = await db.Courses.FromSqlInterpolated($"""
+                WITH RECURSIVE subtree AS (
+                    SELECT c.* FROM "Courses" c WHERE c."Id" = {root.Id}
+                    UNION
+                    SELECT child.* FROM "Courses" child
+                    JOIN subtree parent ON child."ParentCourseId" = parent."Id"
+                ) SELECT * FROM subtree
+                """).AsNoTracking().ToListAsync(ct);
+            if (courses.All(x => x.Id != courseId)) return null;
+        }
         var groups = await db.GroupMembers.AsNoTracking().Where(x => x.UserId == userId)
             .Select(x => x.GroupId).ToArrayAsync(ct);
-        var map = await db.CourseMaps.AsNoTracking().SingleOrDefaultAsync(x => x.RootCourseId == root.Id, ct);
         var requested = courses.Single(x => x.Id == courseId);
         var ownerIds = DeserializeIds(requested.OwnerIdsJson)
             .Concat(courses.SelectMany(x => DeserializeIds(x.OwnerIdsJson)));

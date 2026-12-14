@@ -230,8 +230,7 @@ html.neo-brutal .solve-constraint-chip.is-forbidden {
 .assignment-reveal,
 .solve-part--ready,
 .solve-user-reveal-block {
-  animation: solve-part-reveal 460ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  animation-delay: var(--solve-part-delay, 0ms);
+  animation: none;
 }
 
 .solve-part--loading {
