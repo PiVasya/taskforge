@@ -278,7 +278,7 @@ function AssignmentSolveScreen() {
       });
       flushActivity(true);
     };
-  }, [a?.id, assignmentId, queueActivity, flushActivity]);
+  }, [a?.id, a?.activityEnabled, assignmentId, queueActivity, flushActivity]);
 
   useEffect(() => {
     if (!a?.id || a.activityEnabled === false) return undefined;
