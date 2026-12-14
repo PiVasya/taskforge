@@ -159,7 +159,7 @@ internal static class TaskForgeLatency
                     return FormattableString.Invariant($"{label}Count={v.Count} {label}Ms={v.Ms:F3}");
                 }
                 _logger.LogInformation("{Latency}", FormattableString.Invariant(
-                    $"TFPERF SUMMARY trace={_trace} service={_service} method={method} route={route} status={status} durationMs={elapsed:F3} {Total("dbOpen", "db.open")} {Total("dbPhysical", "db.physical")} {Total("dbClose", "db.close")} {Total("dbError", "db.connection.error")} {Total("sql", "sql.execute")} {Total("reader", "sql.reader")} {Total("tx", "sql.transaction")} {Total("redis", "redis")} {Total("cache", "cache")} {Total("http", "http.headers")} {Total("httpSend", "http.send")} {Total("httpRead", "http.read")} coveredMs={covered:F3} unmeasuredMs={System.Math.Max(0, elapsed - covered):F3} intervalsComplete={!_overflow}"));
+                    $"TFPERF SUMMARY trace={_trace} service={_service} method={method} route={route} status={status} durationMs={elapsed:F3} {Total("dbOpen", "db.open")} {Total("dbPhysical", "db.physical")} {Total("dbClose", "db.close")} {Total("dbError", "db.connection.error")} {Total("sql", "sql.execute")} {Total("reader", "sql.reader")} {Total("tx", "sql.transaction")} {Total("redis", "redis")} {Total("cache", "cache")} {Total("http", "http.headers")} {Total("httpSend", "http.send")} {Total("httpRead", "http.read")} {Total("wait", "wait")} coveredMs={covered:F3} unmeasuredMs={System.Math.Max(0, elapsed - covered):F3} intervalsComplete={!_overflow}"));
             }
         }
 

@@ -109,9 +109,14 @@ export default function SqlTaskSolve({
     if (!receipt?.id) return undefined;
     let stopped = false;
     let timer;
+    const request = new AbortController();
     const poll = async () => {
+      const started = Date.now();
+      let failed = false;
       try {
-        const data = receipt.kind === 'check' ? await getSqlSubmission(assignment.id, receipt.id) : await getSqlPreview(assignment.id, receipt.id);
+        const data = receipt.kind === 'check'
+          ? await getSqlSubmission(assignment.id, receipt.id, { signal: request.signal, waitMs: 20_000 })
+          : await getSqlPreview(assignment.id, receipt.id);
         if (stopped) return;
         setStatus(data.status || data.verdict);
         if (!isPending(data.status || data.verdict)) {
@@ -122,6 +127,7 @@ export default function SqlTaskSolve({
         }
       } catch (e) {
         if (stopped) return;
+        failed = true;
         setError(sqlErrorPresentation(e, getApiErrorMessage(e)).detail);
         if ([403, 404, 410].includes(e?.response?.status)) {
           setReceipt(null);
@@ -129,11 +135,17 @@ export default function SqlTaskSolve({
           return;
         }
       }
-      if (!stopped) timer = setTimeout(poll, 800);
+      // The server holds a check request until a committed verdict notification.
+      // Reconnect immediately after its bounded wait; back off on transport errors.
+      // Older API replicas ignore waitMs during rolling upgrades. Avoid a tight
+      // request loop until every replica supports the bounded wait.
+      const delay = receipt.kind === 'check' && !failed ? Math.max(0, 800 - (Date.now() - started)) : 800;
+      if (!stopped) timer = setTimeout(poll, delay);
     };
     void poll();
     return () => {
       stopped = true;
+      request.abort();
       clearTimeout(timer);
     };
   }, [assignment.id, finish, key, receipt?.id, receipt?.kind]);

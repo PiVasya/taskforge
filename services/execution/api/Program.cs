@@ -33,8 +33,12 @@ builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
 builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Compute.ComputeDispatchSignal>();
 builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Compute.ComputePublisher>();
+builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Results.ExecutionDeliveryLease>();
+builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Sql.SqlResultDeliverySignal>();
+builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Sql.SqlResultDeliveryService>();
 builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Sql.SqlRecoveryService>();
 builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Legacy.LegacyExecutionQueueMaintenance>();
+builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Legacy.CodeResultDeliverySignal>();
 builder.Services.AddSingleton<InteractiveSessionRegistry>();
 builder.Services.AddDbContext<ExecutionDbContext>(options =>
 {

@@ -132,7 +132,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         return job;
     }
 
-    private async Task ProcessJobAsync(ExecutionJobDto job, CancellationToken ct)
+    internal async Task ProcessJobAsync(ExecutionJobDto job, CancellationToken ct)
     {
         using var work = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var started = Stopwatch.StartNew();
@@ -168,7 +168,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                         : RunnerResult.Error("JudgeUnavailable", "Сервис анализа кода не выдал обязательную подпись безопасности."));
             }
 
-            stage = "claim-confirm";
+            stage = "complete";
             logger.LogInformation("[TFQUEUE] WORK_RESULT worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} verdict={Verdict} score={Score} elapsedMs={ElapsedMs}",
                 _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, runnerResult.Verdict, runnerResult.Score, started.ElapsedMilliseconds);
             var complete = new CompleteExecutionJobRequest(
@@ -183,8 +183,11 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                 AttemptCount: job.AttemptCount,
                 LeaseToken: job.LeaseToken);
 
-            // Do not publish a late verdict after the job has been reassigned.
-            await RenewClaimAsync(job, work.Token, requireConfirmation: true);
+            // Completion atomically checks the same worker/token/attempt and
+            // unexpired lease under the job row lock. A separate final heartbeat
+            // duplicated that transaction without strengthening this fence.
+            // Periodic renewal and the monotonic deadline still protect long runs.
+            if (!job.Budget.IsAlive) throw new ExecutionClaimLostException();
             work.Token.ThrowIfCancellationRequested();
             stage = "job-complete";
             logger.LogInformation("[TFQUEUE] COMPLETE_SEND worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt}",

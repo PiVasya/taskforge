@@ -399,15 +399,21 @@ jobs:
       - name: Validate schema and read/write operations
         shell: bash
         run: bash scripts/ci/yugabyte-smoke.sh verify
-      - name: Verify actual YSQL advisory-lock concurrency
+      - name: Verify YSQL locking and submission admission queries
         shell: bash
-        env:
-          TASKFORGE_TEST_POSTGRES: Host=127.0.0.1;Port=15433;Database=taskforge_k3s_ai;Username=yugabyte;SSL Mode=Disable;Pooling=false
         run: |
-          dotnet test services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj \
-            -c Release --filter 'Category=Ysql' --logger 'trx;LogFileName=ysql.trx' \
-            --results-directory "${{ runner.temp }}/ysql-tests"
-          python3 scripts/tests/require-executed-tests.py "${{ runner.temp }}/ysql-tests/ysql.trx"
+          run_ysql_gate() {
+            local service="$1" project="$2" report
+            export TASKFORGE_TEST_POSTGRES="Host=127.0.0.1;Port=15433;Database=taskforge_k3s_$service;Username=yugabyte;SSL Mode=Disable;Pooling=false"
+            report="${{ runner.temp }}/ysql-tests/$service/ysql.trx"
+            rm -f -- "$report"
+            dotnet test "$project" -c Release --filter 'Category=Ysql' \
+              --logger 'trx;LogFileName=ysql.trx' --results-directory "${{ runner.temp }}/ysql-tests/$service"
+            python3 scripts/tests/require-executed-tests.py "$report"
+          }
+          run_ysql_gate ai services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj
+          run_ysql_gate education services/education/api/tests/TaskForge.Education.Api.Tests/TaskForge.Education.Api.Tests.csproj
+          run_ysql_gate tasks services/tasks/assignment-api/tests/TaskForge.Tasks.Api.Tests/TaskForge.Tasks.Api.Tests.csproj
       - name: Capture database diagnostics on failure
         if: failure()
         shell: bash

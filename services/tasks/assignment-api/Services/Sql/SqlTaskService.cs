@@ -112,12 +112,31 @@ internal static class SqlTaskService
     internal static async Task<SqlJobPayload> Payload(TasksDbContext db, Guid specId, Guid engineId,
         bool requireReady, CancellationToken ct)
     {
-        var spec = await db.SqlAssignmentSpecVersions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == specId, ct) ?? throw new SqlNotFoundException();
-        var target = await db.SqlAssignmentEngineTargets.AsNoTracking().FirstOrDefaultAsync(x => x.SpecVersionId == specId && x.EngineProfileId == engineId && x.Enabled, ct) ?? throw new SqlNotFoundException();
-        var dataset = await db.SqlDatasetVersions.AsNoTracking().SingleAsync(x => x.Id == spec.DatasetVersionId, ct);
-        var profile = await db.SqlEngineProfiles.AsNoTracking().SingleAsync(x => x.Id == engineId, ct);
-        var expected = await db.SqlExpectedArtifacts.AsNoTracking().SingleAsync(x => x.EngineTargetId == target.Id, ct);
-        var datasetValid = await db.SqlDatasetEngineValidations.AsNoTracking().AnyAsync(x => x.DatasetVersionId == dataset.Id && x.EngineProfileId == engineId && x.Status == "valid", ct);
+        // The entire pinned execution contract is read in one database statement.
+        // Six sequential reads made every round trip visible to a learner and could
+        // observe validation receipts from different moments in time.
+        var row = await (from spec in db.SqlAssignmentSpecVersions.AsNoTracking()
+            join target in db.SqlAssignmentEngineTargets.AsNoTracking() on spec.Id equals target.SpecVersionId
+            join dataset in db.SqlDatasetVersions.AsNoTracking() on spec.DatasetVersionId equals dataset.Id
+            join profile in db.SqlEngineProfiles.AsNoTracking() on target.EngineProfileId equals profile.Id
+            join expected in db.SqlExpectedArtifacts.AsNoTracking() on target.Id equals expected.EngineTargetId
+            where spec.Id == specId && target.EngineProfileId == engineId && target.Enabled
+            select new SqlPayloadSnapshot(spec, target, dataset, profile, expected,
+                db.SqlDatasetEngineValidations.Any(validation => validation.DatasetVersionId == dataset.Id
+                    && validation.EngineProfileId == profile.Id && validation.Status == "valid")))
+            .SingleOrDefaultAsync(ct) ?? throw new SqlNotFoundException();
+        return BuildPayload(row, requireReady);
+    }
+
+    internal sealed record SqlPayloadSnapshot(SqlAssignmentSpecVersion Spec, SqlAssignmentEngineTarget Target,
+        SqlDatasetVersion Dataset, SqlEngineProfile Profile, SqlExpectedArtifact Expected, bool DatasetValid);
+
+    internal static SqlJobPayload BuildPayload(SqlPayloadSnapshot row, bool requireReady)
+    {
+        var (spec, target, dataset, profile, expected, datasetValid) = row;
+        if (spec.Id != target.SpecVersionId || spec.DatasetVersionId != dataset.Id
+            || target.EngineProfileId != profile.Id || expected.EngineTargetId != target.Id || !target.Enabled)
+            throw new SqlNotFoundException();
         if (requireReady && (expected.Status != "valid" || !datasetValid || expected.ExpectedJson is null))
             throw new SqlNotReadyException();
         var definition = JsonSerializer.Deserialize<SqlDefinition>(dataset.DefinitionJson, SqlWire.Json)!;

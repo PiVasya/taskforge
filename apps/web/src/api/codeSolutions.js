@@ -13,8 +13,12 @@ export async function submitCodeSolution(assignmentId, payload) {
 export const listCodeSubmissions = async (assignmentId) =>
   (await api.get('/api/code-solutions', { params: { assignmentId } })).data;
 
-export const getCodeSubmission = async (_assignmentId, submissionId) =>
-  (await api.get(`/api/code-solutions/${submissionId}`)).data;
+export const getCodeSubmission = async (_assignmentId, submissionId, options = {}) => {
+  const waitMs = Number.isFinite(options.waitMs) ? Math.min(20_000, Math.max(0, options.waitMs)) : null;
+  return (await api.get(`/api/code-solutions/${submissionId}`, waitMs === null ? {} : {
+    params: { waitMs }, timeout: waitMs + 5000, __longPoll: true,
+  })).data;
+};
 
 export const getCodeTopSolutions = async (assignmentId, top = 20) =>
   (await api.get('/api/code-solutions/top', { params: { assignmentId, top } })).data;

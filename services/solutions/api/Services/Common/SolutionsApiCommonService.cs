@@ -7,6 +7,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
 using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Domain;
+using TaskForge.Solutions.Api.Services.Results;
 
 using TaskForge.Solutions.Api.Contracts;
 using static TaskForge.Solutions.Api.Services.Access.SolutionsApiAccessService;
@@ -107,13 +108,16 @@ internal static class SolutionsApiCommonService
         }
     }
 
-    internal static async Task<SolutionSubmission?> WaitForTerminalSubmissionAsync(SolutionsDbContext db, Guid submissionId, IConfiguration cfg, CancellationToken ct)
+    internal static async Task<SolutionSubmission?> WaitForTerminalSubmissionAsync(SolutionsDbContext db, Guid submissionId, IConfiguration cfg,
+        SubmissionCompletionSignal notifications, CancellationToken ct)
     {
         var timeoutMs = System.Math.Clamp(cfg.GetValue("Judge:SubmitWaitMilliseconds", 18000), 0, 60000);
         if (timeoutMs <= 0) return null;
 
-        var deadline = DateTimeOffset.UtcNow.AddMilliseconds(timeoutMs);
-        while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested)
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var budget = TimeSpan.FromMilliseconds(timeoutMs);
+        using var observation = notifications.Observe(submissionId);
+        while (System.Diagnostics.Stopwatch.GetElapsedTime(started) < budget && !ct.IsCancellationRequested)
         {
             var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == submissionId, ct);
             if (row == null) return null;
@@ -122,7 +126,10 @@ internal static class SolutionsApiCommonService
                 return row;
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(500), ct);
+            var remaining = budget - System.Diagnostics.Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) break;
+            await TaskForgeLatency.MeasureAsync("wait", "code.result", () =>
+                observation.WaitAsync(remaining < notifications.RecoveryInterval ? remaining : notifications.RecoveryInterval, ct));
         }
 
         return await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == submissionId, ct);
@@ -396,6 +403,19 @@ internal static class SolutionsApiCommonService
         }
         row.UpdatedAtUtc = now;
         return new QuotaMutationResult(consumed, BuildQuotaView(row, bucket, capacity, interval, now));
+    }
+
+    // Admission can persist the quota debit and the new submission with one
+    // SaveChanges. The caller must commit both, or roll back both, together.
+    internal static async Task<QuotaMutationResult> StageQuotaDebitAsync(
+        SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval,
+        int amount = 1, CancellationToken ct = default)
+    {
+        if (db.Database.CurrentTransaction is null)
+            throw new InvalidOperationException("Staged quota debit requires the submission transaction.");
+        var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
+        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
+        return DebitQuota(row, normalized, capacity, interval, System.Math.Clamp(amount, 1, capacity), DateTimeOffset.UtcNow);
     }
 
     internal static async Task<QuotaMutationResult> ConsumeQuotaAsync(

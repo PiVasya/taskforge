@@ -39,12 +39,19 @@ bash scripts/ci/yugabyte-smoke.sh create
 bash scripts/ci/yugabyte-smoke.sh migrate
 bash scripts/ci/yugabyte-smoke.sh verify
 
-# Verify the actual database provider's advisory-lock behavior too.
-export TASKFORGE_TEST_POSTGRES="Host=127.0.0.1;Port=${YB_CI_PORT:-15433};Database=taskforge_k3s_ai;Username=yugabyte;SSL Mode=Disable;Pooling=false"
+# Exercise provider-specific locking and the real admission queries against YSQL.
 results="$ROOT/artifacts/test-results/ysql"
 mkdir -p "$results"
-rm -f -- "$results/ysql.trx"
-dotnet test services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj \
-  -c Release --filter 'Category=Ysql' --logger 'trx;LogFileName=ysql.trx' --results-directory "$results"
-python3 scripts/tests/require-executed-tests.py "$results/ysql.trx"
-echo 'PASS: disposable YugabyteDB schema, persistence and cross-connection advisory locks.'
+run_ysql_gate() {
+  local service="$1" project="$2" report
+  export TASKFORGE_TEST_POSTGRES="Host=127.0.0.1;Port=${YB_CI_PORT:-15433};Database=taskforge_k3s_$service;Username=yugabyte;SSL Mode=Disable;Pooling=false"
+  report="$results/$service/ysql.trx"
+  rm -f -- "$report"
+  dotnet test "$project" -c Release --filter 'Category=Ysql' \
+    --logger 'trx;LogFileName=ysql.trx' --results-directory "$results/$service"
+  python3 scripts/tests/require-executed-tests.py "$report"
+}
+run_ysql_gate ai services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj
+run_ysql_gate education services/education/api/tests/TaskForge.Education.Api.Tests/TaskForge.Education.Api.Tests.csproj
+run_ysql_gate tasks services/tasks/assignment-api/tests/TaskForge.Tasks.Api.Tests/TaskForge.Tasks.Api.Tests.csproj
+echo 'PASS: disposable YugabyteDB schema, persistence, advisory locks and submission admission queries.'

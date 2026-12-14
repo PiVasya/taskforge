@@ -83,4 +83,6 @@ run_gate taskforge_identity_security_test IdentitySecurity \
   services/identity/api/tests/TaskForge.Identity.Api.Tests/TaskForge.Identity.Api.Tests.csproj
 run_gate taskforge_compiler_history_test CompilerHistory \
   services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
+run_gate taskforge_submission_latency_test SubmissionLatency \
+  services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
 echo 'PASS: stateful API integration tests ran against disposable PostgreSQL and Redis without skips.'

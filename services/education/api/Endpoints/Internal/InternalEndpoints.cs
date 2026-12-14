@@ -16,6 +16,14 @@ internal static partial class EducationApiEndpoints
 {
     private static WebApplication MapInternalEndpoints(WebApplication app)
     {
+        app.MapGet("/api/internal/courses/{courseId:guid}/submission-context/{userId:guid}", async (
+            Guid courseId, Guid userId, EducationDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct) =>
+        {
+            var context = await TaskForge.Education.Api.Services.Access.CourseSubmissionContextService
+                .LoadAsync(courseId, userId, db, clients, cfg, ct);
+            return context is null ? Microsoft.AspNetCore.Http.Results.NotFound() : Microsoft.AspNetCore.Http.Results.Ok(context);
+        });
+
         app.MapGet("/api/admin/users/{userId:guid}/groups", async (Guid userId, HttpContext http, EducationDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
             var access = await ResolveAccessContext(http, cfg, db, ct);

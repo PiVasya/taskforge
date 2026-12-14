@@ -39,13 +39,16 @@ internal static partial class SolutionsApiEndpoints
                 System.Math.Clamp(take, 1, 200), false, IsEditor(http, cfg), cfg, httpFactory, ct);
         });
 
-        app.MapGet("/api/code-solutions/{id:guid}", async (Guid id, HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory httpFactory, CancellationToken ct) =>
+        app.MapGet("/api/code-solutions/{id:guid}", async (Guid id, int? waitMs, HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory httpFactory, TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal notifications, CancellationToken ct) =>
         {
             var uid = CurrentUserId(http, cfg);
             if (uid == null) return Unauthorized();
-            var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.AssignmentId != Guid.Empty && x.SqlSpecVersionId == null, ct);
+            var row = await CodeSolutionService.ReadResultAsync(db, id, uid.Value, waitMs ?? 0, notifications, ct);
             if (row == null) return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Решение не найдено.", code = "SOLUTION_NOT_FOUND" });
             if (row.UserId != uid.Value) return Microsoft.AspNetCore.Http.Results.Json(new { message = "Нет доступа к этому решению.", code = "SOLUTION_FORBIDDEN" }, statusCode: 403);
+            // The solve page already has the definition. Status waits return only
+            // the owned result instead of refetching Tasks metadata on every poll.
+            if (waitMs.HasValue) return Microsoft.AspNetCore.Http.Results.Ok(ToDto(row, IsEditor(http, cfg)));
             var metadata = await LoadAssignmentMetadataAsync(new[] { row.AssignmentId }, cfg, httpFactory, ct);
             return Microsoft.AspNetCore.Http.Results.Ok(ToDto(row, IsEditor(http, cfg), metadata.GetValueOrDefault(row.AssignmentId)));
         });

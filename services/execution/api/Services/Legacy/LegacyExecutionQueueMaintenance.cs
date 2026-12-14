@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using TaskForge.Execution.Api.Data;
 using TaskForge.Execution.Api.Domain;
 using TaskForge.Execution.Api.Services.Compute;
+using TaskForge.Execution.Api.Services.Results;
 
 namespace TaskForge.Execution.Api.Services.Legacy;
 
@@ -15,11 +16,13 @@ internal sealed class LegacyExecutionQueueMaintenance(
     IHttpClientFactory httpClients,
     IConfiguration cfg,
     ComputeDispatchSignal dispatch,
+    CodeResultDeliverySignal resultDelivery,
+    ExecutionDeliveryLease deliveryLease,
     ILogger<LegacyExecutionQueueMaintenance> logger) : BackgroundService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private readonly ExecutionResultRecoveryCursor recovery = new();
     private DateTimeOffset _nextSnapshot = DateTimeOffset.MinValue;
-    private DateTimeOffset _nextReconciliationWarning = DateTimeOffset.MinValue;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -28,11 +31,11 @@ internal sealed class LegacyExecutionQueueMaintenance(
             CodeExecutionLease.DurationSeconds(cfg),
             Math.Clamp(cfg.GetValue("ExecutionQueue:RunningTimeoutMinutes", 5), 1, 60),
             Math.Clamp(cfg.GetValue("ExecutionQueue:QueuedTimeoutMinutes", 30), 5, 1440),
-            Math.Clamp(cfg.GetValue("ExecutionQueue:DeliveryTimeoutSeconds", 5), 2, 30),
+            Math.Clamp(cfg.GetValue("ExecutionQueue:DeliveryTimeoutSeconds", 10), 2, 30),
             Math.Clamp(cfg.GetValue("ExecutionQueue:DiagnosticsIntervalSeconds", 60), 15, 300));
         // Slow Solutions delivery must not stretch the lease recovery interval
         // by a whole batch of HTTP timeouts.
-        await Task.WhenAll(RecoverLoopAsync(stoppingToken), DeliverLoopAsync(stoppingToken));
+        await Task.WhenAll(RecoverLoopAsync(stoppingToken), DeliverLoopAsync(stoppingToken), DeliverSignaledAsync(stoppingToken));
     }
 
     private async Task RecoverLoopAsync(CancellationToken stoppingToken)
@@ -63,7 +66,7 @@ internal sealed class LegacyExecutionQueueMaintenance(
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            try { await DeliverResultsAsync(stoppingToken); }
+            try { await SignalUndeliveredResultsAsync(stoppingToken); }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
             {
@@ -155,6 +158,7 @@ internal sealed class LegacyExecutionQueueMaintenance(
                 job.CompletedAt = decisionTime;
                 await db.SaveChangesAsync(ct);
                 await transaction.CommitAsync(ct);
+                resultDelivery.Signal(job.Id);
                 logger.LogWarning("[TFQUEUE] WATCHDOG_EXPIRED api={ApiInstance} job={JobId} submission={SubmissionId} status={Status} attempts={Attempt} cause={Cause} recoveredPersistedResult={RecoveredPersistedResult}",
                     CodeQueueTrace.ApiInstance, job.Id, job.SubmissionId, job.Status, job.AttemptCount,
                     ComputeDispatch.Pending(originalStatus) ? "queued_timeout_or_attempt_budget" : "running_timeout_or_attempt_budget", existing is not null);
@@ -169,95 +173,94 @@ internal sealed class LegacyExecutionQueueMaintenance(
         }
     }
 
-    private async Task DeliverResultsAsync(CancellationToken ct)
+    internal async Task SignalUndeliveredResultsAsync(CancellationToken ct)
     {
-        // Old solutions-api versions ignore the reconciliation-only flag and
-        // could overwrite real verdicts during a staggered service rollout.
-        // Delivery begins only after the receiving API advertises this contract.
-        var url = (cfg["Services:SolutionsApi"] ?? cfg["ServiceUrls:SolutionsApi"] ?? "http://solutions-api:8080").TrimEnd('/');
-        if (!await ReconciliationAvailableAsync(url, ct))
-        {
-            if (DateTimeOffset.UtcNow >= _nextReconciliationWarning)
-            {
-                _nextReconciliationWarning = DateTimeOffset.UtcNow.AddMinutes(1);
-                logger.LogWarning("[TFQUEUE] DELIVERY_PAUSED api={ApiInstance} reason=reconciliation_contract_unavailable target={Target}",
-                    CodeQueueTrace.ApiInstance, new Uri(url).Host);
-            }
-            return;
-        }
-
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
-        var deliveries = await (
-            from job in db.ExecutionJobs.AsNoTracking()
-            join result in db.ExecutionResults.AsNoTracking() on job.Id equals result.JobId
-            where job.Kind == ExecutionJobKinds.Legacy && job.Status != "delivered" && job.CompletedAt != null
-            orderby job.CompletedAt descending
-            select new { job.Id, job.SubmissionId, JobStatus = job.Status, job.CompletedAt,
-                result.Score, result.Passed, result.ResultJson, Verdict = result.Status }).Take(24).ToArrayAsync(ct);
+        var ids = await recovery.TakeAsync(db, ExecutionJobKinds.Legacy, 64, ct);
+        foreach (var id in ids) resultDelivery.Signal(id);
+    }
 
-        if (deliveries.Length > 0)
-            logger.LogInformation("[TFQUEUE] DELIVERY_BATCH api={ApiInstance} count={Count} firstJob={FirstJob} lastJob={LastJob}",
-                CodeQueueTrace.ApiInstance, deliveries.Length, deliveries[0].Id, deliveries[^1].Id);
-        await Parallel.ForEachAsync(deliveries,
-            new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (delivery, token) =>
+    internal async Task DeliverSignaledAsync(CancellationToken ct)
+    {
+        try
         {
-            // An admin may have removed a submission, in which case no verdict is needed.
-            var succeeded = delivery.SubmissionId is null;
-            if (!succeeded)
+            await Parallel.ForEachAsync(resultDelivery.ReadAllAsync(ct),
+                new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct }, async (jobId, token) =>
             {
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(cfg.GetValue("ExecutionQueue:DeliveryTimeoutSeconds", 5), 2, 30)));
-                try
-                {
-                    using var request = new HttpRequestMessage(HttpMethod.Post,
-                        $"{url}/api/internal/solutions/submissions/{delivery.SubmissionId:D}/verdict")
-                    {
-                        Content = JsonContent.Create(new
-                        {
-                            verdict = delivery.Verdict,
-                            score = delivery.Score,
-                            message = "Результат проверки восстановлен из execution-api.",
-                            result = SolutionResult(delivery.Verdict, delivery.Score, delivery.Passed, delivery.ResultJson),
-                            onlyIfPending = true
-                        }, options: JsonOptions)
-                    };
-                    request.Headers.TryAddWithoutValidation(CodeQueueTrace.JobHeader, delivery.Id.ToString("D"));
-                    request.Headers.TryAddWithoutValidation(CodeQueueTrace.WorkerHeader, $"reconciliation/{CodeQueueTrace.ApiInstance}");
-                    AddInternalKey(request);
-                    var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                    using var response = await httpClients.CreateClient().SendAsync(request, deadline.Token);
-                    succeeded = response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound;
-                    if (succeeded)
-                        logger.LogInformation("[TFQUEUE] DELIVERY_ACK api={ApiInstance} job={JobId} submission={SubmissionId} verdict={Verdict} httpStatus={HttpStatus} elapsedMs={ElapsedMs:F1} missingSubmission={MissingSubmission}",
-                            CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, delivery.Verdict, (int)response.StatusCode,
-                            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds, response.StatusCode == HttpStatusCode.NotFound);
-                    else
-                        logger.LogWarning("[TFQUEUE] DELIVERY_HTTP_ERROR api={ApiInstance} job={JobId} submission={SubmissionId} verdict={Verdict} httpStatus={HttpStatus} elapsedMs={ElapsedMs:F1}",
-                            CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, delivery.Verdict, (int)response.StatusCode,
-                            System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-                }
+                try { await DeliverResultAsync(jobId, token); }
                 catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
-                    logger.LogWarning("[TFQUEUE] DELIVERY_EXCEPTION api={ApiInstance} job={JobId} submission={SubmissionId} errorType={ErrorType}",
-                        CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, ex.GetType().Name);
+                    logger.LogWarning("[TFQUEUE] DELIVERY_EXCEPTION api={ApiInstance} job={JobId} errorType={ErrorType}",
+                        CodeQueueTrace.ApiInstance, jobId, ex.GetType().Name);
                 }
-            }
+                finally { resultDelivery.Complete(jobId); }
+            });
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
 
-            if (!succeeded) return;
-            using var deliveredScope = scopes.CreateScope();
-            var deliveredDb = deliveredScope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
-            var count = await deliveredDb.ExecutionJobs
-                .Where(x => x.Id == delivery.Id && x.Status == delivery.JobStatus && x.CompletedAt == delivery.CompletedAt)
-                .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.Status, "delivered"), token);
-            if (count > 0)
-                logger.LogInformation("[TFQUEUE] DELIVERY_FINALIZED api={ApiInstance} job={JobId} submission={SubmissionId} verdict={Verdict}",
-                    CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, delivery.Verdict);
+    internal async Task DeliverResultAsync(Guid jobId, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(cfg.GetValue("ExecutionQueue:DeliveryTimeoutSeconds", 10), 2, 30)));
+        ct = deadline.Token;
+        // Claim before reading the result, so a delayed snapshot cannot repeat a
+        // delivery already acknowledged by another API replica. No DB transaction
+        // or row lock is held while the Solutions request runs.
+        await using var claim = await deliveryLease.TryAcquireAsync(jobId, ct);
+        if (claim is null) return;
+        using var scope = scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
+        var delivery = await (
+            from job in db.ExecutionJobs.AsNoTracking()
+            join result in db.ExecutionResults.AsNoTracking() on job.Id equals result.JobId
+            where job.Id == jobId && job.Kind == ExecutionJobKinds.Legacy && job.Status != "delivered" && job.CompletedAt != null
+            select new { job.Id, job.SubmissionId, JobStatus = job.Status, job.CompletedAt,
+                result.Score, result.Passed, result.ResultJson, Verdict = result.Status }).SingleOrDefaultAsync(ct);
+        if (delivery is null) return;
+
+        // A missing submission can be acknowledged by the versioned handler,
+        // but an old replica's unknown-route 404 must remain durable for retry.
+        var succeeded = delivery.SubmissionId is null;
+        if (!succeeded)
+        {
+            var url = (cfg["Services:SolutionsApi"] ?? cfg["ServiceUrls:SolutionsApi"] ?? "http://solutions-api:8080").TrimEnd('/');
+            using var request = new HttpRequestMessage(HttpMethod.Post,
+                $"{url}/api/internal/solutions/submissions/{delivery.SubmissionId:D}/code-verdict/v2")
+            {
+                Content = JsonContent.Create(new
+                {
+                    verdict = delivery.Verdict,
+                    score = delivery.Score,
+                    message = "Результат проверки получен из execution-api.",
+                    result = SolutionResult(delivery.Verdict, delivery.Score, delivery.Passed, delivery.ResultJson),
+                    onlyIfPending = true
+                }, options: JsonOptions)
+            };
+            request.Headers.TryAddWithoutValidation(CodeQueueTrace.JobHeader, delivery.Id.ToString("D"));
+            request.Headers.TryAddWithoutValidation(CodeQueueTrace.WorkerHeader, $"reconciliation/{CodeQueueTrace.ApiInstance}");
+            AddInternalKey(request);
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            using var response = await httpClients.CreateClient().SendAsync(request, deadline.Token);
+            succeeded = await CodeVerdictDeliveryProtocol.IsAcknowledgedAsync(response, delivery.SubmissionId!.Value, ct);
+            if (succeeded)
+                logger.LogInformation("[TFQUEUE] DELIVERY_ACK api={ApiInstance} job={JobId} submission={SubmissionId} verdict={Verdict} httpStatus={HttpStatus} elapsedMs={ElapsedMs:F1} missingSubmission={MissingSubmission}",
+                    CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, delivery.Verdict, (int)response.StatusCode,
+                    System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds, response.StatusCode == HttpStatusCode.NotFound);
             else
-                logger.LogWarning("[TFQUEUE] DELIVERY_STATUS_CHANGED api={ApiInstance} job={JobId} submission={SubmissionId} expectedStatus={ExpectedStatus}",
-                    CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, delivery.JobStatus);
-        });
+                logger.LogWarning("[TFQUEUE] DELIVERY_HTTP_ERROR api={ApiInstance} job={JobId} submission={SubmissionId} verdict={Verdict} httpStatus={HttpStatus} elapsedMs={ElapsedMs:F1}",
+                    CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, delivery.Verdict, (int)response.StatusCode,
+                    System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        }
+        if (!succeeded) return;
+        var count = await db.ExecutionJobs
+            .Where(x => x.Id == delivery.Id && x.Status == delivery.JobStatus && x.CompletedAt == delivery.CompletedAt)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.Status, "delivered"), ct);
+        if (count > 0)
+            logger.LogInformation("[TFQUEUE] DELIVERY_FINALIZED api={ApiInstance} job={JobId} submission={SubmissionId} verdict={Verdict}",
+                CodeQueueTrace.ApiInstance, delivery.Id, delivery.SubmissionId, delivery.Verdict);
     }
 
     private async Task SnapshotAsync(CancellationToken ct)
@@ -305,26 +308,6 @@ internal sealed class LegacyExecutionQueueMaintenance(
             logger.LogInformation("[TFQUEUE] SNAPSHOT api={ApiInstance} queued={Queued} running={Running} oldestQueuedSec={OldestQueuedSeconds} oldestRunningSec={OldestRunningSeconds} staleRunning={StaleRunning} pendingDelivery={PendingDelivery} attemptBreakdown={AttemptBreakdown} samples={Samples}",
                 CodeQueueTrace.ApiInstance, queuedCount, runningCount, oldestQueuedSeconds, oldestRunningSeconds,
                 staleHeartbeats, pendingDeliveries, breakdown, samples);
-    }
-
-    private async Task<bool> ReconciliationAvailableAsync(string baseUrl, CancellationToken ct)
-    {
-        try
-        {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(TimeSpan.FromSeconds(3));
-            using var request = new HttpRequestMessage(HttpMethod.Get,
-                $"{baseUrl}/api/internal/solutions/code-verdict-reconciliation/ready");
-            AddInternalKey(request);
-            using var response = await httpClients.CreateClient().SendAsync(request, deadline.Token);
-            return response.IsSuccessStatusCode;
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex)
-        {
-            logger.LogDebug("Code verdict reconciliation unavailable: {Error}.", ex.GetType().Name);
-            return false;
-        }
     }
 
     private void AddInternalKey(HttpRequestMessage request)

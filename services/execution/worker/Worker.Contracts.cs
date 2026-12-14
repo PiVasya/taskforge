@@ -10,7 +10,7 @@ namespace TaskForge.Execution.Worker;
 public sealed partial class Worker
 {
     private sealed record ClaimResponse(ExecutionJobDto? Job);
-    private sealed record ExecutionJobDto(Guid Id, Guid SubmissionId, Guid? AssignmentId, Guid? UserId, string? Language, string? Code, string? Input, string? TestsJson, string? CodeForbiddenCallsJson, string? CodeRequiredCallsJson, int? TimeLimitMs, int? MemoryLimitMb, int AttemptCount, string Status, Guid LeaseToken, int LeaseSeconds)
+    internal sealed record ExecutionJobDto(Guid Id, Guid SubmissionId, Guid? AssignmentId, Guid? UserId, string? Language, string? Code, string? Input, string? TestsJson, string? CodeForbiddenCallsJson, string? CodeRequiredCallsJson, int? TimeLimitMs, int? MemoryLimitMb, int AttemptCount, string Status, Guid LeaseToken, int LeaseSeconds)
     {
         [JsonIgnore] public ExecutionLeaseBudget Budget { get; set; } = new();
     }

@@ -29,23 +29,25 @@ internal static partial class AssignmentApiEndpoints
     {
         app.MapGet("/api/internal/code-assignments/{assignmentId:guid}/solution-contract/{userId:guid}", async (Guid assignmentId, Guid userId, TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct) =>
         {
-            var assignment = await db.Assignments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == assignmentId, ct);
-            if (assignment == null)
+            var definition = await (from item in db.Assignments.AsNoTracking()
+                join typed in db.CodeAssignmentSpecs.AsNoTracking() on item.Id equals typed.AssignmentId into specs
+                from typed in specs.DefaultIfEmpty()
+                where item.Id == assignmentId
+                select new { Assignment = item, Spec = typed }).SingleOrDefaultAsync(ct);
+            if (definition == null)
                 return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Задание не найдено.", code = "ASSIGNMENT_NOT_FOUND" });
+            var assignment = definition.Assignment;
 
             var normalizedType = AssignmentTypedReadService.NormalizeStoredType(assignment);
             if (!string.Equals(normalizedType, "code-test", StringComparison.Ordinal))
                 return Microsoft.AspNetCore.Http.Results.Conflict(new { message = "Задание не является code-test.", code = "ASSIGNMENT_TYPE_MISMATCH", actualType = normalizedType, expectedType = "code-test" });
 
-            var codeSpec = await db.CodeAssignmentSpecs.AsNoTracking().SingleOrDefaultAsync(x => x.AssignmentId == assignmentId, ct);
+            var codeSpec = definition.Spec;
             if (codeSpec is null)
                 throw new InvalidOperationException($"DATA_INTEGRITY_ERROR: assignment {assignment.Id:D} (code-test) is missing its typed spec.");
 
-            var courseAccess = await LoadCourseAccessAsync(assignment.CourseId, userId, clients, cfg, ct);
-            var evaluation = assignment.IsVisible && courseAccess?.CanView == true
-                ? await CourseMapProgressionService.LoadEvaluationAsync(assignment.CourseId, userId, db, clients, cfg, ct)
-                : null;
-            var canView = assignment.IsVisible && evaluation?.VisibleAssignmentIds.Contains(assignment.Id) == true;
+            var access = await AssignmentSubmissionAccessService.LoadAsync(assignment, userId, db, clients, cfg, ct);
+            var canView = access.CanView;
 
             return Microsoft.AspNetCore.Http.Results.Ok(new
             {
@@ -55,7 +57,7 @@ internal static partial class AssignmentApiEndpoints
                 canView,
                 canSubmit = canView,
                 assignment.IsVisible,
-                canEdit = courseAccess?.CanEdit == true,
+                canEdit = access.CanEdit,
                 spec = new
                 {
                     id = assignment.Id,
@@ -73,15 +75,20 @@ internal static partial class AssignmentApiEndpoints
 
         app.MapGet("/api/internal/sql-assignments/{assignmentId:guid}/solution-contract/{userId:guid}", async (Guid assignmentId, Guid userId, Guid engineProfileId, TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct) =>
         {
-            var assignment = await db.Assignments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == assignmentId, ct);
-            if (assignment == null)
+            var definition = await (from item in db.Assignments.AsNoTracking()
+                join typed in db.SqlAssignmentSpecs.AsNoTracking() on item.Id equals typed.AssignmentId into specs
+                from typed in specs.DefaultIfEmpty()
+                where item.Id == assignmentId
+                select new { Assignment = item, Spec = typed }).SingleOrDefaultAsync(ct);
+            if (definition == null)
                 return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Задание не найдено.", code = "ASSIGNMENT_NOT_FOUND" });
+            var assignment = definition.Assignment;
 
             var normalizedType = AssignmentTypedReadService.NormalizeStoredType(assignment);
             if (!string.Equals(normalizedType, "sql-test", StringComparison.Ordinal))
                 return Microsoft.AspNetCore.Http.Results.Conflict(new { message = "Задание не является sql-test.", code = "ASSIGNMENT_TYPE_MISMATCH", actualType = normalizedType, expectedType = "sql-test" });
 
-            var root = await db.SqlAssignmentSpecs.AsNoTracking().FirstOrDefaultAsync(x => x.AssignmentId == assignmentId, ct);
+            var root = definition.Spec;
             if (root?.PublishedVersionId is null)
                 return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "SQL_NOT_PUBLISHED", message = "SQL-задание не опубликовано." });
 
@@ -99,11 +106,8 @@ internal static partial class AssignmentApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "SQL_NOT_VALIDATED" });
             }
 
-            var courseAccess = await LoadCourseAccessAsync(assignment.CourseId, userId, clients, cfg, ct);
-            var evaluation = assignment.IsVisible && courseAccess?.CanView == true
-                ? await CourseMapProgressionService.LoadEvaluationAsync(assignment.CourseId, userId, db, clients, cfg, ct)
-                : null;
-            var canView = assignment.IsVisible && evaluation?.VisibleAssignmentIds.Contains(assignment.Id) == true;
+            var access = await AssignmentSubmissionAccessService.LoadAsync(assignment, userId, db, clients, cfg, ct);
+            var canView = access.CanView;
 
             return Microsoft.AspNetCore.Http.Results.Ok(new
             {
@@ -113,7 +117,7 @@ internal static partial class AssignmentApiEndpoints
                 canView,
                 canSubmit = canView,
                 assignment.IsVisible,
-                canEdit = courseAccess?.CanEdit == true,
+                canEdit = access.CanEdit,
                 spec = new { id = assignment.Id, type = normalizedType, sql = payload }
             });
         });

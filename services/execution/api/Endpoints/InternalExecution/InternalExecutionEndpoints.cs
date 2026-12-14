@@ -117,7 +117,7 @@ internal static partial class ExecutionApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "EXECUTION_ATTEMPT_EXPIRED" });
         });
 
-        app.MapPost("/api/internal/execution/jobs/{jobId:guid}/complete", async (Guid jobId, CompleteExecutionJobRequest request, ExecutionDbContext db, HttpContext http, ILoggerFactory logs, CancellationToken ct) =>
+        app.MapPost("/api/internal/execution/jobs/{jobId:guid}/complete", async (Guid jobId, CompleteExecutionJobRequest request, ExecutionDbContext db, HttpContext http, ILoggerFactory logs, CodeResultDeliverySignal resultDelivery, CancellationToken ct) =>
         {
             var worker = CodeQueueTrace.FromRequest(http);
             var logger = logs.CreateLogger("TaskForge.CodeQueue");
@@ -141,6 +141,7 @@ internal static partial class ExecutionApiEndpoints
             // serializes it with watchdog expiry and result creation.
             if (replay)
             {
+                resultDelivery.Signal(job.Id);
                 logger.LogInformation("[TFQUEUE] COMPLETE_REPLAY api={ApiInstance} worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} status={Status}",
                     CodeQueueTrace.ApiInstance, worker, job.Id, job.SubmissionId, request.AttemptCount, job.Status);
                 return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, id = job.Id, status = job.Status });
@@ -170,6 +171,7 @@ internal static partial class ExecutionApiEndpoints
 
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
+            resultDelivery.Signal(job.Id);
             logger.LogInformation("[TFQUEUE] COMPLETED api={ApiInstance} worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} verdict={Verdict} score={Score} durationMs={DurationMs} elapsedSeconds={ElapsedSeconds}",
                 CodeQueueTrace.ApiInstance, worker, job.Id, job.SubmissionId, job.AttemptCount,
                 job.Status, result.Score, result.DurationMs, CodeQueueTrace.AgeSeconds(job.CompletedAt.Value, job.CreatedAt));

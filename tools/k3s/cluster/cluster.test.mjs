@@ -8,7 +8,7 @@ import {DATABASE_SERVICES} from '../manifest.mjs';
 import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX} from '../local/generate.mjs';
 
 const images=Object.fromEntries(localImageNames('all-api').map(name=>[name,`${LOCAL_IMAGE_PREFIX}/${name}:${'a'.repeat(40)}`]));
-function config(){return {schemaVersion:1,clusterId:'11111111-2222-3333-4444-555555555555',clusterName:'taskforge',namespace:'taskforge-v2',dbNamespace:'taskforge-v2-db',releaseId:'r-test',clusterDomain:'cluster.local',
+function config(){return {schemaVersion:1,clusterId:'11111111-2222-3333-4444-555555555555',clusterName:'taskforge',namespace:'taskforge-v2',dbNamespace:'taskforge-v2-db',releaseId:'r-test',clusterDomain:'cluster.local',k3sVersion:'v1.37.2+k3s1',
  publicUrl:'https://stage.taskforge.example',minecraftEnabled:true,storageNode:'node-a',apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
  sqlImages:{postgres:`postgres@sha256:${'b'.repeat(64)}`,mysql:`mysql@sha256:${'c'.repeat(64)}`},
  nodes:[{name:'node-a',roles:{server:true,fullApi:true,compute:true,database:true}},
@@ -50,6 +50,20 @@ test('compute-only nodes join the same queues and headless pool; slot ownership 
  }
  assert.equal(all(m).filter(o=>o.kind==='Namespace').length,1);
  assert.ok(all(m).every(o=>!o.metadata.namespace||['taskforge-v2','taskforge-v2-db'].includes(o.metadata.namespace)));
+});
+test('replicated APIs and runtimes prefer the same node while retaining remote failover',()=>{
+ const m=buildClusterManifests(config(),images);
+ const services=all(m).filter(o=>o.kind==='Service');
+ for(const name of [...DATABASE_SERVICES.map(s=>s.name),'front','local-gateway','code-analyzer','cpp-runner']){
+  const service=services.find(s=>s.metadata.name===name);
+  assert.ok(service,name);
+  assert.equal(service.spec.trafficDistribution,'PreferSameNode',name);
+  assert.notEqual(service.spec.internalTrafficPolicy,'Local',name);
+  assert.ok(!service.spec.selector['taskforge.io/node'],name);
+ }
+ for(const service of services.filter(s=>s.spec.clusterIP==='None' || ['redis','rabbitmq','sql-mysql','sql-postgres'].includes(s.metadata.name)))
+  assert.equal(service.spec.trafficDistribution,undefined,service.metadata.name);
+ assert.throws(()=>buildClusterManifests({...config(),k3sVersion:'v1.34.0+k3s1'},images),/K3s v1.35/);
 });
 test('node agents have one physical owner and can mutate only that nodes compute inventory',()=>{
  const c=config(),m=buildClusterManifests(c,images);

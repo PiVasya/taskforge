@@ -25,6 +25,11 @@ export function workloadName(name,node){
 }
 export function validateClusterOptions(c,images){
  assert(c && c.schemaVersion===1 && !('sites' in c),'Expected single-cluster schemaVersion 1 (no per-site clusters)');
+ if(c.k3sVersion!==undefined){
+  const version=/^v(\d+)\.(\d+)\.\d+\+k3s\d+$/.exec(c.k3sVersion);
+  assert(version && (Number(version[1])>1 || Number(version[1])===1 && Number(version[2])>=35),
+   'Same-node Service preference requires K3s v1.35 or later');
+ }
  assert(c.minecraftEnabled===undefined||typeof c.minecraftEnabled==='boolean','minecraftEnabled must be a boolean');
  assert(dns(c.clusterName),'clusterName must be a DNS label');
  assert(typeof c.clusterId==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(c.clusterId),'clusterId must be a UUID');
@@ -175,6 +180,15 @@ export function buildClusterManifests(config,imageMap){
   const item=clone(obj);pin(podOf(item),config.storageNode);return [item];
  });
  files.web=files.web.map(obj=>obj.kind==='Deployment'?asDaemonSet(obj):obj);
+ // APIs exist on every full-API node. Avoid routing a local hop through another
+ // country, but retain healthy remote endpoints on rollout/node loss and for
+ // compute-only nodes. Headless runner pools keep explicit reservation routing.
+ for(const service of [...files.apps,...files.web]){
+  if(service.kind==='Service' && service.spec.clusterIP!=='None' &&
+    (apiNames.has(service.metadata.name) || computeNames.has(service.metadata.name) ||
+     ['front','local-gateway'].includes(service.metadata.name)))
+   service.spec.trafficDistribution='PreferSameNode';
+ }
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');

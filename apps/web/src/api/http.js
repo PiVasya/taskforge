@@ -85,6 +85,9 @@ function trackApiTelemetry(config = {}, statusCode, error) {
     const method = String(config.method || 'GET').toUpperCase();
     const normalizedStatus = Number(statusCode || 0) || null;
     const isError = normalizedStatus != null && normalizedStatus >= 400;
+    // A successful bounded result wait measures execution, not a slow API.
+    // Errors still use the normal diagnostic path.
+    if (!error && config.__longPoll === true) return;
     if (!isError && durationMs < API_TELEMETRY_SLOW_MS) return;
     const action = isError ? 'api-error' : 'api-slow';
     const signature = `${method}|${path}|${action}|${normalizedStatus || 0}`;

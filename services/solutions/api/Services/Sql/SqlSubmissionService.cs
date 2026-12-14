@@ -1,10 +1,12 @@
 using System.Security.Cryptography;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Sql;
 using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Domain;
+using TaskForge.Solutions.Api.Services.Results;
 using static TaskForge.Solutions.Api.Services.Common.SolutionsApiCommonService;
 using static TaskForge.Solutions.Api.Services.Results.SolutionsApiResultsService;
 
@@ -41,27 +43,64 @@ internal static class SqlSubmissionService
         return contract;
     }
 
-    internal static async Task Dispatch(SolutionsDbContext db, SolutionSubmission sub, IHttpClientFactory factory,
-        IConfiguration cfg, CancellationToken ct)
+    internal static async Task<SolutionSubmission> Dispatch(SolutionsDbContext db, SolutionSubmission sub, IHttpClientFactory factory,
+        IConfiguration cfg, CancellationToken ct, SqlJobPayload? admittedPayload = null)
     {
-        Console.WriteLine("[SQL] DISPATCH START");
-        if (sub.Status != "Preparing" || sub.SqlSpecVersionId is null || sub.SqlEngineProfileId is null) return;
-        var payload = await SqlHttp.Send<SqlJobPayload>(factory, cfg, HttpMethod.Get,
+        if (sub.Status != "Preparing" || sub.SqlSpecVersionId is null || sub.SqlEngineProfileId is null) return sub;
+        // The admission contract already contains this exact immutable payload.
+        // Only crash recovery needs to fetch it again from the definition owner.
+        var payload = admittedPayload ?? await SqlHttp.Send<SqlJobPayload>(factory, cfg, HttpMethod.Get,
             $"{TasksUrl(cfg)}/api/internal/sql/specs/{sub.SqlSpecVersionId}/targets/{sub.SqlEngineProfileId}", null, ct)
             ?? throw new InvalidOperationException("Pinned SQL spec is unavailable.");
-        if (payload.AssignmentId != sub.AssignmentId || payload.Profile.Fingerprint != sub.ExecutionTarget || payload.ReferenceSql is not null)
-            throw new InvalidOperationException("Pinned SQL submission binding changed.");
+        ValidatePinnedPayload(sub, payload);
         payload.Source = sub.Code;
+        var enqueueStarted = Stopwatch.GetTimestamp();
         var job = await SqlHttp.Send<SqlJobView>(factory, cfg, HttpMethod.Post,
             $"{ExecutionUrl(cfg)}/api/internal/execution/sql-jobs",
             new SqlCreateJob("sql-check", $"sql:check:{sub.Id:N}", sub.Id, sub.UserId, payload), ct)
             ?? throw new InvalidOperationException("No durable job receipt.");
-        Console.WriteLine("[SQL] DISPATCH JOB");
+        TaskForgeLatency.Record("pipeline", "sql.job-receipt", enqueueStarted, operation: job.Id.ToString("N"));
         // A very fast completion can arrive before this update. Never downgrade it to Queued.
         var charged = WasCharged(sub.ResultJson);
         var pending = SqlWire.Serialize(new { verdict = "Queued", pending = true, executionJobId = job.Id, energyCharged = charged });
-        await db.Submissions.Where(x => x.Id == sub.Id && x.Status == "Preparing")
+        var updated = await db.Submissions.Where(x => x.Id == sub.Id && x.Status == "Preparing")
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "Queued").SetProperty(x => x.ResultJson, pending), ct);
+        if (updated == 0)
+            return await db.Submissions.AsNoTracking().SingleAsync(x => x.Id == sub.Id, ct);
+        // A durable enqueue receipt is sufficient. Do not reread the same row
+        // on every successful admission; the result endpoint observes completion.
+        sub.Status = "Queued";
+        sub.ResultJson = pending;
+        return sub;
+    }
+
+    internal static void ValidatePinnedPayload(SolutionSubmission sub, SqlJobPayload payload)
+    {
+        if (payload.ContractVersion != SqlWire.Version || payload.AssignmentId != sub.AssignmentId
+            || payload.SpecVersionId != sub.SqlSpecVersionId || payload.Profile is null
+            || payload.Profile.Id != sub.SqlEngineProfileId || payload.Profile.Fingerprint != sub.ExecutionTarget
+            || payload.ReferenceSql is not null)
+            throw new InvalidOperationException("Pinned SQL submission binding changed.");
+    }
+
+    internal static async Task<SolutionSubmission?> ReadResult(SolutionsDbContext db, Guid id, Guid userId,
+        int waitMilliseconds, SubmissionCompletionSignal notifications, CancellationToken ct)
+    {
+        var budget = TimeSpan.FromMilliseconds(Math.Clamp(waitMilliseconds, 0, 20_000));
+        var started = Stopwatch.GetTimestamp();
+        // Subscribe first: completion between SELECT and wait must not cost a poll interval.
+        using var observation = notifications.Observe(id);
+        while (true)
+        {
+            var row = await db.Submissions.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Id == id && x.SqlSpecVersionId != null, ct);
+            // A foreign/missing receipt never waits and never discloses a verdict.
+            if (row is null || row.UserId != userId || !IsPendingVerdict(row.Status)) return row;
+            var remaining = budget - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) return row;
+            await TaskForgeLatency.MeasureAsync("wait", "sql.result", () => observation.WaitAsync(
+                remaining < notifications.RecoveryInterval ? remaining : notifications.RecoveryInterval, ct));
+        }
     }
 
     internal static bool WasCharged(string? json)
@@ -136,6 +175,7 @@ internal sealed class SqlSubmissionDispatcher(IServiceScopeFactory scopes, ILogg
                                 await SqlSubmissionService.Finish(scopedDb, locked, cfg, "JudgeUnavailable",
                                     SqlWire.Element(new { error = new { code = "SQL_QUEUE_UNAVAILABLE", message = "SQL execution is temporarily unavailable. No grade was awarded." } }), stoppingToken);
                             await tx.CommitAsync(stoppingToken);
+                            scope.ServiceProvider.GetRequiredService<SubmissionCompletionSignal>().Publish(id);
                         }
                     }
                 });

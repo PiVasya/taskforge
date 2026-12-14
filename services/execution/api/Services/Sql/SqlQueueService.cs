@@ -62,8 +62,8 @@ internal static class SqlQueueService
     }
 }
 
-internal sealed class SqlRecoveryService(IServiceScopeFactory scopes, IHttpClientFactory clients,
-    IConfiguration cfg, ComputeDispatchSignal dispatch, ILogger<SqlRecoveryService> logger) : BackgroundService
+internal sealed class SqlRecoveryService(IServiceScopeFactory scopes, ComputeDispatchSignal dispatch,
+    SqlResultDeliverySignal deliverySignal, ILogger<SqlRecoveryService> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -81,7 +81,10 @@ internal sealed class SqlRecoveryService(IServiceScopeFactory scopes, IHttpClien
                 foreach (var job in expired)
                 {
                     if (job.AttemptCount >= 3 || job.CreatedAt < now.AddMinutes(-15))
+                    {
                         await SqlQueueService.Fail(db, job.Id, "SQL_JOB_EXPIRED", stoppingToken);
+                        deliverySignal.Signal(job.Id);
+                    }
                     else
                     {
                         await db.ExecutionJobs.Where(x => x.Id == job.Id && x.Status == "running" && x.LeaseExpiresAt < now)
@@ -91,30 +94,6 @@ internal sealed class SqlRecoveryService(IServiceScopeFactory scopes, IHttpClien
                         dispatch.Signal();
                     }
                 }
-                var deliveries = await (from job in db.ExecutionJobs.AsNoTracking()
-                    join result in db.ExecutionResults.AsNoTracking() on job.Id equals result.JobId
-                    where job.Kind == "sql-check" && job.Status != "delivered" && job.CompletedAt != null
-                    orderby job.CompletedAt select new { job, result }).Take(16).ToListAsync(stoppingToken);
-                await Parallel.ForEachAsync(deliveries, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = stoppingToken }, async (delivery, _) =>
-                {
-                    using var deliveryScope = scopes.CreateScope();
-                    var deliveryDb = deliveryScope.ServiceProvider.GetRequiredService<ExecutionDbContext>();
-                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-                    deadline.CancelAfter(TimeSpan.FromSeconds(3));
-                    try
-                    {
-                        var payload = JsonSerializer.Deserialize<SqlJobPayload>(delivery.job.PayloadJson!, SqlWire.Json)!;
-                        var body = new { jobId = delivery.job.Id, specVersionId = payload.SpecVersionId, engineProfileId = payload.Profile.Id,
-                            verdict = delivery.result.Status, passed = delivery.result.Passed, score = delivery.result.Score,
-                            result = delivery.result.ResultJson is null ? (JsonElement?)null : JsonDocument.Parse(delivery.result.ResultJson).RootElement.Clone() };
-                        await SqlHttp.Send<JsonElement>(clients, cfg, HttpMethod.Post,
-                            SqlHttp.Url(cfg, "SolutionsApi", "http://solutions-api:8080") + $"/api/internal/solutions/submissions/{delivery.job.SubmissionId:D}/sql-verdict", body, deadline.Token);
-                        await deliveryDb.ExecutionJobs.Where(x => x.Id == delivery.job.Id && x.Status != "delivered")
-                            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Status, "delivered"), stoppingToken);
-                    }
-                    catch (HttpRequestException) { }
-                    catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested) { }
-                });
                 if (now - lastGc > TimeSpan.FromHours(1))
                 {
                     var cutoff = now.AddDays(-14);

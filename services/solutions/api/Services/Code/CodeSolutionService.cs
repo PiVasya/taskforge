@@ -17,6 +17,25 @@ namespace TaskForge.Solutions.Api.Services.Code;
 
 internal static class CodeSolutionService
 {
+    internal static async Task<SolutionSubmission?> ReadResultAsync(SolutionsDbContext db, Guid id, Guid userId,
+        int waitMilliseconds, SubmissionCompletionSignal notifications, CancellationToken ct)
+    {
+        var budget = TimeSpan.FromMilliseconds(Math.Clamp(waitMilliseconds, 0, 20_000));
+        var started = Stopwatch.GetTimestamp();
+        using var observation = notifications.Observe(id);
+        while (true)
+        {
+            var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(
+                x => x.Id == id && x.AssignmentId != Guid.Empty && x.SqlSpecVersionId == null, ct);
+            // Authorization remains in the endpoint; foreign rows never wait.
+            if (row is null || row.UserId != userId || !IsPendingVerdict(row.Status)) return row;
+            var remaining = budget - Stopwatch.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero) return row;
+            await TaskForgeLatency.MeasureAsync("wait", "code.result", () => observation.WaitAsync(
+                remaining < notifications.RecoveryInterval ? remaining : notifications.RecoveryInterval, ct));
+        }
+    }
+
     internal static async Task<IResult> SubmitAsync(
         Guid assignmentId,
         SubmitRequest request,
@@ -62,19 +81,15 @@ internal static class CodeSolutionService
             Score = 0,
             ResultJson = JsonSerializer.Serialize(new { verdict = "Preparing", message = "Решение принято и готовится к проверке." }, JsonOptions())
         };
-        db.Submissions.Add(sub);
-        await db.SaveChangesAsync(ct);
-        queueLogger.LogInformation("[TFQUEUE] SUBMISSION_CREATED submission={SubmissionId} assignment={AssignmentId} language={Language} status={Status} createdAt={CreatedAt:O}",
-            sub.Id, assignmentId, language, sub.Status, sub.CreatedAt);
-
-        TaskForgeDebugTrace.Map("SUBMISSION_CREATED",
-            ("submission", sub.Id),
-            ("user", userId.Value),
-            ("assignment", assignmentId),
-            ("language", language),
-            ("codeHash", TaskForgeDebugTrace.Fingerprint(code)),
-            ("codeLength", code.Length),
-            ("status", sub.Status));
+        void RecordCreated()
+        {
+            queueLogger.LogInformation("[TFQUEUE] SUBMISSION_CREATED submission={SubmissionId} assignment={AssignmentId} language={Language} status={Status} createdAt={CreatedAt:O}",
+                sub.Id, assignmentId, language, sub.Status, sub.CreatedAt);
+            TaskForgeDebugTrace.Map("SUBMISSION_CREATED",
+                ("submission", sub.Id), ("user", userId.Value), ("assignment", assignmentId),
+                ("language", language), ("codeHash", TaskForgeDebugTrace.Fingerprint(code)),
+                ("codeLength", code.Length), ("status", sub.Status));
+        }
 
         if (!IsAllowedLanguage(language, spec))
         {
@@ -86,7 +101,9 @@ internal static class CodeSolutionService
                 null,
                 CloneJson(JsonSerializer.Serialize(new { language, allowedLanguages = EffectiveAllowedLanguages(spec) }, JsonOptions())),
                 false));
+            db.Submissions.Add(sub);
             await db.SaveChangesAsync(ct);
+            RecordCreated();
             return Microsoft.AspNetCore.Http.Results.Ok(ToSubmitDto(sub, canRevealHidden));
         }
 
@@ -99,31 +116,29 @@ internal static class CodeSolutionService
                 "NoTestsConfigured", 0, false, false,
                 "Для задания не настроены тесты, поэтому решение не может быть зачтено автоматически.",
                 null, null, false));
+            db.Submissions.Add(sub);
             await db.SaveChangesAsync(ct);
+            RecordCreated();
             return Microsoft.AspNetCore.Http.Results.Ok(ToSubmitDto(sub, canRevealHidden));
         }
 
         var taskPolicy = QuotaPolicy(cfg, "tasks");
-        if (!unlimitedTaskEnergy)
+        // The attempt, its outbox event and its quota debit become visible in one
+        // commit. A rejected quota never creates a ghost Preparing attempt, and
+        // admission no longer commits the submission and quota separately.
+        await using (var admission = await db.Database.BeginTransactionAsync(ct))
         {
-            var quotaResult = await ConsumeQuotaAsync(db, userId.Value, "tasks", taskPolicy.Capacity, taskPolicy.Interval, 1, ct);
-            WriteQuotaHeaders(http.Response, quotaResult.quota);
-            if (!quotaResult.consumed)
+            if (!unlimitedTaskEnergy)
             {
-                // A relay can observe the initial Preparing event before the
-                // quota check. Atomically replace that event with a deletion
-                // event, or the Tasks journal could keep a ghost attempt.
-                await using var cleanup = await db.Database.BeginTransactionAsync(ct);
-                await db.AdminSolutionFeedEvents
-                    .Where(x => (x.Kind == "code" || x.Kind == "sql") && x.ItemId == sub.Id)
-                    .ExecuteDeleteAsync(ct);
-                db.Submissions.Remove(sub);
-                db.AdminSolutionFeedEvents.Add(OwnershipDeletionEvents.ForSubmission(sub));
-                await db.SaveChangesAsync(ct);
-                await cleanup.CommitAsync(ct);
-                return QuotaExceeded(quotaResult.quota);
+                var quotaResult = await StageQuotaDebitAsync(db, userId.Value, "tasks", taskPolicy.Capacity, taskPolicy.Interval, 1, ct);
+                WriteQuotaHeaders(http.Response, quotaResult.quota);
+                if (!quotaResult.consumed) return QuotaExceeded(quotaResult.quota);
             }
+            db.Submissions.Add(sub);
+            await db.SaveChangesAsync(ct);
+            await admission.CommitAsync(ct);
         }
+        RecordCreated();
 
         var enqueueStarted = Stopwatch.GetTimestamp();
         queueLogger.LogInformation("[TFQUEUE] ENQUEUE_START submission={SubmissionId} assignment={AssignmentId} language={Language} testCount={TestCount}",
@@ -200,7 +215,8 @@ internal static class CodeSolutionService
         db.Entry(sub).State = EntityState.Detached;
 
         var waitStarted = Stopwatch.GetTimestamp();
-        var final = await WaitForTerminalSubmissionAsync(db, sub.Id, cfg, ct);
+        var final = await WaitForTerminalSubmissionAsync(db, sub.Id, cfg,
+            http.RequestServices.GetRequiredService<SubmissionCompletionSignal>(), ct);
         var returned = final ?? await db.Submissions.AsNoTracking().SingleAsync(x => x.Id == sub.Id, ct);
         queueLogger.LogInformation("[TFQUEUE] SUBMISSION_RETURN submission={SubmissionId} job={JobId} status={Status} score={Score} terminal={Terminal} waitedMs={WaitedMs:F1} ageSec={AgeSec}",
             sub.Id, enqueue.JobId, returned.Status, returned.Score, IsTerminalVerdict(returned.Status),

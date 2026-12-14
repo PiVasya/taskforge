@@ -1,6 +1,7 @@
 import { solutionExecutionFailure } from '../../utils/executionOutcome';
 import React from 'react';
 import { getCodeSubmission } from '../../api/codeSolutions';
+import { waitForResult } from '../../utils/solutionResultWait';
 
 export const ALL_LANGS = [
   { value: 'cpp',        label: 'C++' },
@@ -76,15 +77,8 @@ export function isPendingSolution(value) {
 }
 
 export async function waitForSolutionVerdict(assignmentId, solutionId, options = {}) {
-  const { maxAttempts = 30, onUpdate } = options || {};
-  let latest = null;
-  for (let i = 0; i < maxAttempts; i += 1) {
-    await new Promise(resolve => setTimeout(resolve, i < 4 ? 700 : 1200));
-    latest = await getCodeSubmission(assignmentId, solutionId);
-    onUpdate?.(latest, i + 1);
-    if (!isPendingSolution(latest)) return { solution: latest, timedOut: false };
-  }
-  return { solution: latest, timedOut: true };
+  return waitForResult(waitMs => getCodeSubmission(assignmentId, solutionId, { waitMs }),
+    isPendingSolution, options || {});
 }
 
 export function sameAssignmentId(left, right) {

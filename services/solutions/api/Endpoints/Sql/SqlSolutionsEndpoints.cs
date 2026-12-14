@@ -1,4 +1,5 @@
 using System.Net;
+using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Sql;
@@ -6,6 +7,7 @@ using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Domain;
 using TaskForge.Realtime;
 using TaskForge.Solutions.Api.Services.Sql;
+using TaskForge.Solutions.Api.Services.Results;
 using static TaskForge.Solutions.Api.Services.Access.SolutionsApiAccessService;
 using static TaskForge.Solutions.Api.Services.Common.SolutionsApiCommonService;
 using static TaskForge.Solutions.Api.Services.Mapping.SolutionsApiMappingService;
@@ -21,18 +23,18 @@ internal static partial class SolutionsApiEndpoints
     private static WebApplication MapSqlSolutionsEndpoints(WebApplication app)
     {
         MapSqlSolutionGroup(app.MapGroup("/api/sql-solutions").AddEndpointFilter<SqlSolutionsFilter>());
-        app.MapGet("/api/sql-solutions/{id:guid}", async (Guid id, HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory factory, CancellationToken ct) =>
+        app.MapGet("/api/sql-solutions/{id:guid}", async (Guid id, int? waitMs, HttpContext http, IConfiguration cfg, SolutionsDbContext db, SubmissionCompletionSignal notifications, CancellationToken ct) =>
         {
             var userId = CurrentUserId(http, cfg);
             if (!userId.HasValue) return Unauthorized();
-            var row = await db.Submissions.AsNoTracking().FirstOrDefaultAsync(x => x.Id == id && x.SqlSpecVersionId != null, ct);
+            var row = await SqlSubmissionService.ReadResult(db, id, userId.Value, waitMs ?? 0, notifications, ct);
             if (row is null) return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Решение не найдено.", code = "SOLUTION_NOT_FOUND" });
             if (row.UserId != userId.Value) return Microsoft.AspNetCore.Http.Results.Json(new { message = "Нет доступа к этому решению.", code = "SOLUTION_FORBIDDEN" }, statusCode: 403);
             return Microsoft.AspNetCore.Http.Results.Ok(ToDto(row, IsEditor(http, cfg)));
         });
 
         app.MapPost("/api/internal/solutions/submissions/{submissionId:guid}/sql-verdict", async
-            (Guid submissionId, SqlVerdictInput input, SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
+            (Guid submissionId, SqlVerdictInput input, SolutionsDbContext db, IConfiguration cfg, SubmissionCompletionSignal notifications, CancellationToken ct) =>
         {
             if (input.Verdict is not ("Accepted" or "WrongAnswer" or "RuntimeError" or "TimeLimitExceeded" or "OutputLimitExceeded" or "JudgeUnavailable")
                 || input.Passed != (input.Verdict == "Accepted") || input.Score != (input.Passed ? 100 : 0)
@@ -40,11 +42,14 @@ internal static partial class SolutionsApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "INVALID_SQL_VERDICT" });
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var sub = await db.Submissions.FromSqlInterpolated($"SELECT * FROM \"SolutionSubmissions\" WHERE \"Id\" = {submissionId} FOR UPDATE").SingleOrDefaultAsync(ct);
-            if (sub is null) return Microsoft.AspNetCore.Http.Results.NotFound();
+            // This authenticated endpoint can explicitly acknowledge a deleted
+            // attempt. A generic routing 404 during rollout is not such an ACK.
+            if (sub is null) return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, submissionId, status = "removed" });
             if (sub.SqlSpecVersionId != input.SpecVersionId || sub.SqlEngineProfileId != input.EngineProfileId || input.JobId == Guid.Empty)
                 return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "SQL_BINDING_MISMATCH" });
             await SqlSubmissionService.Finish(db, sub, cfg, input.Verdict, input.Result, ct);
             await tx.CommitAsync(ct);
+            notifications.Publish(submissionId);
 
             return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, submissionId, status = sub.Status });
         });
@@ -59,9 +64,9 @@ internal static partial class SolutionsApiEndpoints
             if (CheckUserRateLimit(http, cfg, "solution-submit") is { } limited) return limited;
             var userId = CurrentUserId(http, cfg);
             if (!userId.HasValue) return Unauthorized();
-            Console.WriteLine("[SQL] RUN RECEIVED");
             ValidateSqlAttempt(request);
-            var contract = await SqlSubmissionService.Contract(factory, cfg, request.AssignmentId, userId.Value, request.EngineProfileId, ct);
+            var contract = await TaskForgeLatency.MeasureAsync("pipeline", "sql.contract", () =>
+                SqlSubmissionService.Contract(factory, cfg, request.AssignmentId, userId.Value, request.EngineProfileId, ct));
             if (!IsEditor(http, cfg) && !contract.CanSubmit) return Microsoft.AspNetCore.Http.Results.NotFound();
             var payload = contract.Spec.Sql!;
             payload.Source = request.Sql;
@@ -91,15 +96,16 @@ internal static partial class SolutionsApiEndpoints
             if (CheckUserRateLimit(http, cfg, "solution-submit") is { } limited) return limited;
             var userId = CurrentUserId(http, cfg);
             if (!userId.HasValue) return Unauthorized();
-            Console.WriteLine("[SQL] CHECK RECEIVED");
             ValidateSqlAttempt(request);
-            var contract = await SqlSubmissionService.Contract(factory, cfg, request.AssignmentId, userId.Value, request.EngineProfileId, ct);
-            if (!IsEditor(http, cfg) && !contract.CanSubmit) return Microsoft.AspNetCore.Http.Results.NotFound();
             var id = SqlSubmissionService.RequestSubmissionId(userId.Value, request.RequestId);
-            Console.WriteLine("[SQL] CHECK SUBMISSION");
+            // A retry reads its existing receipt without rebuilding the course graph.
             var existing = await db.Submissions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
             if (existing is not null) return ExistingSqlSubmission(existing, request, userId.Value);
+            var contract = await TaskForgeLatency.MeasureAsync("pipeline", "sql.contract", () =>
+                SqlSubmissionService.Contract(factory, cfg, request.AssignmentId, userId.Value, request.EngineProfileId, ct));
+            if (!IsEditor(http, cfg) && !contract.CanSubmit) return Microsoft.AspNetCore.Http.Results.NotFound();
             var payload = contract.Spec.Sql!;
+            var admissionStarted = Stopwatch.GetTimestamp();
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var key = BitConverter.ToInt64(userId.Value.ToByteArray(), 0);
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({key})", ct);
@@ -109,7 +115,7 @@ internal static partial class SolutionsApiEndpoints
             if (charged)
             {
                 var policy = QuotaPolicy(cfg, "tasks");
-                var quota = await ConsumeQuotaAsync(db, userId.Value, "tasks", policy.Capacity, policy.Interval, 1, ct);
+                var quota = await StageQuotaDebitAsync(db, userId.Value, "tasks", policy.Capacity, policy.Interval, 1, ct);
                 WriteQuotaHeaders(http.Response, quota.quota);
                 if (!quota.consumed) return QuotaExceeded(quota.quota);
             }
@@ -130,11 +136,13 @@ internal static partial class SolutionsApiEndpoints
             db.Submissions.Add(sub);
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
+            TaskForgeLatency.Record("pipeline", "sql.admission", admissionStarted, operation: sub.Id.ToString("N"));
 
-            try { await SqlSubmissionService.Dispatch(db, sub, factory, cfg, ct); }
+            var response = sub;
+            try { response = await TaskForgeLatency.MeasureAsync("pipeline", "sql.enqueue", () =>
+                SqlSubmissionService.Dispatch(db, sub, factory, cfg, ct, payload)); }
             catch (HttpRequestException) { }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
-            var response = await db.Submissions.AsNoTracking().SingleAsync(x => x.Id == id, ct);
             return Microsoft.AspNetCore.Http.Results.Accepted(value: ToDto(response));
         });
     }

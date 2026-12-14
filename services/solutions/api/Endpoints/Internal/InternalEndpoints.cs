@@ -78,8 +78,11 @@ internal static partial class SolutionsApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, refunded = true, quota, request.Reason });
         });
 
-        app.MapPost("/api/internal/solutions/submissions/{submissionId:guid}/verdict", async (Guid submissionId, SolutionVerdictRequest request, SolutionsDbContext db, HttpContext http, ILoggerFactory logs, CancellationToken ct) =>
+        async Task<IResult> ReceiveCodeVerdict(Guid submissionId, SolutionVerdictRequest request, SolutionsDbContext db, HttpContext http, ILoggerFactory logs, TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal notifications, CancellationToken ct)
         {
+            // v2 identifies a missing submission separately from an old replica
+            // that does not implement this versioned delivery route yet.
+            http.Response.Headers["X-TaskForge-Code-Verdict-Protocol"] = "2";
             var worker = QueueWorkerLabel(http.Request.Headers["X-TaskForge-Execution-Worker"].ToString());
             Guid? jobId = Guid.TryParse(http.Request.Headers["X-TaskForge-Execution-Job"].ToString(), out var parsedJobId)
                 ? parsedJobId : null;
@@ -152,6 +155,7 @@ internal static partial class SolutionsApiEndpoints
 
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
+            notifications.Publish(submissionId);
             queueLogger.LogInformation("[TFQUEUE] VERDICT_COMMITTED submission={SubmissionId} job={JobId} worker={Worker} previous={PreviousVerdict} verdict={Verdict} score={Score} reconciliation={Reconciliation} createdAt={CreatedAt:O}",
                 submissionId, jobId, worker, previous, sub.Status, sub.Score, request.OnlyIfPending, sub.CreatedAt);
             if (sub.UserId.HasValue)
@@ -164,7 +168,9 @@ internal static partial class SolutionsApiEndpoints
                 ("score", sub.Score),
                 ("accepted", string.Equals(sub.Status, "Accepted", StringComparison.OrdinalIgnoreCase)));
             return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, id = sub.Id, status = sub.Status, score = sub.Score, applied = true });
-        });
+        }
+        app.MapPost("/api/internal/solutions/submissions/{submissionId:guid}/verdict", ReceiveCodeVerdict);
+        app.MapPost("/api/internal/solutions/submissions/{submissionId:guid}/code-verdict/v2", ReceiveCodeVerdict);
 
 
         app.MapGet("/api/internal/assignments/{assignmentId:guid}/attempts-summary", async (Guid assignmentId, SolutionsDbContext db, CancellationToken ct) =>

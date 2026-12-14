@@ -88,7 +88,7 @@ internal static partial class ExecutionApiEndpoints
             return updated == 1 ? Microsoft.AspNetCore.Http.Results.Ok(new { renewed = true })
                 : Microsoft.AspNetCore.Http.Results.Conflict(new { code = "SQL_LEASE_LOST" });
         });
-        group.MapPost("/{jobId:guid}/complete", async (Guid jobId, SqlComplete request, ExecutionDbContext db, CancellationToken ct) =>
+        group.MapPost("/{jobId:guid}/complete", async (Guid jobId, SqlComplete request, ExecutionDbContext db, SqlResultDeliverySignal deliverySignal, CancellationToken ct) =>
         {
             if (request.Verdict is not ("Validated" or "ValidationFailed" or "Previewed" or "Accepted" or "WrongAnswer" or "RuntimeError" or "TimeLimitExceeded" or "OutputLimitExceeded" or "JudgeUnavailable")
                 || request.Result.ValueKind != JsonValueKind.Object || request.Result.GetRawText().Length > 3_000_000)
@@ -98,7 +98,13 @@ internal static partial class ExecutionApiEndpoints
             if (job is null || !SqlWire.IsSqlKind(job.Kind)) return Microsoft.AspNetCore.Http.Results.NotFound();
             if (job.LeaseToken != request.LeaseToken || job.ClaimedByWorkerId != request.WorkerId)
                 return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "SQL_LEASE_LOST" });
-            if (SqlWire.IsTerminal(job.Status)) return Microsoft.AspNetCore.Http.Results.Ok(new { completed = true });
+            if (SqlWire.IsTerminal(job.Status))
+            {
+                // The completion acknowledgement may have been lost. Wake delivery
+                // again; the persisted verdict remains authoritative and idempotent.
+                if (job.Kind == "sql-check" && job.Status != "delivered") deliverySignal.Signal(job.Id);
+                return Microsoft.AspNetCore.Http.Results.Ok(new { completed = true });
+            }
             if (job.LeaseExpiresAt <= DateTimeOffset.UtcNow) return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "SQL_LEASE_LOST" });
             if (job.Kind == "sql-check" && (request.Verdict is "Validated" or "Previewed" or "ValidationFailed")) throw new ArgumentException("A check requires a graded verdict.");
             if (job.Kind == "sql-preview" && (request.Verdict is "Accepted" or "WrongAnswer" or "Validated" or "ValidationFailed")) throw new ArgumentException("A preview cannot receive a graded or materialization verdict.");
@@ -109,6 +115,7 @@ internal static partial class ExecutionApiEndpoints
             db.ExecutionResults.Add(new ExecutionResult { JobId = jobId, Status = request.Verdict, Passed = request.Passed,
                 Score = request.Passed ? 100 : 0, DurationMs = Math.Clamp(request.DurationMs, 0, 900_000), ResultJson = request.Result.GetRawText() });
             await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+            if (job.Kind == "sql-check") deliverySignal.Signal(job.Id);
             return Microsoft.AspNetCore.Http.Results.Ok(new { completed = true });
         });
         app.MapGet("/api/execution/sql-status", async (ExecutionDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct) =>
