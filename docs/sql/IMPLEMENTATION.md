@@ -98,30 +98,31 @@ risk requires the real security/load gate and capacity planning before public us
 
 ## Profiles, failover and cache
 
-Profiles are immutable semantic runtime contracts. They include the exact engine version,
-pinned server image digest (or an embedded-engine component digest), adapter version,
-engine-specific native client identity, execution-semantics version and settings that can
-change SQL execution. The sql-worker executable/build fingerprint is retained only for
-health/log diagnostics and MUST NOT enter a profile fingerprint. Unrelated client libraries
-from other engines likewise do not enter a profile.
+Profiles are immutable runtime records. They include the exact engine version,
+server image digest (or an embedded-engine component digest), adapter version,
+engine-specific native client identity, execution-semantics version and settings.
+The sql-worker executable/build fingerprint is retained only for health/log
+diagnostics and MUST NOT enter a profile fingerprint.
 
 Published jobs still carry the exact historical profile fingerprint; that fingerprint is never
 rewritten. Tasks API computes a separate deterministic compatibility relation over immutable
-profiles. A worker may advertise a historical fingerprint only when that relation proves the
-historical contract compatible with its current runtime, and Registry.Acquire returns the exact
-historical profile to the verifier. The legacy go-native-v1 bridge recognizes only the known old
-shape; SQLite may ignore its former executor-derived RuntimeDigest only when it exactly equals
-`sha256(executorFingerprint)`. Python profiles are never aliased as Go profiles.
+profiles. Workers advertise compatible historical fingerprints as aliases, and Registry.Acquire
+returns the exact historical profile to the verifier. The actual runtime is logged when an alias
+is used. The legacy go-native-v1 bridge recognizes the known old shape; SQLite verifies its
+former executor-derived RuntimeDigest against `sha256(executorFingerprint)`. Python profiles
+are never aliased as Go profiles.
 
-A build-only worker update therefore keeps old published SQL working. A changed engine image,
-engine version, adapter/semantics version, relevant client runtime, collation/mode/compile option
-or another semantic setting normally remains a compatibility boundary and requires normal
-validation and publication of a new immutable specification. The only current server-image exception is the audited TaskForge MySQL 8.4 rollout family:
-the historical MySQL 8.4.11 Oracle Linux 9 production digest plus the MySQL 8.4.0 Oracle Linux 9
-and Oracle Linux 8/cpuv1 digests. Those exact immutable identities are listed in
-`SqlProfileCompatibility`; no other MySQL 8.4.x image/version is accepted. Their profile
-fingerprints stay different; compatibility is an explicit alias, never a runtime-digest rewrite
-or an engine-name wildcard.
+Compatibility is release-family based: MySQL 8.4.x, PostgreSQL releases within the same major
+(10 or newer; the current adapter supports 18), and SQLite 3.x releases within the same minor.
+Exact engine/image/client digests and client library versions are provenance, not compatibility
+boundaries. PostgreSQL's redundant server version number and build banner are normalized only
+when consistent with the reported release. Adapter, settings schema, execution semantics and
+all remaining SQL settings (including collation, SQL mode, timezone, Unicode version and SQLite
+compile options) still have to match, subject to the existing directional v2-to-v1 and legacy
+Unicode bridges. This avoids stranding published jobs after patch/build updates. It is an
+operational compatibility policy, not proof of bit-for-bit execution equivalence: patch releases
+can change SQL behavior, so exercise actual published tasks when upgrading. Sandbox isolation,
+resource limits, immutable artifacts and result verification are unchanged.
 
 Logical datasets/specs/expected receipts are business data. GOLDEN/READY/sandbox
 state is local disposable cache in separate tmpfs mounts. Deleting all runtime

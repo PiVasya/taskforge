@@ -4,10 +4,9 @@ using TaskForge.Sql;
 namespace TaskForge.Tasks.Api.Domain.Sql;
 
 /// <summary>
-/// Compares immutable SQL profiles by execution semantics rather than worker build identity.
-/// The legacy bridge is intentionally narrow: it only recognizes the old go-native-v1
-/// profiles whose executor fingerprint was embedded into SettingsJson (and, for SQLite,
-/// RuntimeDigest). New profiles carry an explicit executionSemanticsVersion instead.
+/// Compares SQL execution contracts, not binary build identity. Exact profiles remain
+/// immutable for audit, expected artifacts and queue targets. Compatible release-family
+/// updates may serve historical profiles without requiring a new task publication.
 /// </summary>
 public static class SqlProfileCompatibility
 {
@@ -17,20 +16,6 @@ public static class SqlProfileCompatibility
     // a future runtime bumps again.
     private const string LegacyGoExecutionSemanticsVersion = "sql-runtime-v1";
     private const string GoImplementation = "go-native-v1";
-
-    // TaskForge has published immutable assignments against three audited MySQL
-    // runtime identities during the 8.4 LTS rollout. The 8.4.11 OL9 image is the
-    // historical production runtime used by existing assignments; r70 introduced
-    // the 8.4.0 OL9/OL8 CPU pair. These exact identities share the same execution
-    // semantics/client contract and are intentionally bridged so immutable published
-    // profiles remain executable after failover or runtime-family upgrades. Unknown
-    // 8.4.x versions/digests remain incompatible.
-    private static readonly HashSet<string> CertifiedMySqlRuntimeIdentities = new(StringComparer.Ordinal)
-    {
-        "8.4.11|sha256:3466ba4a4828aa8d46fb7c3bc16b67b781c98413cf4ea0fac6feaa6e881faa26", // historical OL9
-        "8.4.0|sha256:dab7049abafe3a0e12cbe5e49050cf149881c0cd9665c289e5808b9dad39c9e0", // r70 OL9
-        "8.4.0|sha256:f7a8e140a7d6d1e6e0c99eeb0489c50a186ee4ac44ff55323a176529b9a43d33"  // r70 OL8 / cpuv1
-    };
 
     internal static IQueryable<SqlEngineProfile> CandidateQuery(IQueryable<SqlEngineProfile> profiles, SqlEngineProfile current)
         => profiles.Where(x => x.Key == current.Key
@@ -42,12 +27,15 @@ public static class SqlProfileCompatibility
     {
         if (!string.Equals(current.Key, candidate.Key, StringComparison.Ordinal)
             || !string.Equals(current.Engine, candidate.Engine, StringComparison.Ordinal)
-            || !EngineVersionsCompatible(current, candidate)
+            || !TryEngineVersion(current, out var currentVersion)
+            || !TryEngineVersion(candidate, out var candidateVersion)
+            || !EngineVersionsCompatible(current.Engine, currentVersion, candidateVersion)
             || !string.Equals(current.AdapterVersion, candidate.AdapterVersion, StringComparison.Ordinal)
             || current.SettingsSchemaVersion != candidate.SettingsSchemaVersion)
             return false;
 
-        if (!TryNormalize(current, out var left) || !TryNormalize(candidate, out var right))
+        if (!TryNormalize(current, currentVersion, out var left)
+            || !TryNormalize(candidate, candidateVersion, out var right))
             return false;
 
         if (!string.Equals(left.SemanticsVersion, right.SemanticsVersion, StringComparison.Ordinal))
@@ -63,15 +51,18 @@ public static class SqlProfileCompatibility
             right.Settings["executionSemanticsVersion"] = left.SemanticsVersion;
         }
 
-        if (!RuntimeCompatible(current, left, candidate, right)) return false;
+        // A known legacy SQLite profile stored its executor fingerprint instead of an
+        // engine digest. Retain the legacy identity check; modern binary digests are
+        // provenance, not compatibility keys.
+        if (current.Engine == "sqlite"
+            && ((left.Legacy && !LegacySqliteDigestMatches(current, left.LegacyExecutorFingerprint))
+                || (right.Legacy && !LegacySqliteDigestMatches(candidate, right.LegacyExecutorFingerprint))))
+            return false;
 
-        // Historical profiles did not carry these stronger component identities. When one
-        // side is legacy we compare only evidence that existed in that historical profile.
-        // Once both sides are new profiles these fields participate normally.
+        // Old Go profiles did not describe the Unicode data version. Keep the existing
+        // historical bridge; two explicit profiles still require the same Unicode version.
         if (left.Legacy || right.Legacy)
         {
-            left.Settings.Remove("clientRuntimeDigest");
-            right.Settings.Remove("clientRuntimeDigest");
             left.Settings.Remove("unicodeVersion");
             right.Settings.Remove("unicodeVersion");
         }
@@ -82,59 +73,44 @@ public static class SqlProfileCompatibility
             StringComparison.Ordinal);
     }
 
-    private static bool RuntimeCompatible(SqlEngineProfile leftProfile, Normalized left,
-        SqlEngineProfile rightProfile, Normalized right)
+    private static bool TryEngineVersion(SqlEngineProfile profile, out Version version)
     {
-        if (!string.Equals(leftProfile.Engine, "sqlite", StringComparison.Ordinal))
-        {
-            if (string.Equals(leftProfile.RuntimeDigest, rightProfile.RuntimeDigest, StringComparison.Ordinal))
-                return true;
-
-            // Runtime identity remains immutable. The compatibility endpoint exposes
-            // aliases only when both profiles belong to the audited TaskForge family;
-            // all semantic settings are still compared below before compatibility is
-            // accepted.
-            if (CertifiedMySqlRuntime(leftProfile) && CertifiedMySqlRuntime(rightProfile))
-                return true;
-
+        version = null!;
+        // PostgreSQL SHOW server_version can include a distributor suffix, e.g.
+        // "18.6 (Debian 18.6-1.pgdg12+1)". MySQL and SQLite expose numeric releases.
+        var release = profile.Engine == "postgresql"
+            ? profile.EngineVersion.Split(' ', 2)[0]
+            : profile.EngineVersion;
+        if (!Version.TryParse(release, out var parsed) || parsed.Revision != -1)
             return false;
-        }
-
-        // Old SQLite used sha256(executorFingerprint) as RuntimeDigest. That value described
-        // the whole worker build, not SQLite itself. It can only be ignored when the profile
-        // exactly matches that known legacy shape. New SQLite profiles use a component digest
-        // and compare it strictly with other new profiles.
-        if (!left.Legacy && !right.Legacy)
-            return string.Equals(leftProfile.RuntimeDigest, rightProfile.RuntimeDigest, StringComparison.Ordinal);
-
-        if (left.Legacy && !LegacySqliteDigestMatches(leftProfile, left.LegacyExecutorFingerprint)) return false;
-        if (right.Legacy && !LegacySqliteDigestMatches(rightProfile, right.LegacyExecutorFingerprint)) return false;
+        var supported = profile.Engine switch
+        {
+            "mysql" => parsed.Major == 8 && parsed.Minor == 4 && parsed.Build >= 0,
+            "postgresql" => parsed.Major >= 10 && parsed.Build == -1 && parsed.Minor < 10000,
+            "sqlite" => parsed.Major == 3 && parsed.Build >= 0,
+            _ => false
+        };
+        if (!supported) return false;
+        version = parsed;
         return true;
     }
 
-
-    private static bool EngineVersionsCompatible(SqlEngineProfile left, SqlEngineProfile right)
-    {
-        if (string.Equals(left.EngineVersion, right.EngineVersion, StringComparison.Ordinal))
-            return true;
-        return CertifiedMySqlRuntime(left) && CertifiedMySqlRuntime(right);
-    }
-
-    private static bool CertifiedMySqlRuntime(SqlEngineProfile profile)
-        => string.Equals(profile.Engine, "mysql", StringComparison.Ordinal)
-            && CertifiedMySqlRuntimeIdentities.Contains(profile.EngineVersion + "|" + profile.RuntimeDigest);
+    private static bool EngineVersionsCompatible(string engine, Version left, Version right)
+        => left.Major == right.Major
+            && (engine == "postgresql" || left.Minor == right.Minor);
 
     private static bool LegacySqliteDigestMatches(SqlEngineProfile profile, string? executorFingerprint)
         => SqlWire.IsHash(executorFingerprint)
             && string.Equals(profile.RuntimeDigest, "sha256:" + executorFingerprint, StringComparison.Ordinal);
 
-    private static bool TryNormalize(SqlEngineProfile profile, out Normalized normalized)
+    private static bool TryNormalize(SqlEngineProfile profile, Version engineVersion, out Normalized normalized)
     {
         normalized = null!;
         JsonObject settings;
         try
         {
-            settings = JsonNode.Parse(profile.SettingsJson) as JsonObject ?? new JsonObject();
+            if (JsonNode.Parse(profile.SettingsJson) is not JsonObject parsed) return false;
+            settings = parsed;
         }
         catch
         {
@@ -142,6 +118,7 @@ public static class SqlProfileCompatibility
         }
 
         var implementation = StringValue(settings, "implementation");
+        if (!string.Equals(implementation, GoImplementation, StringComparison.Ordinal)) return false;
         var executor = StringValue(settings, "executorFingerprint");
         var semantics = StringValue(settings, "executionSemanticsVersion");
         var legacy = string.IsNullOrWhiteSpace(semantics)
@@ -153,7 +130,7 @@ public static class SqlProfileCompatibility
             semantics = LegacyGoExecutionSemanticsVersion;
             settings["executionSemanticsVersion"] = semantics;
         }
-        else if (string.IsNullOrWhiteSpace(semantics))
+        else if (semantics is not (CurrentExecutionSemanticsVersion or LegacyGoExecutionSemanticsVersion))
         {
             return false;
         }
@@ -174,6 +151,29 @@ public static class SqlProfileCompatibility
             if (string.IsNullOrWhiteSpace(version)) return false;
             settings.Remove("clientLibraries");
             settings["clientLibraryVersion"] = version;
+        }
+
+        // The worker verifies its real client and engine when registering. Client
+        // binary/version changes are recorded in the immutable profile, but are no
+        // longer a reason to strand jobs with the same execution contract.
+        settings.Remove("clientLibraryVersion");
+        settings.Remove("clientRuntimeDigest");
+
+        if (profile.Engine == "postgresql")
+        {
+            // These are two redundant representations of the engine release and
+            // distributor/compiler build, not independent SQL settings. Only discard
+            // them for a well-formed PostgreSQL release with consistent metadata.
+            var banner = StringValue(settings, "serverBuild");
+            var number = StringValue(settings, "serverVersionNum");
+            if (banner is null || !banner.StartsWith("PostgreSQL ", StringComparison.Ordinal)
+                || !Version.TryParse(banner["PostgreSQL ".Length..].Split(' ', 2)[0], out var bannerVersion)
+                || !engineVersion.Equals(bannerVersion)
+                || !int.TryParse(number, out var serverVersionNum)
+                || serverVersionNum != (long)engineVersion.Major * 10000 + engineVersion.Minor)
+                return false;
+            settings.Remove("serverBuild");
+            settings.Remove("serverVersionNum");
         }
 
         if (settings["compileOptions"] is JsonArray options)
