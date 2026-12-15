@@ -46,6 +46,13 @@ def main():
         print('  python3 scripts/ci/refresh-database-table-ownership.py <owner>', file=sys.stderr)
         print('Then rerun this check; do not hand-edit the target table map.', file=sys.stderr)
         return 1
+    sys.path.insert(0, str(ROOT / 'infrastructure/k8s/taskforge-yugabyte'))
+    from schema_transition import validate_contract_source
+    try:
+        validate_contract_source(ROOT)
+    except (ValueError, OSError) as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        return 1
     print("PASS: ownership inventory matches current EF model snapshots (not a database migration)")
     print("EF snapshots reflect the target single-owner design: Tasks definitions, Solutions attempts.")
     return 0

@@ -63,6 +63,8 @@ class RolloutKube(MemoryKube):
         if kind == 'deployments,daemonsets':
             return {'items': [copy.deepcopy(v) for (k, n, ns), v in self.objects.items()
                               if k in ('deployment', 'daemonset') and ns == namespace]}
+        if kind == 'jobs':
+            return {'items': [copy.deepcopy(v) for (k, n, ns), v in self.objects.items() if k == 'job' and ns == namespace]}
         return super().get(kind.lower(), name, namespace)
 
     def remember(self, value):
@@ -84,7 +86,7 @@ class RolloutKube(MemoryKube):
     def run(self, *args, **kwargs):
         if 'wait' in args:
             name = next(arg.split('/', 1)[1] for arg in args if arg.startswith('job/'))
-            self.objects[('job', name, self.c['namespace'])]['status'] = {'succeeded': 1}
+            self.objects[('job', name, self.c['namespace'])]['status'] = {'succeeded': 1, 'conditions': [{'type': 'Complete', 'status': 'True'}]}
         return super().run(*args, **kwargs)
 
 
@@ -599,7 +601,16 @@ class DeployTests(unittest.TestCase):
                     kube.events.append(('database', args[2], ''))
                     if database_failure and args[2] == 'ensure':
                         raise ValueError('Database verification failed')
+                    if args[2] == 'ensure':
+                        kube.remember({'kind': 'ConfigMap', 'metadata': {'name': 'taskforge-yugabyte-state', 'namespace': c['dbNamespace'],
+                            'annotations': {config.CLUSTER_LABEL: c['clusterId']}}, 'data': {'phase': 'ready'}})
                     return subprocess.CompletedProcess(args, 0)
+                if len(args) > 2 and args[1] == str(tf.DATABASE) and args[2] == 'schema-status':
+                    current = {s: 'empty' for s in tf.SERVICES}
+                    for job in kube.get('jobs', namespace=c['namespace'])['items']:
+                        if job.get('status', {}).get('succeeded'):
+                            current[job['metadata']['labels']['app'].removesuffix('-api')] = 'current'
+                    return subprocess.CompletedProcess(args, 0, stdout=json.dumps(current).encode())
                 return real_run(args, **kw)
             with patch.object(tf, 'Kube', return_value=kube), patch.object(tf.subprocess, 'run', side_effect=execute), \
                     patch.object(tf.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name):

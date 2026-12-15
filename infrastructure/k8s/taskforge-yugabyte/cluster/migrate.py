@@ -56,10 +56,19 @@ def save_private(path, data):
         stream.write('\n')
 
 
-def inventory(service, query):
+def inventory(service, query, *, allow_transition=False):
     ownership = json.loads((target.ROOT/'tools/database-splitter/table-ownership-map.json').read_text())
     rows = json.loads(query(RELATIONS))
-    ownership_plan(service, rows, ownership[service])
+    allowed = ownership[service]
+    history = None
+    if allow_transition:
+        from schema_transition import catalog, classify, effective_tables, verify_retired_shape
+        history = target.relation_history(None, service, rows, query=query)
+        expected = catalog(target.ROOT)[service]
+        if classify(service, rows, history, expected, allowed) == 'deferred':
+            verify_retired_shape(query)
+        allowed = effective_tables(service, rows, history, expected, allowed)
+    ownership_plan(service, rows, allowed)
     # Each table count is verified before and after the dump, and after restore.
     # This is useful validation, not a proof of cross-database snapshot isolation.
     counts = {}
@@ -68,7 +77,9 @@ def inventory(service, query):
             value = query(f'SELECT count(*) FROM public.{ident(row["name"])};')
             require(value.isdigit(), 'Invalid row count for '+service)
             counts[row['name']] = int(value)
-    return {'relations': sorted((r['name'], r['kind'], r.get('attached')) for r in rows), 'rowCounts': counts}
+    result = {'relations': sorted((r['name'], r['kind'], r.get('attached')) for r in rows), 'rowCounts': counts}
+    if allow_transition: result['migrationHistory'] = history
+    return result
 
 
 def source_command(kubeconfig, site, *args):
@@ -186,10 +197,12 @@ def restore(c, credential_file, directory, ack):
                     raise
         require(result == 0, 'Restore failed for '+service+'; target stays marked in-progress and must be inspected without deleting data')
         query = lambda sql: target.sql(c, db_name(service), sql, service=service, password=password)
-        after = inventory(service, query)
+        after = inventory(service, query, allow_transition=manifest.get('sourceKind') == 'single-cluster')
         expected = manifest['services'][service]
         require(after['rowCounts'] == expected['rowCounts']
-                and [list(row) for row in after['relations']] == expected['relations'], 'Restored inventory or row counts differ: '+service)
+                and [list(row) for row in after['relations']] == expected['relations']
+                and (manifest.get('sourceKind') != 'single-cluster' or after['migrationHistory'] == expected['migrationHistory']),
+                'Restored inventory, history or row counts differ: '+service)
         print('Restored and checked:', service, flush=True)
     target.verify_auth(c, credentials)
     target.verify_cluster(c, allow_restore=True)

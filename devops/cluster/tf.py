@@ -28,6 +28,10 @@ ROOT = HERE.parents[1]
 DEFAULT = Path.home() / '.config/taskforge-cluster/cluster.json'
 GENERATOR = ROOT / 'tools/k3s/cluster/generate.mjs'
 DATABASE = ROOT / 'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py'
+sys.path.insert(0, str(DATABASE.parent.parent))
+from schema_transition import CONTRACTS, CATALOG, catalog, validate_contract_source
+from ysql_security import SERVICES
+import maintenance
 STAGES = ('01-infra.json.yaml', '02-migrations.json.yaml', '03-apis.json.yaml', '04-web.json.yaml')
 
 
@@ -451,11 +455,14 @@ def check_object_owner(c, kube, value):
     return old
 
 
-def apply_stage(c, kube, path):
+def apply_stage(c, kube, path, *, maintenance_record=None):
     values = resources(path)
     for value in values:
         check_object_owner(c, kube, value)
     kube.apply({'apiVersion': 'v1', 'kind': 'List', 'items': values})
+    if maintenance_record:
+        for value in values:
+            maintenance.unpause_updated(c, kube, value, maintenance_record)
     for value in values:
         if value['kind'] in ('Deployment', 'StatefulSet', 'DaemonSet'):
             target = value['kind'].lower() + '/' + value['metadata']['name']
@@ -466,11 +473,14 @@ def apply_stage(c, kube, path):
                 require(active.get('status', {}).get('desiredNumberScheduled', 0) > 0, 'DaemonSet has no eligible node: ' + target)
 
 
-def migrate(c, kube, path):
+def migrate(c, kube, path, *, selected=None):
     # Release-specific Jobs run once in ONE cluster. A completed Job is retained,
     # never deleted on every API-node deployment. Failed Jobs require inspection.
     for value in resources(path):
         require(value['kind'] == 'Job', 'Unexpected migration stage resource')
+        app = value['metadata'].get('labels', {}).get('app')
+        if selected is not None and app not in selected:
+            continue
         name = value['metadata']['name']
         old = check_object_owner(c, kube, value)
         if old:
@@ -495,7 +505,69 @@ def prune_workloads(c, kube, directory):
             kube.run('-n', c['namespace'], 'delete', '/'.join(identity), '--wait=true', timeout=120)
 
 
-def up(c, config_path, state, images_path):
+def read_schema(c, config_path):
+    raw = subprocess.check_output([sys.executable, str(DATABASE), 'schema-status', str(config_path)], env=environment(c))
+    status = json.loads(raw)
+    require(isinstance(status, dict) and set(status) == set(SERVICES)
+            and all(value in ('empty', 'current', 'deferred') for value in status.values()),
+            'Unexpected database schema status')
+    return status
+
+
+def terminal_job(job):
+    status = job.get('status', {})
+    return not status.get('active') and any(c.get('status') == 'True' and c.get('type') in ('Complete', 'Failed')
+                                             for c in status.get('conditions', []))
+
+
+def no_active_jobs(c, kube):
+    jobs = kube.get('jobs', namespace=c['namespace'])
+    require(jobs is not None, 'Cannot inspect migration and application Jobs')
+    require(all(terminal_job(job) for job in jobs['items']), 'Active or unclassified Job; finish it before a release transition')
+
+
+def release_record(c, kube):
+    old = kube.get('configmap', 'taskforge-release', c['namespace'])
+    if old:
+        require(owned(c, old), 'Release record belongs to another installation')
+        value = json.loads(old['data']['release.json'])
+        require(value['releaseId'] == release_id(value['images']), 'Invalid release record')
+        return value
+    return None
+
+
+def save_release(c, kube, images, pending):
+    record = {'releaseId': release_id(images), 'images': images,
+              'schemaContractsPending': {s: CONTRACTS[s]['migration'] for s in pending}}
+    release_record(c, kube)
+    kube.apply({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'taskforge-release', 'namespace': c['namespace'],
+                'annotations': {CLUSTER_LABEL: c['clusterId']}}, 'data': {'release.json': json.dumps(record, sort_keys=True)}})
+
+
+def schema_plan(c, kube, directory, status, *, existing_release):
+    jobs = resources(directory / STAGES[1])
+    apps = {job['metadata']['labels']['app'] for job in jobs}
+    active = {s for s in SERVICES if s+'-api' in apps}
+    require(active == set(SERVICES) - (set() if c.get('minecraftEnabled') else {'minecraft'}),
+            'Unexpected migration Job inventory')
+    require(all(status[s] != 'deferred' or s in active for s in SERVICES), 'Deferred migration for inactive service')
+    pending = {s for s in active if status[s] == 'deferred'}
+    empty = {s for s in active if status[s] == 'empty'}
+    if empty:
+        require(not existing_release, 'Existing release has an empty active service database; refuse automatic schema initialization')
+        require(not pending, 'Mixed empty and transitional schemas; review initialization separately')
+        # Never mistake an empty or partially initialized schema for permission to
+        # migrate under a running application. On first install/retry only infra
+        # and terminal migration Jobs may be present.
+        infra = {v['metadata']['name'] for v in resources(directory / STAGES[0])
+                 if v['kind'] in ('Deployment', 'StatefulSet', 'DaemonSet')}
+        live = kube.get('deployments,daemonsets', namespace=c['namespace'])
+        require(live is not None and all(v['metadata']['name'] in infra for v in live['items']),
+                'Existing application controllers with empty databases; stop and inspect before initialization')
+    return {s+'-api' for s in empty}, pending
+
+
+def up(c, config_path, state, images_path, *, backup_path=None):
     for name in ('kubectl', 'helm', 'node', 'openssl'):
         require(shutil.which(name), 'Missing operator tool: ' + name)
     images = image_map(images_path)
@@ -503,32 +575,148 @@ def up(c, config_path, state, images_path):
     kube = Kube(c)
     with tempfile.TemporaryDirectory(prefix='render-', dir=state) as temporary:
         directory = Path(temporary)
-        # Validate the complete release and rendered resources before creating
-        # namespaces, labels, secrets or database state on the target.
         render(c, images_path, directory)
+        if (ROOT / 'services').exists():
+            validate_contract_source(ROOT)
         guard(c, state, kube, allow_unbound=True)
         live_api_access(c, kube)
         check_pull_secret(c, kube)
+        prior = release_record(c, kube) if kube.get('namespace', c['namespace']) else None
+        marker, maintenance_record = (maintenance.read(c, kube) if kube.get('namespace', c['namespace']) else (None, None))
+        if kube.get('namespace', c['namespace']):
+            no_active_jobs(c, kube)
+        db = kube.get('configmap', 'taskforge-yugabyte-state', c['dbNamespace']) if kube.get('namespace', c['dbNamespace']) else None
+        before = None
+        if db:
+            require(owned(c, db), 'Database state belongs to another installation')
+            if db['data']['phase'] == 'ready':
+                before = read_schema(c, config_path)
+                schema_plan(c, kube, directory, before, existing_release=prior)
+        require(not prior or before is not None, 'Existing release has no verified ready database state')
+        if before and 'deferred' in before.values():
+            already_compatible = prior and prior['images'] == images and prior.get('schemaContractsPending') == {
+                service: CONTRACTS[service]['migration'] for service in SERVICES if before[service] == 'deferred'}
+            require(not prior or already_compatible or maintenance_record,
+                    'Destructive schema contract pending: enter drained maintenance, export/rehearse backup, then tf up --backup PATH')
+            if not prior:
+                live = kube.get('deployments,daemonsets', namespace=c['namespace'])
+                require(live is not None and all(v['metadata']['name'] in maintenance.infrastructure(c) for v in live['items']),
+                        'Unrecorded existing application with pending contract; refuse upgrade')
+        require(bool(backup_path) == bool(maintenance_record), 'Use --backup PATH only for the active maintenance window; do not bypass its fence')
+        if maintenance_record:
+            import backup
+            require(before is not None and maintenance_record['schema'] == before and not any(
+                before[s] == 'empty' for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')),
+                'Maintenance release must retain the existing compatible schema')
+            phase = maintenance_record['phase']
+            require(phase in ('paused', 'updating'), 'Finish or inspect the current maintenance operation before up')
+            if phase == 'paused':
+                require(prior == maintenance_record['release'], 'Installed release changed during maintenance')
+                backup.check_fence(c, kube, maintenance_record)
+            else:
+                require(maintenance_record.get('targetRelease') == release_id(images)
+                        and (prior == maintenance_record['release'] or prior and prior['images'] == images),
+                        'Interrupted rollout may only retry its exact target release')
+            backup.verified(c, backup_path, maintenance_record, db['data']['universeUuid'])
+            backup_hash = backup.transfer.hash_file(Path(backup_path).expanduser()/'manifest.json')
+            if phase == 'updating':
+                require(maintenance_record.get('backupSha256') == backup_hash, 'Retry must use the same verified backup')
+            else:
+                maintenance_record.update(phase='updating', targetRelease=release_id(images), backupSha256=backup_hash)
+                maintenance.write(c, kube, maintenance_record, marker)
         guard(c, state, kube, initialize=True)
         reconcile_labels(c, kube)
         ensure_secrets(c, state, kube)
         subprocess.run([sys.executable, str(DATABASE), 'ensure', str(config_path), str(state / 'db-credentials.json')],
                        check=True, env=environment(c))
+        actual = read_schema(c, config_path)
+        require(before is None or actual == before, 'Database schema changed during release preparation')
+        selected, pending = schema_plan(c, kube, directory, actual, existing_release=prior)
         apply_stage(c, kube, directory / STAGES[0])
-        migrate(c, kube, directory / STAGES[1])
-        apply_stage(c, kube, directory / STAGES[2])
-        apply_stage(c, kube, directory / STAGES[3])
+        if selected:
+            migrate(c, kube, directory / STAGES[1], selected=selected)
+        if pending:
+            print('DEFERRED destructive schema contracts: '+', '.join(CONTRACTS[s]['migration'] for s in sorted(pending)), flush=True)
+            print('Retaining old tables. Updating application code without applying these migrations.', flush=True)
+        apply_stage(c, kube, directory / STAGES[2], maintenance_record=maintenance_record)
+        apply_stage(c, kube, directory / STAGES[3], maintenance_record=maintenance_record)
         prune_workloads(c, kube, directory)
         subprocess.run([sys.executable, str(DATABASE), 'verify', str(config_path), str(state / 'db-credentials.json')],
                        check=True, env=environment(c))
-        record = {'releaseId': release_id(images), 'images': images}
-        old = kube.get('configmap', 'taskforge-release', c['namespace'])
-        if old:
-            require(owned(c, old), 'Release record belongs to another installation')
-        kube.apply({'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': {'name': 'taskforge-release', 'namespace': c['namespace'],
-                    'annotations': {CLUSTER_LABEL: c['clusterId']}}, 'data': {'release.json': json.dumps(record, sort_keys=True)}})
-    print('Release applied to ONE Kubernetes cluster. Application rollouts and database logins passed.')
+        final = read_schema(c, config_path)
+        expected = dict(actual)
+        for s in SERVICES:
+            if s+'-api' in selected:
+                expected[s] = 'current'
+        require(final == expected, 'Unexpected schema state after release; do not mark release complete')
+        save_release(c, kube, images, pending)
+        if maintenance_record:
+            kube.run('-n', c['namespace'], 'delete', 'configmap/'+maintenance.NAME, '--wait=true')
+    print('Application release applied to ONE Kubernetes cluster. Application rollouts and database logins passed.')
+    if pending:
+        print('Schema contract remains pending. Do not remove the old table manually. Complete the reviewed maintenance/backup procedure first.')
     print('Functional user journeys and node-loss recovery remain separate live checks.')
+
+
+def schema_finalize(c, config_path, state, images_path, backup_path):
+    import backup
+    images = image_map(images_path)
+    kube = Kube(c)
+    guard(c, state, kube, initialize=False)
+    marker, record = maintenance.read(c, kube)
+    require(record and record['phase'] in ('paused', 'contracting'), 'Enter drained maintenance before finalizing a schema contract')
+    prior = release_record(c, kube)
+    pending = {service: CONTRACTS[service]['migration'] for service in SERVICES if record['schema'][service] == 'deferred'}
+    require(pending and record['release']['images'] == images and record['release'].get('schemaContractsPending') == pending,
+            'Deploy the compatible application release first; cannot finalize against old images')
+    completed_record = dict(record['release'], schemaContractsPending={})
+    require(prior == record['release'] or record['phase'] == 'contracting' and prior == completed_record,
+            'Installed release differs from maintenance release')
+    maintenance.assert_fenced(c, kube, record)
+    backup.no_database_sessions(c)
+    backup.require_empty_broker(c, kube)
+    universe = backup.target.verify_cluster(c)
+    backup.verified(c, backup_path, record, universe)
+    backup_hash = backup.transfer.hash_file(Path(backup_path).expanduser()/'manifest.json')
+    before = read_schema(c, config_path)
+    expected = dict(record['schema'], **{s: 'current' for s in pending})
+    require(before == record['schema'] or record['phase'] == 'contracting' and before == expected,
+            'Unexpected live schema state; inspect before retrying')
+    with tempfile.TemporaryDirectory(prefix='contract-', dir=state) as temporary:
+        directory = Path(temporary)
+        render(c, images_path, directory)
+        if (ROOT / 'services').exists():
+            validate_contract_source(ROOT)
+        desired = {v['metadata']['name']: v for stage in STAGES[2:] for v in resources(directory/stage)
+                   if v['kind'] in ('Deployment', 'DaemonSet')}
+        require(set(desired) == set(record['paused']), 'Compatible application controller inventory differs')
+        actual = maintenance.live_controllers(c, kube)
+        for name, value in desired.items():
+            live = actual[name]
+            for key in ('containers', 'initContainers'):
+                pairs = lambda v: [(x['name'], x['image']) for x in v['spec']['template']['spec'].get(key, [])]
+                require(pairs(live) == pairs(value), 'Old or unexpected controller image: '+name)
+            require(live['spec']['template']['metadata'].get('labels', {}).get('taskforge.io/release') ==
+                    value['spec']['template']['metadata'].get('labels', {}).get('taskforge.io/release'),
+                    'Old or unexpected controller release: '+name)
+        if record['phase'] == 'paused':
+            record.update(phase='contracting', backupSha256=backup_hash)
+            maintenance.write(c, kube, record, marker)
+        else:
+            require(record.get('backupSha256') == backup_hash, 'Retry must use the same verified backup')
+        selected = {s+'-api' for s in pending}
+        # Only the already-deployed release's previously deferred migration Job.
+        # The fence stays in place even if migration fails or the operator exits.
+        migrate(c, kube, directory / STAGES[1], selected=selected)
+        require(read_schema(c, config_path) == expected, 'Contract Job did not reach the exact target schema')
+        maintenance.assert_fenced(c, kube, record)
+        backup.no_database_sessions(c)
+        backup.require_empty_broker(c, kube)
+        save_release(c, kube, images, set())
+        marker, record = maintenance.read(c, kube)
+        record.update(phase='contract-complete', schema=expected, release=completed_record)
+        maintenance.write(c, kube, record, marker)
+    print('Schema contract complete. Review the migration and run tf maintenance resume. No automatic rollback or restore was attempted.')
 
 
 def registry_digest(repository, reference):
@@ -580,7 +768,7 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
     # A misplaced config, kubeconfig, lock, credential file or rendered Secret
     # must not enter a published deploy bundle, even from a dirty source tree.
     paths = ['devops/cluster/' + name for name in
-             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md')]
+             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py')]
     paths += ['tools/k3s/manifest.mjs', 'tools/k3s/local/generate.mjs', 'tools/k3s/cluster/generate.mjs',
              'infrastructure/sql/postgres-init/10-sandbox-guard.sh', 'infrastructure/sql/mysql-init/10-sandbox-guard.sh',
              'infrastructure/k8s/taskforge-yugabyte/local/rabbitmq-volume-guard.sh',
@@ -588,6 +776,7 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
              'infrastructure/k8s/taskforge-yugabyte/cluster/migrate.py',
              'infrastructure/k8s/taskforge-yugabyte/cluster/README.md',
              'infrastructure/k8s/taskforge-yugabyte/ysql_security.py',
+             'infrastructure/k8s/taskforge-yugabyte/schema_transition.py',
              'infrastructure/k8s/taskforge-yugabyte/distributed/manage.py',
              'tools/database-splitter/table-ownership-map.json']
     for relative in paths:
@@ -595,6 +784,11 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
         require(source.is_file() and not source.is_symlink(), 'Missing regular export dependency: ' + relative)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
+    if (ROOT / 'services').exists():
+        validate_contract_source(ROOT)
+    catalog_path = destination / CATALOG
+    catalog_path.parent.mkdir(parents=True, exist_ok=True)
+    catalog_path.write_text(json.dumps(catalog(ROOT), indent=2) + '\n')
     if not code_only:
         shutil.copyfile(images_path, destination / 'images.json')
     else:
@@ -637,8 +831,19 @@ def main(argv=None):
     commands.add_parser('release', help='resolve compatible CI images in a source checkout')
     start = commands.add_parser('up', help='deploy to the already enrolled one-cluster target')
     start.add_argument('--serve', action='store_true', help='after rollout, expose the configured loopback site in this terminal')
+    start.add_argument('--backup', type=Path, help='verified backup for the active drained maintenance window')
     commands.add_parser('open', help='open the already deployed site through the one cluster API')
     commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
+    commands.add_parser('schema-status', help='read actual EF history and schema compatibility without changing the cluster')
+    maintain = commands.add_parser('maintenance', help='explicitly pause or resume owned application writers')
+    maintain.add_argument('action', choices=('enter', 'resume', 'status'))
+    maintain.add_argument('--ack', choices=('drained',))
+    dump = commands.add_parser('database-backup', help='export all 11 service databases under the active maintenance fence')
+    dump.add_argument('output', type=Path)
+    rehearse = commands.add_parser('database-rehearse', help='restore and verify a backup in a new local disposable YugabyteDB')
+    rehearse.add_argument('backup', type=Path)
+    finalize = commands.add_parser('schema-finalize', help='apply only reviewed deferred contracts after compatible rollout and verified backup')
+    finalize.add_argument('--backup', required=True, type=Path)
     commands.add_parser('database-init', help='prepare only the owned RF3 database before an explicit data restore')
     restore = commands.add_parser('database-restore', help='restore an inspected backup into the empty owned RF3 target')
     restore.add_argument('backup', type=Path)
@@ -656,7 +861,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.config = args.config.expanduser().resolve()
     state = args.config.parent
-    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore'):
+    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize'):
         require(not state.is_relative_to(ROOT), 'Keep the active configuration and credentials outside the source/deploy repository')
     require(not state.is_symlink(), 'Refusing a symlinked state directory')
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -719,7 +924,33 @@ def main(argv=None):
                 guard(prior, state, Kube(prior), allow_unbound=True)
             install(c, state, args.node)
         elif args.command == 'up':
-            up(c, args.config, state, images)
+            up(c, args.config, state, images, backup_path=args.backup)
+        elif args.command == 'maintenance':
+            kube = Kube(c)
+            guard(c, state, kube, initialize=False)
+            if args.action == 'status':
+                _, record = maintenance.read(c, kube)
+                print('Maintenance: '+(record['phase'] if record else 'inactive'))
+            else:
+                prior, schema = release_record(c, kube), read_schema(c, args.config)
+                if args.action == 'enter': maintenance.pause(c, kube, prior, schema, ack=args.ack)
+                else:
+                    require(not args.ack, '--ack drained is only for maintenance enter')
+                    maintenance.resume(c, kube, prior, schema)
+        elif args.command == 'database-backup':
+            import backup
+            kube = Kube(c)
+            guard(c, state, kube, initialize=False)
+            _, record = maintenance.read(c, kube)
+            backup.export(c, kube, state/'db-credentials.json', args.output, record)
+        elif args.command == 'database-rehearse':
+            import backup
+            backup.rehearse(args.backup)
+        elif args.command == 'schema-finalize':
+            schema_finalize(c, args.config, state, images, args.backup)
+        elif args.command == 'schema-status':
+            guard(c, state, Kube(c), initialize=False)
+            print(json.dumps(read_schema(c, args.config), indent=2))
         elif args.command == 'status':
             kube = Kube(c)
             guard(c, state, kube, initialize=False, allow_unbound=True)
@@ -733,6 +964,7 @@ def main(argv=None):
             kube = Kube(c)
             guard(c, state, kube, initialize=args.command == 'database-init')
             if args.command == 'database-init':
+                require(not kube.get('configmap', maintenance.NAME, c['namespace']), 'Maintenance is active; do not reprovision the database')
                 reconcile_labels(c, kube)
                 subprocess.run([sys.executable, str(DATABASE), 'ensure', str(args.config), str(state / 'db-credentials.json')],
                                check=True, env=environment(c))

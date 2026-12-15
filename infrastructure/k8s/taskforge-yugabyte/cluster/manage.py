@@ -26,6 +26,7 @@ from ysql_security import (SERVICES, NAME, HEX, RELATIONS, require, db_name,
                            role_name, hba_rules, init_credentials,
                            read_credentials, scram_verifier, ident, lit,
                            ownership_plan)
+from schema_transition import catalog, classify, effective_tables, target_tables, HISTORY, HISTORY_SQL, verify_retired_shape
 
 CLUSTER_ANNOTATION = 'taskforge.io/cluster-id'
 UNIVERSE_ANNOTATION = 'taskforge.io/yugabyte-universe'
@@ -390,10 +391,33 @@ def role_status(c, service, verifier):
     return sql(c, 'yugabyte', query)
 
 
+def relation_history(c, service, rows, *, query=None):
+    query = query or (lambda q: sql(c, db_name(service), q))
+    if any(r['name'] == HISTORY and r['kind'] in ('r', 'p') for r in rows):
+        return json.loads(query(HISTORY_SQL))
+    return []
+
+
+def schema_status(c):
+    """Read-only inspection of actual applied EF migrations and owner inventory."""
+    verify_cluster(c)
+    expected, tables = catalog(ROOT), target_tables(ROOT)
+    result = {}
+    for service in SERVICES:
+        if sql(c, 'yugabyte', f"SELECT count(*) FROM pg_database WHERE datname={lit(db_name(service))};") == '0':
+            result[service] = 'empty'
+            continue
+        rows = json.loads(sql(c, db_name(service), RELATIONS))
+        history = relation_history(c, service, rows)
+        result[service] = classify(service, rows, history, expected[service], tables[service])
+        if result[service] == 'deferred':
+            verify_retired_shape(lambda q: sql(c, db_name(service), q))
+    return result
+
+
 def provision(c, credentials):
     verify_cluster(c)
-    tables = json.loads((ROOT/'tools/database-splitter/table-ownership-map.json').read_text())
-    require(set(tables) == set(SERVICES), 'Service ownership inventory changed')
+    tables, expected = target_tables(ROOT), catalog(ROOT)
     # Read every existing database and role before any DDL. Unknown ownership
     # and credential mismatches never become an implicit password rotation.
     states, plans, exists = {}, {}, {}
@@ -404,7 +428,16 @@ def provision(c, credentials):
         if exists[service]:
             extra = sql(c, db_name(service), "SELECT count(*) FROM pg_namespace n WHERE n.nspname NOT IN ('public','information_schema') AND n.nspname NOT LIKE 'pg_%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_namespace'::regclass AND d.objid=n.oid AND d.deptype='e');")
             require(extra == '0', 'Unexpected schema in '+service)
-            plans[service] = ownership_plan(service, json.loads(sql(c, db_name(service), RELATIONS)), tables[service])
+            rows = json.loads(sql(c, db_name(service), RELATIONS))
+            # The target map stays strict. Admit an old relation only when the
+            # reviewed EF contract is exactly the next unapplied migration.
+            from schema_transition import CONTRACTS
+            retired = CONTRACTS.get(service, {}).get('retiredTables', [])
+            allowed = tables[service]
+            if any(r['name'] in retired for r in rows):
+                allowed = effective_tables(service, rows, relation_history(c, service, rows), expected[service], allowed)
+                verify_retired_shape(lambda q: sql(c, db_name(service), q))
+            plans[service] = ownership_plan(service, rows, allowed)
         else:
             plans[service] = ownership_plan(service, [], tables[service])
     for service in SERVICES:
@@ -539,6 +572,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     p = sub.add_parser('render'); p.add_argument('config'); p.add_argument('output')
     p = sub.add_parser('check'); p.add_argument('config')
+    p = sub.add_parser('schema-status'); p.add_argument('config')
     for name in ('ensure', 'provision', 'publish', 'verify'):
         p = sub.add_parser(name); p.add_argument('config'); p.add_argument('credentials')
     args = parser.parse_args()
@@ -546,6 +580,7 @@ def main():
         c = load_config(args.config)
         if args.command == 'render': render(c, args.output)
         elif args.command == 'ensure': ensure(c, args.credentials)
+        elif args.command == 'schema-status': print(json.dumps(schema_status(c), sort_keys=True))
         elif args.command == 'check':
             verify_cluster(c); verify_service(c); print('PASS: one RF3 universe on three physical nodes in one Kubernetes cluster')
         else:
