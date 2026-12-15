@@ -8,6 +8,7 @@ import hashlib
 import json
 import secrets
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from config import CLUSTER_LABEL, require
 from storage import infrastructure as file_infrastructure
@@ -30,6 +31,116 @@ def list_items(c, kube, kind):
 
 def is_gateway(name):
     return name == 'local-gateway' or name.startswith('local-gateway--')
+
+
+# Startup dependencies, not every runtime HTTP call. All owner APIs can boot
+# against already-ready infrastructure; their reciprocal request paths must
+# not be turned into mutually blocking startup dependencies.
+API_COMPONENTS = frozenset(('identity-api', 'education-api', 'tasks-api',
+    'solutions-api', 'execution-api', 'ai-api', 'support-api', 'minecraft-api',
+    'files-api', 'notifications-api', 'observability-api'))
+RUNNER_COMPONENTS = frozenset(('cpp-runner', 'csharp-runner', 'java-runner',
+    'python-runner', 'pascal-runner', 'javascript-runner'))
+STARTUP_REQUIRES = {
+    **{name: frozenset() for name in API_COMPONENTS | RUNNER_COMPONENTS |
+       {'code-analyzer', 'image-analyzer', 'front', 'taskforge-node-agent'}},
+    'execution-worker': frozenset(('execution-api', 'code-analyzer')),
+    'sql-worker': frozenset(('tasks-api', 'execution-api')),
+    'rating-worker': frozenset(('solutions-api', 'tasks-api')),
+    'local-gateway': frozenset(),  # Every active application controller below.
+}
+MAX_PARALLEL = 32
+
+
+def startup_batches(names):
+    """Topological startup waves over actual enabled controller instances.
+
+    Node-scoped instances of a prerequisite must all be ready. Unknown
+    components and missing required components fail before application mutation.
+    Alphabetical ordering within a wave is for reproducible logs only.
+    """
+    names = set(names)
+    components = {}
+    for name in names:
+        component = name.split('--', 1)[0]
+        require(component in STARTUP_REQUIRES, 'Unreviewed startup component: '+name)
+        components.setdefault(component, set()).add(name)
+    deps = {}
+    for component, instances in components.items():
+        missing = STARTUP_REQUIRES[component] - components.keys()
+        require(not missing, 'Missing startup dependencies for '+component+': '+', '.join(sorted(missing)))
+        required = set().union(*(components[key] for key in STARTUP_REQUIRES[component]))
+        # Do not require an intentionally disabled language runtime to start a
+        # worker that can serve other languages. Wait for every enabled runner.
+        if component == 'execution-worker':
+            required.update(*(components[key] for key in RUNNER_COMPONENTS & components.keys()))
+        if component == 'local-gateway':
+            required = names - instances
+        # Start node-control agents only once other application controllers are
+        # restored: they have permission to change compute replicas.
+        if component == 'taskforge-node-agent':
+            required = names - instances - components.get('local-gateway', set())
+        for name in instances:
+            deps[name] = required
+    batches, ready = [], set()
+    while ready != names:
+        batch = sorted(name for name in names - ready if deps[name] <= ready)
+        require(batch, 'Cyclic startup dependencies: '+', '.join(sorted(names-ready)))
+        batches.append(batch)
+        ready.update(batch)
+    return batches
+
+
+def parallel_step(items, action, operation):
+    """Run independent controller operations concurrently with bounded fanout.
+
+    All work in this phase is joined before proceeding or reporting failure.
+    Never launch a dependent wave or clear a maintenance marker on failure.
+    """
+    items = list(items)
+    if not items:
+        return
+    errors = []
+    def run(item):
+        name, value = item
+        print(operation+' '+name, flush=True)
+        action(value)
+        print('PASS: '+operation+' '+name, flush=True)
+    with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(items))) as pool:
+        futures = {pool.submit(run, item): item[0] for item in items}
+        pending = set(futures)
+        started = time.monotonic()
+        while pending:
+            done, pending = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
+            if not done:
+                print(f'Still {operation} {int(time.monotonic()-started)}s; pending: '+
+                      ', '.join(sorted(futures[future] for future in pending)), flush=True)
+            for future in done:
+                name = futures[future]
+                try:
+                    future.result()
+                except Exception as error:
+                    # ValueError from our reviewed guards/Kube carries only
+                    # safe diagnostics. Other exceptions may carry raw data.
+                    detail = str(error) if type(error) is ValueError else type(error).__name__
+                    errors.append(name)
+                    print('FAILED: '+operation+' '+name+' ('+detail+')', flush=True)
+    require(not errors, operation+' failed for: '+', '.join(sorted(errors)))
+
+
+def wait_controller(c, kube, value):
+    kind = value['kind']
+    name = value['metadata']['name']
+    namespace = value['metadata'].get('namespace', c['namespace'])
+    target = kind.lower()+'/'+name
+    if kind == 'Deployment' and value['spec'].get('replicas', 1) == 0:
+        return
+    kube.run('-n', namespace, 'rollout', 'status', target,
+             '--timeout=600s', timeout=620, request_timeout='0')
+    if kind == 'DaemonSet':
+        active = kube.get('daemonset', name, namespace)
+        require(active and active.get('status', {}).get('desiredNumberScheduled', 0) > 0,
+                'DaemonSet has no eligible node: '+target)
 
 
 def infrastructure(c):
@@ -222,19 +333,44 @@ def resume(c, kube, release, schema):
             require(actual['spec']['template']['spec'].get('nodeSelector', {}).get(SELECTOR) in (None, record['nonce']), 'Foreign maintenance selector')
         else:
             require(actual['spec'].get('replicas', 1) in (0, item['replicas']), 'Unexpected replica count')
-    # Restore APIs/workers before the edge; no old template is ever recreated.
-    for name in sorted(record['paused'], key=lambda n: (is_gateway(n), n)):
-        actual = live_controllers(c, kube)[name]
+    # Keep intentionally disabled deployments at zero. Required dependencies
+    # cannot be satisfied by a disabled controller. Validate the entire plan
+    # before the first change, including when resuming an interrupted resume.
+    active = {name for name, item in record['paused'].items()
+              if item['kind'] != 'Deployment' or item['replicas'] > 0}
+    batches = startup_batches(active)
+
+    def restore(name):
         item = record['paused'][name]
+        actual = kube.get(item['kind'].lower(), name, c['namespace'])
+        require(actual and owned(c, actual) and actual['metadata']['uid'] == item['uid']
+                and template_hash(actual) == item['templateHash'],
+                'Controller changed; cannot resume: '+name)
         if item['kind'] == 'Deployment':
+            require(actual['spec'].get('replicas', 1) in (0, item['replicas']), 'Unexpected replica count: '+name)
             if actual['spec'].get('replicas') != item['replicas']:
                 patch_spec(c, kube, actual, {'replicas': item['replicas']})
-            if item['replicas'] == 0:
-                continue
-        elif actual['spec']['template']['spec'].get('nodeSelector', {}).get(SELECTOR) == record['nonce']:
-            patch_spec(c, kube, actual, {'template': {'spec': {'nodeSelector': {SELECTOR: None}}}})
-        kube.run('-n', c['namespace'], 'rollout', 'status', item['kind'].lower()+'/'+name,
-                 '--timeout=600s', timeout=620, request_timeout='0')
+        else:
+            selector = actual['spec']['template']['spec'].get('nodeSelector', {})
+            require(selector.get(SELECTOR) in (None, record['nonce']), 'Foreign maintenance selector: '+name)
+            if selector.get(SELECTOR) == record['nonce']:
+                patch_spec(c, kube, actual, {'template': {'spec': {'nodeSelector': {SELECTOR: None}}}})
+
+    def wait(name):
+        value = kube.get(record['paused'][name]['kind'].lower(), name, c['namespace'])
+        require(value and owned(c, value) and value['metadata']['uid'] == record['paused'][name]['uid']
+                and template_hash(value) == record['paused'][name]['templateHash'], 'Controller changed: '+name)
+        item = record['paused'][name]
+        if item['kind'] == 'Deployment':
+            require(value['spec'].get('replicas', 1) == item['replicas'], 'Replica count not restored: '+name)
+        else:
+            require(SELECTOR not in value['spec']['template']['spec'].get('nodeSelector', {}), 'Controller still paused: '+name)
+        wait_controller(c, kube, value)
+
+    for index, batch in enumerate(batches, 1):
+        print(f'Resume wave {index}/{len(batches)} ({len(batch)} controllers): '+', '.join(batch), flush=True)
+        parallel_step(((name, name) for name in batch), restore, 'Resuming:')
+        parallel_step(((name, name) for name in batch), wait, 'Waiting for:')
     kube.run('-n', c['namespace'], 'delete', 'configmap/'+NAME, '--wait=true')
     print('Saved application controllers resumed; no database or volume was reset.')
 

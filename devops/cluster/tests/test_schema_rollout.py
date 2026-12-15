@@ -103,7 +103,7 @@ class MaintenanceTests(unittest.TestCase):
         self.schema = {s: 'current' for s in tf.SERVICES}
         self.schema['solutions'] = 'deferred'
         for name, kind in [('redis','Deployment'), ('rabbitmq','Deployment'), ('seaweedfs','Deployment'),
-                           ('local-gateway','DaemonSet'), ('solutions-api','DaemonSet'), ('rating-worker','Deployment')]:
+                           ('local-gateway','DaemonSet'), ('solutions-api','DaemonSet'), ('tasks-api','DaemonSet'), ('rating-worker','Deployment')]:
             obj = {'kind': kind, 'metadata': {'name': name, 'namespace': self.c['namespace'],
                        'annotations': {config.CLUSTER_LABEL: self.c['clusterId']}},
                    'spec': {'template': {'metadata': {}, 'spec': {'containers': [{'name': name, 'image': 'fixture'}]}}}}

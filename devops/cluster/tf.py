@@ -531,17 +531,38 @@ def apply_values(c, kube, values, *, maintenance_record=None):
     for value in values:
         check_object_owner(c, kube, value)
     kube.apply({'apiVersion': 'v1', 'kind': 'List', 'items': values})
+    controllers = [value for value in values if value['kind'] in maintenance.CONTROLLERS]
+    items = [(value['kind'].lower()+'/'+value['metadata']['name'], value) for value in controllers]
     if maintenance_record:
-        for value in values:
-            maintenance.unpause_updated(c, kube, value, maintenance_record)
+        maintenance.parallel_step(items, lambda value: maintenance.unpause_updated(c, kube, value, maintenance_record), 'Activating:')
+    maintenance.parallel_step(items, lambda value: maintenance.wait_controller(c, kube, value), 'Waiting for:')
+
+
+def application_startup_plan(values):
+    """Validate the actual rendered application inventory, not a second topology."""
+    controllers = [value for value in values if value['kind'] in maintenance.CONTROLLERS]
+    by_name = {value['metadata']['name']: value for value in controllers}
+    require(len(by_name) == len(controllers), 'Duplicate application controller name')
+    require(all(value['kind'] in ('Deployment', 'DaemonSet') for value in controllers),
+            'Unexpected persistent application controller')
+    # Generator emits only active workloads. Reject a zero replica controller
+    # here rather than accidentally satisfying another service's dependency.
+    require(all(value['kind'] != 'Deployment' or value['spec'].get('replicas', 1) > 0
+                for value in controllers), 'Inactive application controller in release plan')
+    return [[by_name[name] for name in batch] for batch in maintenance.startup_batches(by_name)]
+
+
+def apply_application(c, kube, values, *, maintenance_record=None):
+    batches = application_startup_plan(values)
+    # Fail on a foreign object before starting any application wave. Establish
+    # Service DNS, configuration and RBAC first; then launch each wave as a List.
     for value in values:
-        if value['kind'] in ('Deployment', 'StatefulSet', 'DaemonSet'):
-            target = value['kind'].lower() + '/' + value['metadata']['name']
-            print('Waiting for ' + target, flush=True)
-            kube.run('-n', value['metadata']['namespace'], 'rollout', 'status', target, '--timeout=600s', timeout=620, request_timeout='0')
-            if value['kind'] == 'DaemonSet':
-                active = kube.get('daemonset', value['metadata']['name'], value['metadata']['namespace'])
-                require(active.get('status', {}).get('desiredNumberScheduled', 0) > 0, 'DaemonSet has no eligible node: ' + target)
+        check_object_owner(c, kube, value)
+    apply_values(c, kube, [value for value in values if value['kind'] not in maintenance.CONTROLLERS])
+    for index, batch in enumerate(batches, 1):
+        print(f'Application wave {index}/{len(batches)} ({len(batch)} controllers): '+
+              ', '.join(value['metadata']['name'] for value in batch), flush=True)
+        apply_values(c, kube, batch, maintenance_record=maintenance_record)
 
 
 def migrate(c, kube, path, *, selected=None):
@@ -667,6 +688,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         render(c, images_path, directory)
         if (ROOT / 'services').exists():
             validate_contract_source(ROOT)
+        application_values = resources(directory / STAGES[2]) + resources(directory / STAGES[3])
+        application_startup_plan(application_values)
         guard(c, state, kube, allow_unbound=True)
         live_api_access(c, kube)
         check_pull_secret(c, kube)
@@ -752,8 +775,7 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         if pending:
             print('DEFERRED destructive schema contracts: '+', '.join(CONTRACTS[s]['migration'] for s in sorted(pending)), flush=True)
             print('Retaining old tables. Updating application code without applying these migrations.', flush=True)
-        apply_stage(c, kube, directory / STAGES[2], maintenance_record=maintenance_record)
-        apply_stage(c, kube, directory / STAGES[3], maintenance_record=maintenance_record)
+        apply_application(c, kube, application_values, maintenance_record=maintenance_record)
         prune_workloads(c, kube, directory)
         subprocess.run([sys.executable, str(DATABASE), 'verify', str(config_path), str(state / 'db-credentials.json')],
                        check=True, env=environment(c))
