@@ -1,3 +1,4 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -49,7 +50,7 @@ internal static partial class SolutionsApiEndpoints
         app.MapGet("/api/internal/solutions/code-verdict-reconciliation/ready", () =>
             Microsoft.AspNetCore.Http.Results.Ok(new { supported = true }));
 
-        app.MapPost("/api/internal/quotas/consume", async (QuotaMutationRequest request, HttpContext http, IConfiguration cfg, SolutionsDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/internal/quotas/consume", async (QuotaMutationRequest request, HttpContext http, IConfiguration cfg, NodeTopEnergy topEnergy, CancellationToken ct) =>
         {
             if (request.UserId == Guid.Empty)
             {
@@ -58,13 +59,17 @@ internal static partial class SolutionsApiEndpoints
 
             var bucket = string.Equals(request.Bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
             var policy = QuotaPolicy(cfg, bucket);
-            var result = await ConsumeQuotaAsync(db, request.UserId, bucket, policy.Capacity, policy.Interval, request.Amount, ct);
+            if (bucket == "tasks" && (request.OperationId is null || request.OperationId == Guid.Empty))
+                return Problem(400, "QUOTA_OPERATION_REQUIRED", "quotas.consume", "Требуется идентификатор списания энергии.");
+            var result = bucket == "tasks"
+                ? (await topEnergy.ReserveTaskAsync(request.UserId, request.OperationId!.Value, "sync", request.Amount, cfg, ct)).Result
+                : await topEnergy.ExecuteAsync(request.UserId, "spend", policy.Capacity, policy.Interval, request.Amount, null, TimeSpan.Zero, ct);
             WriteQuotaHeaders(http.Response, result.quota);
             if (!result.consumed) return QuotaExceeded(result.quota);
             return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, consumed = true, quota = result.quota, request.Reason });
         });
 
-        app.MapPost("/api/internal/quotas/refund", async (QuotaMutationRequest request, HttpContext http, IConfiguration cfg, SolutionsDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/internal/quotas/refund", async (QuotaMutationRequest request, HttpContext http, IConfiguration cfg, NodeTopEnergy topEnergy, CancellationToken ct) =>
         {
             if (request.UserId == Guid.Empty)
             {
@@ -73,7 +78,16 @@ internal static partial class SolutionsApiEndpoints
 
             var bucket = string.Equals(request.Bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
             var policy = QuotaPolicy(cfg, bucket);
-            var quota = await RefundQuotaAsync(db, request.UserId, bucket, policy.Capacity, policy.Interval, request.Amount, ct);
+            if (bucket == "tasks")
+            {
+                if (request.OperationId is null || request.OperationId == Guid.Empty)
+                    return Problem(400, "QUOTA_OPERATION_REQUIRED", "quotas.refund", "Требуется идентификатор списания энергии.");
+                var receipt = new TaskEnergyReceipt(request.UserId, request.OperationId.Value, request.OperationId.Value, "sync", request.Amount);
+                var mutation = await topEnergy.CompleteTaskAsync(receipt, true, cfg, ct);
+                WriteQuotaHeaders(http.Response, mutation.Result.quota);
+                return HttpResults.Ok(new { ok = true, refunded = mutation.Result.consumed, quota = mutation.Result.quota, request.Reason });
+            }
+            var quota = (await topEnergy.ExecuteAsync(request.UserId, "refund", policy.Capacity, policy.Interval, request.Amount, null, TimeSpan.Zero, ct)).quota;
             WriteQuotaHeaders(http.Response, quota);
             return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, refunded = true, quota, request.Reason });
         });
@@ -156,6 +170,8 @@ internal static partial class SolutionsApiEndpoints
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
             notifications.Publish(submissionId);
+            await TaskEnergyResultRecovery.ObserveAsync(http.RequestServices.GetRequiredService<NodeTopEnergy>(), sub.Id, sub.UserId, sub.Status,
+                http.RequestServices.GetRequiredService<IConfiguration>(), queueLogger, ct);
             queueLogger.LogInformation("[TFQUEUE] VERDICT_COMMITTED submission={SubmissionId} job={JobId} worker={Worker} previous={PreviousVerdict} verdict={Verdict} score={Score} reconciliation={Reconciliation} createdAt={CreatedAt:O}",
                 submissionId, jobId, worker, previous, sub.Status, sub.Score, request.OnlyIfPending, sub.CreatedAt);
             if (sub.UserId.HasValue)

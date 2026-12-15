@@ -73,6 +73,7 @@ public sealed class SubmissionCompletionSignalTests
     }
 
     [RedisFact]
+    [Trait("Category", "Redis")]
     public async Task CommittedVerdictWakesAReaderOnAnotherReplicaWithoutPolling()
     {
         using var connectionA = await ConnectionMultiplexer.ConnectAsync(RedisFactAttribute.ConnectionString());

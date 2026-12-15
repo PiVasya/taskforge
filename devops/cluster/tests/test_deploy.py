@@ -251,6 +251,15 @@ class DeployTests(unittest.TestCase):
         self.assertNotIn('cluster-init', actual)
         self.assertNotIn('cluster-cidr', actual)
 
+    def test_full_api_and_rating_worker_require_local_database(self):
+        for role in ('fullApi', 'storageNode'):
+            c = example()
+            c['nodes'].append({'name': 'compute-4', 'vpnAddress': '10.80.0.5', 'sshHost': 'pivasya@10.80.0.5',
+                               'roles': {'server': False, 'fullApi': role == 'fullApi', 'compute': True, 'database': False}})
+            if role == 'storageNode': c['storageNode'] = 'compute-4'
+            with self.assertRaisesRegex(ValueError, 'local database TServer'):
+                config.validate(c)
+
     def test_bootstrap_initializes_only_first_server_with_same_network_flags(self):
         c = example()
         first = bootstrap.k3s_config(c, c['nodes'][0], True)
@@ -465,6 +474,23 @@ class DeployTests(unittest.TestCase):
             tf.ensure_secret(c, kube, 'taskforge-app-secrets', {'token': 'new'})
         self.assertEqual(kube.writes, [])
 
+    def test_energy_credentials_are_separate_and_never_implicitly_rotated(self):
+        c = example()
+        kube = RolloutKube(c)
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary)
+            tf.ensure_energy_secret(c, state, kube)
+            path = state / 'energy-redis-credentials.json'
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(len(json.loads(path.read_text())['password']), 64)
+            self.assertEqual(len(kube.writes), 1)
+            tf.ensure_energy_secret(c, state, kube)
+            self.assertEqual(len(kube.writes), 1)
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, 'no automatic rotation'):
+                tf.ensure_energy_secret(c, state, kube)
+            self.assertEqual(len(kube.writes), 1)
+
     def test_completed_migration_is_not_deleted_or_executed_again(self):
         c = example()
         kube = MemoryKube(c)
@@ -530,7 +556,7 @@ class DeployTests(unittest.TestCase):
             selected = operator / 'active-cluster.json'
             selected.write_text(json.dumps(c))
             contaminants = ('cluster.json', 'images.json', 'application-credentials.json',
-                            'db-credentials.json', 'code-analyzer-private.pem', 'server-token',
+                            'db-credentials.json', 'energy-redis-credentials.json', 'code-analyzer-private.pem', 'server-token',
                             'kubeconfig', 'cluster-binding.json', 'rendered/secrets.json',
                             'state/anything.json', '__pycache__/tf.pyc')
             for relative in contaminants:

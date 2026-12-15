@@ -78,6 +78,10 @@ def validate(raw):
     require(any(n['roles']['fullApi'] for n in c['nodes']), 'At least one full-API node is required')
     require(any(n['roles']['compute'] for n in c['nodes']), 'At least one compute node is required')
     require(c['storageNode'] in names, 'storageNode must be a configured physical node')
+    require(all(n['roles']['database'] for n in c['nodes'] if n['roles']['fullApi']),
+            'Every full-API node requires a local database TServer')
+    require(any(n['name'] == c['storageNode'] and n['roles']['database'] for n in c['nodes']),
+            'storageNode requires a local database TServer for rating-worker')
     db = c['database']
     require(db.get('mode') in ('new', 'existing'), 'database.mode must be new or existing')
     require(db['chartVersion'] == '2026.1.2', 'Use the reviewed Yugabyte chart 2026.1.2')

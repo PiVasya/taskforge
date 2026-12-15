@@ -431,40 +431,6 @@ namespace TaskForge.Solutions.Api.Migrations
                     b.ToTable("UserImageTaskSolutions", (string)null);
                 });
 
-            modelBuilder.Entity("TaskForge.Solutions.Api.Domain.UserQuotaBucket", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uuid");
-
-                    b.Property<string>("BucketType")
-                        .IsRequired()
-                        .HasMaxLength(40)
-                        .HasColumnType("character varying(40)");
-
-                    b.Property<DateTimeOffset>("CreatedAtUtc")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<DateTimeOffset>("LastRefillAtUtc")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<int>("Tokens")
-                        .HasColumnType("integer");
-
-                    b.Property<DateTimeOffset>("UpdatedAtUtc")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<Guid>("UserId")
-                        .HasColumnType("uuid");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("UserId", "BucketType")
-                        .IsUnique();
-
-                    b.ToTable("UserQuotaBuckets", (string)null);
-                });
-
             modelBuilder.Entity("TaskForge.Solutions.Api.Domain.UserRating", b =>
                 {
                     b.Property<Guid>("UserId")

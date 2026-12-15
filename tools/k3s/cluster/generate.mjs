@@ -8,7 +8,7 @@ import {isIP} from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {DATABASE_SERVICES,toYaml} from '../manifest.mjs';
 import {buildLocalManifests,localImageNames,LOCAL_NAMESPACE,LOCAL_IMAGE_PREFIX,
-  LOCAL_IMAGE_TAG,EXECUTION_IMAGES,LANGUAGE_RUNNERS,gatewayConfig as renderGatewayConfig} from '../local/generate.mjs';
+  LOCAL_IMAGE_TAG,EXECUTION_IMAGES,LANGUAGE_RUNNERS,energyRedisName,energyRedisResources,isolateEnergyRedis,gatewayConfig as renderGatewayConfig} from '../local/generate.mjs';
 
 const member='taskforge.io/member', owner='taskforge.io/node', workload='taskforge.io/workload';
 const apiNames=new Set(DATABASE_SERVICES.map(s=>s.name));
@@ -52,6 +52,8 @@ export function validateClusterOptions(c,images){
  assert(c.nodes.some(n=>n.roles.fullApi),'At least one full API node is required');
  assert(c.nodes.some(n=>n.roles.compute),'At least one compute node is required');
  assert(names.has(c.storageNode),'storageNode must exist in the inventory');
+ assert(c.nodes.filter(n=>n.roles.fullApi).every(n=>n.roles.database),'Every full-API node requires a local database TServer');
+ assert(c.nodes.find(n=>n.name===c.storageNode).roles.database,'storageNode requires a local database TServer for rating-worker');
  assert(Array.isArray(c.apiAccess)&&c.apiAccess.length>0&&c.apiAccess.length<=10,'Exact API service and endpoint addresses are required');
  for(const a of c.apiAccess)assert(isIP(a.ip)!==0 && !['0.0.0.0','::'].includes(a.ip)&&Number.isInteger(a.port)&&a.port>0&&a.port<=65535,'Invalid API address');
  let url;try{url=new URL(c.publicUrl);}catch{throw new Error('publicUrl must be an origin');}
@@ -61,6 +63,42 @@ export function validateClusterOptions(c,images){
  const expected=localImageNames('all-api');
  assert(images&&typeof images==='object'&&!Array.isArray(images)&&JSON.stringify(Object.keys(images).sort())===JSON.stringify(expected),'Release image inventory must contain the complete application set');
  for(const name of expected)assert(immutable(images[name])&&[`${LOCAL_IMAGE_PREFIX}/${name}:`,`${LOCAL_IMAGE_PREFIX}/${name}@`].some(prefix=>images[name].startsWith(prefix)),'Invalid immutable application image: '+name);
+}
+
+export {energyRedisName};
+
+function addNodeEnergy(files,config){
+ // The old shared Redis still carries security and cross-node events. It must
+ // not be removed or repointed until those consumers have a replacement.
+ const namespace=config.namespace;
+ const secret=(name,key)=>({name,valueFrom:{secretKeyRef:{name:'taskforge-energy-redis',key}}});
+ for(const n of config.nodes.filter(n=>n.roles.fullApi)){
+  const resources=energyRedisResources(namespace,n.name,'taskforge-energy-redis','password');
+  const pod=podOf(resources[0]);
+  pin(pod,n.name);
+  pod.nodeSelector['taskforge.io/full-api']='true';
+  files.infra.push(...resources);
+ }
+ isolateEnergyRedis(files.infra,namespace);
+ const solutions=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='solutions-api');
+ podOf(solutions).containers[0].env.push({name:'Quotas__Top__Storage',value:'NodeRedis'},
+  {name:'Quotas__Tasks__Storage',value:'NodeRedis'},
+  {name:'EnergyRedis__Node',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}},secret('EnergyRedis__Password','password'));
+ // Only the energy-bearing call paths require hard locality. Ordinary result
+ // delivery, internal service discovery and compute-only callers retain their
+ // existing healthy endpoint routing.
+ for(const name of ['solutions-api','tasks-api','execution-api']){
+  const api=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name===name);
+  api.spec.template.metadata.labels['taskforge.io/node-energy']='true';
+  const service=clone(files.apps.find(o=>o.kind==='Service'&&o.metadata.name===name));
+  service.metadata.name=name+'-energy';
+  service.spec.selector['taskforge.io/node-energy']='true';
+  delete service.spec.trafficDistribution;
+  service.spec.internalTrafficPolicy='Local';
+  files.apps.push(service);
+ }
+ const appConfig=files.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config');
+ Object.assign(appConfig.data,{Cluster__NodeLocalEnergy:'true',Services__SolutionsEnergyApi:'http://solutions-api-energy:8080',Services__TasksEnergyApi:'http://tasks-api-energy:8080'});
 }
 
 function rebase(value,c,key=''){
@@ -156,7 +194,7 @@ export function buildClusterManifests(config,imageMap){
  validateClusterOptions(config,imageMap);
  // The same builder supplies split RSA secrets, deny-egress student runtimes,
  // immutable SQL profiles, fixed HTTP endpoints and normal Kubernetes Services.
- const files=rebase(buildLocalManifests('all-api',config.apiAccess,config.sqlImages),config);
+ const files=rebase(buildLocalManifests('all-api',config.apiAccess,config.sqlImages,null,undefined,false),config);
  files.profile='single-cluster';
  const minecraftEnabled=config.minecraftEnabled===true;
  // Keep service and DB inventory intact; only pause the Minecraft workload.
@@ -190,9 +228,10 @@ export function buildClusterManifests(config,imageMap){
    service.spec.trafficDistribution='PreferSameNode';
  }
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
+ addNodeEnergy(files,config);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
- const site=configuredGateway(minecraftEnabled?gatewayConfig.data['site.conf']:rebase(renderGatewayConfig(false),config),config.publicUrl);
+ const site=configuredGateway(rebase(renderGatewayConfig(minecraftEnabled,true),config),config.publicUrl);
  gatewayConfig.data['site.conf']=site;
  gateway.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256']=createHash('sha256').update(site).digest('hex');
  // Explicit ingress is opt-in. The default is reachable by port-forward only.
@@ -248,7 +287,7 @@ export function writeClusterFiles(config,imageMap,outdir){
  const inventory={schemaVersion:1,profile:files.profile,clusterName:config.clusterName,namespace:config.namespace,dbNamespace:config.dbNamespace,
   releaseId:config.releaseId,databases:files.dbNames,images:[...new Set(all.flatMap(o=>podOf(o)?[...podOf(o).containers,...(podOf(o).initContainers||[])].map(c=>c.image):[]))].sort(),
   resources:all.map(o=>({kind:o.kind,name:o.metadata.name,namespace:o.metadata.namespace||null})),
-  limitations:['Redis, RabbitMQ and SeaweedFS each have one persistent member pinned to storageNode. They are not highly available.'],
+  limitations:['Shared Redis, RabbitMQ and SeaweedFS each have one persistent member pinned to storageNode. They are not highly available.', 'Tasks/top energy uses independent ephemeral Redis per full-API node. Other shared Redis consumers are not migrated yet.'],
   nodes:config.nodes.map(n=>({name:n.name,roles:n.roles}))};
  fs.writeFileSync(path.join(outdir,'inventory.json'),JSON.stringify(inventory,null,2)+'\n');
  return files;

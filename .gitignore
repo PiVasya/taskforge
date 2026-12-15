@@ -695,5 +695,6 @@ credentials.env
 devops/cluster/cluster.json
 devops/cluster/images.json
 devops/cluster/secrets.json
+energy-redis-credentials.json
 devops/cluster/rendered/
 devops/cluster/state/

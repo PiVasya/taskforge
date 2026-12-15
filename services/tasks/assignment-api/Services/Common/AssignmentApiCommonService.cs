@@ -161,6 +161,15 @@ internal static class AssignmentApiCommonService
         if (!string.IsNullOrWhiteSpace(key)) msg.Headers.TryAddWithoutValidation("X-Internal-Key", key);
     }
 
+    private static readonly object TaskEnergyOperationKey = new();
+
+    private static string? TaskEnergyUrl(IConfiguration cfg)
+    {
+        var local = cfg["Services:SolutionsEnergyApi"];
+        if (!string.IsNullOrWhiteSpace(local)) return local.TrimEnd('/');
+        return cfg.GetValue("Cluster:NodeLocalEnergy", false) ? null : ServiceUrl(cfg, "SolutionsApi", "http://solutions-api:8080");
+    }
+
     internal static async Task<IResult?> ConsumeTaskEnergyAsync(
         HttpContext http,
         IConfiguration cfg,
@@ -172,14 +181,17 @@ internal static class AssignmentApiCommonService
         var principal = TaskForgeRequestSecurity.ValidateUser(http, cfg);
         if (principal != null && (TaskForgeRequestSecurity.HasAnyRole(principal, "Admin") || HasUnlimitedAiTaskEnergy(http, cfg))) return null;
 
-        var baseUrl = ServiceUrl(cfg, "SolutionsApi", "http://solutions-api:8080");
+        var baseUrl = TaskEnergyUrl(cfg);
+        if (baseUrl is null) return Problem(503, "QUOTA_SERVICE_UNAVAILABLE", "quotas.consume", "Локальный сервис энергии недоступен.");
+        var operationId = Guid.NewGuid();
+        http.Items[TaskEnergyOperationKey] = operationId;
         try
         {
             var client = httpFactory.CreateClient();
             client.Timeout = TimeSpan.FromSeconds(System.Math.Clamp(cfg.GetValue("Quotas:RequestTimeoutSeconds", 8), 2, 30));
             using var msg = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/api/internal/quotas/consume")
             {
-                Content = JsonContent.Create(new { userId, bucket = "tasks", amount = 1, reason }, options: JsonOptions())
+                Content = JsonContent.Create(new { userId, bucket = "tasks", amount = 1, reason, operationId }, options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
             using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
@@ -200,7 +212,8 @@ internal static class AssignmentApiCommonService
         }
         catch (Exception ex)
         {
-            return Problem(503, "QUOTA_SERVICE_UNAVAILABLE", "quotas.consume", "Не удалось проверить энергию для решения задания.", ex.Message);
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.TaskEnergy").LogWarning("Task energy consume unavailable: {ErrorType}", ex.GetType().Name);
+            return Problem(503, "QUOTA_SERVICE_UNAVAILABLE", "quotas.consume", "Не удалось проверить энергию для решения задания.");
         }
     }
 
@@ -215,21 +228,25 @@ internal static class AssignmentApiCommonService
         var principal = TaskForgeRequestSecurity.ValidateUser(http, cfg);
         if (principal != null && (TaskForgeRequestSecurity.HasAnyRole(principal, "Admin") || HasUnlimitedAiTaskEnergy(http, cfg))) return;
 
-        var baseUrl = ServiceUrl(cfg, "SolutionsApi", "http://solutions-api:8080");
+        var baseUrl = TaskEnergyUrl(cfg);
+        if (baseUrl is null || !http.Items.TryGetValue(TaskEnergyOperationKey, out var value) || value is not Guid operationId) return;
         try
         {
             var client = httpFactory.CreateClient();
             client.Timeout = TimeSpan.FromSeconds(System.Math.Clamp(cfg.GetValue("Quotas:RequestTimeoutSeconds", 8), 2, 30));
             using var msg = new HttpRequestMessage(HttpMethod.Post, baseUrl + "/api/internal/quotas/refund")
             {
-                Content = JsonContent.Create(new { userId, bucket = "tasks", amount = 1, reason }, options: JsonOptions())
+                Content = JsonContent.Create(new { userId, bucket = "tasks", amount = 1, reason, operationId }, options: JsonOptions())
             };
             AddInternalKey(msg, cfg);
             using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(msg, ct));
             CopyQuotaHeaders(response, http.Response);
+            if (!response.IsSuccessStatusCode)
+                http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.TaskEnergy").LogWarning("Local task energy refund rejected: {Status}", (int)response.StatusCode);
         }
-        catch
+        catch (Exception ex)
         {
+            http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.TaskEnergy").LogWarning("Local task energy refund unavailable: {ErrorType}", ex.GetType().Name);
         }
     }
 

@@ -123,7 +123,9 @@ internal static partial class ExecutionApiEndpoints
     internal static async Task<HttpStatusCode> AdmitCompilerLaunchAsync(IHttpClientFactory factory,
         IConfiguration cfg, InteractiveSessionPayload session, ClaimsPrincipal user, CancellationToken ct)
     {
-        var url = (cfg["Services:SolutionsApi"] ?? cfg["ServiceUrls:SolutionsApi"] ?? "http://solutions-api:8080").TrimEnd('/');
+        var local = cfg["Services:SolutionsEnergyApi"];
+        if (cfg.GetValue("Cluster:NodeLocalEnergy", false) && string.IsNullOrWhiteSpace(local)) return HttpStatusCode.ServiceUnavailable;
+        var url = (local ?? cfg["Services:SolutionsApi"] ?? cfg["ServiceUrls:SolutionsApi"] ?? "http://solutions-api:8080").TrimEnd('/');
         var key = cfg["InternalApi:Key"] ?? cfg["TaskForgeInternalApi:ApiKey"] ?? cfg["TaskForge:InternalKey"] ?? Environment.GetEnvironmentVariable("TASKFORGE_INTERNAL_KEY");
         if (string.IsNullOrWhiteSpace(key)) return HttpStatusCode.ServiceUnavailable;
         using var request = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/internal/solutions/compiler-launch")

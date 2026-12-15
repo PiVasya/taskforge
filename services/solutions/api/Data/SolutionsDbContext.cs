@@ -18,7 +18,6 @@ public sealed class SolutionsDbContext(DbContextOptions<SolutionsDbContext> opti
     public DbSet<TaskAttempt> TaskAttempts => Set<TaskAttempt>();
     public DbSet<Badge> Badges => Set<Badge>();
     public DbSet<UserBadge> UserBadges => Set<UserBadge>();
-    public DbSet<UserQuotaBucket> UserQuotaBuckets => Set<UserQuotaBucket>();
     public DbSet<UserImageTaskSolution> ImageSolutions => Set<UserImageTaskSolution>();
 
     // A state change and its feed event are committed by ONE SaveChanges transaction.
@@ -212,14 +211,6 @@ public sealed class SolutionsDbContext(DbContextOptions<SolutionsDbContext> opti
             entity.ToTable("UserBadges");
             entity.HasKey(x => x.Id);
             entity.HasIndex(x => new { x.UserId, x.BadgeId }).IsUnique();
-        });
-
-        modelBuilder.Entity<UserQuotaBucket>(entity =>
-        {
-            entity.ToTable("UserQuotaBuckets");
-            entity.HasKey(x => x.Id);
-            entity.HasIndex(x => new { x.UserId, x.BucketType }).IsUnique();
-            entity.Property(x => x.BucketType).HasMaxLength(40).IsRequired();
         });
 
         modelBuilder.Entity<UserImageTaskSolution>(entity =>

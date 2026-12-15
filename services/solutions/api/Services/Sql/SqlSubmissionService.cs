@@ -1,3 +1,4 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Security.Cryptography;
 using System.Diagnostics;
 using System.Text;
@@ -115,19 +116,14 @@ internal static class SqlSubmissionService
     {
         if (!IsPendingVerdict(sub.Status)) return;
         var charged = WasCharged(sub.ResultJson);
-        // Caller owns a transaction and a submission row lock. Retried delivery cannot refund twice.
-        if (verdict == "JudgeUnavailable" && charged && sub.UserId.HasValue)
-        {
-            var policy = QuotaPolicy(cfg, "tasks");
-            await RefundQuotaAsync(db, sub.UserId.Value, "tasks", policy.Capacity, policy.Interval, 1, ct);
-        }
         sub.Status = verdict;
         sub.Score = verdict == "Accepted" ? 100 : 0;
         sub.ResultJson = SqlWire.Serialize(new
         {
             kind = "sql", verdict, score = sub.Score, passed = verdict == "Accepted", pending = false,
             engineProfileId = sub.SqlEngineProfileId, specVersionId = sub.SqlSpecVersionId,
-            executionTarget = sub.ExecutionTarget, energyRefunded = verdict == "JudgeUnavailable" && charged,
+            executionTarget = sub.ExecutionTarget, energyRefunded = false,
+            energyRefundDeferredToOrigin = verdict == "JudgeUnavailable" && charged,
             sql = result
         });
         if (sub.UserId.HasValue) await MarkRatingDirtyAsync(db, sub.UserId.Value, "sql-verdict", sub.AssignmentId, ct);
@@ -176,6 +172,8 @@ internal sealed class SqlSubmissionDispatcher(IServiceScopeFactory scopes, ILogg
                                     SqlWire.Element(new { error = new { code = "SQL_QUEUE_UNAVAILABLE", message = "SQL execution is temporarily unavailable. No grade was awarded." } }), stoppingToken);
                             await tx.CommitAsync(stoppingToken);
                             scope.ServiceProvider.GetRequiredService<SubmissionCompletionSignal>().Publish(id);
+                            await TaskEnergyResultRecovery.ObserveAsync(scope.ServiceProvider.GetRequiredService<NodeTopEnergy>(), locked.Id,
+                                locked.UserId, locked.Status, cfg, log, stoppingToken);
                         }
                     }
                 });

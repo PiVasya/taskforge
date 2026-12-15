@@ -1,10 +1,9 @@
-using Microsoft.Extensions.Caching.Memory;
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Caching.Distributed;
 using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Domain;
 using TaskForge.Solutions.Api.Services.Results;
@@ -21,28 +20,6 @@ namespace TaskForge.Solutions.Api.Services.Common;
 
 internal static class SolutionsApiCommonService
 {
-    // Fixed lock stripes avoid retaining one SemaphoreSlim for every user ever seen.
-    // Each key always maps to the same stripe while the process is running; no lock
-    // can be evicted while an operation is waiting for or holding it.
-    private static readonly SemaphoreSlim[] LeaderboardViewGates = CreateGates();
-    private static readonly MemoryCache LeaderboardViewFallback = new(new MemoryCacheOptions
-    {
-        SizeLimit = 8192,
-        CompactionPercentage = 0.25
-    });
-
-    private static SemaphoreSlim[] CreateGates()
-        => Enumerable.Range(0, 256).Select(static _ => new SemaphoreSlim(1, 1)).ToArray();
-
-    private static SemaphoreSlim LeaderboardViewGate(Guid userId)
-        => LeaderboardViewGates[(int)((uint)userId.GetHashCode() % (uint)LeaderboardViewGates.Length)];
-
-    private static void RememberLeaderboardView(string key, DateTimeOffset expiresAt)
-        => LeaderboardViewFallback.Set(key, expiresAt, new MemoryCacheEntryOptions
-        {
-            AbsoluteExpiration = expiresAt,
-            Size = 1
-        });
     internal static IResult? CheckUserRateLimit(HttpContext http, IConfiguration cfg, string bucket)
     {
         if (HasUnlimitedTaskRateLimit(http, cfg))
@@ -271,225 +248,39 @@ internal static class SolutionsApiCommonService
         return new QuotaView(normalized, capacity, capacity, 0, DateTimeOffset.UtcNow, true, true);
     }
 
-    // Every ordinary quota writer (including assignment submission, compiler,
-    // refunds and refill-on-read) must lock the same durable row. A local
-    // SemaphoreSlim cannot protect shared YSQL balances across API replicas.
-    private static async Task<UserQuotaBucket> LockQuotaRowAsync(SolutionsDbContext db,
-        Guid userId, string bucket, int capacity, CancellationToken ct)
-    {
-        var row = await db.UserQuotaBuckets
-            .FromSqlInterpolated($"SELECT * FROM \"UserQuotaBuckets\" WHERE \"UserId\" = {userId} AND \"BucketType\" = {bucket} FOR UPDATE")
-            .AsNoTracking().SingleOrDefaultAsync(ct);
-        if (row is null)
-        {
-            var now = DateTimeOffset.UtcNow;
-            await db.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO "UserQuotaBuckets" ("Id", "UserId", "BucketType", "Tokens", "LastRefillAtUtc", "CreatedAtUtc", "UpdatedAtUtc")
-                VALUES ({Guid.NewGuid()}, {userId}, {bucket}, {capacity}, {now}, {now}, {now})
-                ON CONFLICT ("UserId", "BucketType") DO NOTHING
-                """, ct);
-            row = await db.UserQuotaBuckets
-                .FromSqlInterpolated($"SELECT * FROM \"UserQuotaBuckets\" WHERE \"UserId\" = {userId} AND \"BucketType\" = {bucket} FOR UPDATE")
-                .AsNoTracking().SingleAsync(ct);
-        }
-        // A caller may already have read the bucket in this DbContext.
-        var tracked = db.UserQuotaBuckets.Local.FirstOrDefault(x => x.Id == row.Id);
-        if (tracked is not null)
-        {
-            var entry = db.Entry(tracked);
-            entry.CurrentValues.SetValues(row);
-            entry.OriginalValues.SetValues(row);
-            entry.State = EntityState.Unchanged;
-            return tracked;
-        }
-        db.UserQuotaBuckets.Attach(row);
-        return row;
-    }
-
-    internal static async Task<QuotaView> StatusFor(SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval, CancellationToken ct = default)
-    {
-        var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
-        await using var tx = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(ct) : null;
-        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
-        var now = DateTimeOffset.UtcNow;
-        if (ApplyQuotaRefill(row, capacity, interval, now)) await db.SaveChangesAsync(ct);
-        if (tx is not null) await tx.CommitAsync(ct);
-        return BuildQuotaView(row, normalized, capacity, interval, now);
-    }
-
-    internal static async Task<QuotaMutationResult> ConsumeLeaderboardViewQuotaAsync(
-        SolutionsDbContext db,
-        IDistributedCache cache,
-        IConfiguration cfg,
-        Guid userId,
-        Guid? viewId,
-        CancellationToken ct = default)
-    {
-        var policy = QuotaPolicy(cfg, "top");
-        if (!viewId.HasValue || viewId.Value == Guid.Empty)
-        {
-            return await ConsumeQuotaAsync(db, userId, "top", policy.Capacity, policy.Interval, 1, ct);
-        }
-
-        var ttlSeconds = System.Math.Clamp(cfg.GetValue("Quotas:Top:ViewSessionSeconds", 7200), 60, 86400);
-        var expiresAt = DateTimeOffset.UtcNow.AddSeconds(ttlSeconds);
-        var key = TaskForgeCache.Key("leaderboard-view", userId, viewId.Value);
-        var gate = LeaderboardViewGate(userId);
-        await gate.WaitAsync(ct);
-        try
-        {
-            var now = DateTimeOffset.UtcNow;
-            if (LeaderboardViewFallback.TryGetValue(key, out DateTimeOffset localExpiry))
-            {
-                if (localExpiry > now)
-                {
-                    var current = await StatusFor(db, userId, "top", policy.Capacity, policy.Interval, ct);
-                    return new QuotaMutationResult(true, current);
-                }
-                LeaderboardViewFallback.Remove(key);
-            }
-
-            try
-            {
-                var cached = await TaskForgeLatency.MeasureAsync("cache", "get", () => cache.GetStringAsync(key, ct));
-                if (!string.IsNullOrWhiteSpace(cached))
-                {
-                    RememberLeaderboardView(key, expiresAt);
-                    var current = await StatusFor(db, userId, "top", policy.Capacity, policy.Interval, ct);
-                    return new QuotaMutationResult(true, current);
-                }
-            }
-            catch
-            {
-                // Redis/cache outage must not break the leaderboard. The local marker below
-                // still prevents repeat charges while this solutions-api instance is alive.
-            }
-
-            var consumed = await ConsumeQuotaAsync(db, userId, "top", policy.Capacity, policy.Interval, 1, ct);
-            if (!consumed.consumed) return consumed;
-
-            RememberLeaderboardView(key, expiresAt);
-            try
-            {
-                await TaskForgeLatency.MeasureAsync("cache", "set", () => cache.SetStringAsync(
-                    key,
-                    "1",
-                    new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(ttlSeconds) },
-                    ct));
-            }
-            catch
-            {
-                // The in-process fallback above is enough for a single instance and keeps
-                // the user flow working until Redis becomes available again.
-            }
-
-            return consumed;
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    private static QuotaMutationResult DebitQuota(UserQuotaBucket row, string bucket,
-        int capacity, TimeSpan interval, int amount, DateTimeOffset now)
-    {
-        ApplyQuotaRefill(row, capacity, interval, now);
-        var consumed = row.Tokens >= amount;
-        if (consumed)
-        {
-            if (row.Tokens >= capacity) row.LastRefillAtUtc = now;
-            row.Tokens -= amount;
-        }
-        row.UpdatedAtUtc = now;
-        return new QuotaMutationResult(consumed, BuildQuotaView(row, bucket, capacity, interval, now));
-    }
-
-    // Admission can persist the quota debit and the new submission with one
-    // SaveChanges. The caller must commit both, or roll back both, together.
-    internal static async Task<QuotaMutationResult> StageQuotaDebitAsync(
-        SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval,
-        int amount = 1, CancellationToken ct = default)
-    {
-        if (db.Database.CurrentTransaction is null)
-            throw new InvalidOperationException("Staged quota debit requires the submission transaction.");
-        var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
-        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
-        return DebitQuota(row, normalized, capacity, interval, System.Math.Clamp(amount, 1, capacity), DateTimeOffset.UtcNow);
-    }
-
-    internal static async Task<QuotaMutationResult> ConsumeQuotaAsync(
-        SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval,
-        int amount = 1, CancellationToken ct = default)
-    {
-        var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
-        amount = System.Math.Clamp(amount, 1, capacity);
-        await using var tx = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(ct) : null;
-        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
-        var result = DebitQuota(row, normalized, capacity, interval, amount, DateTimeOffset.UtcNow);
-        await db.SaveChangesAsync(ct);
-        if (tx is not null) await tx.CommitAsync(ct);
-        return result;
-    }
-
-    internal static async Task<QuotaView> RefundQuotaAsync(
-        SolutionsDbContext db, Guid userId, string bucket, int capacity, TimeSpan interval,
-        int amount = 1, CancellationToken ct = default)
-    {
-        var normalized = string.Equals(bucket, "top", StringComparison.OrdinalIgnoreCase) ? "top" : "tasks";
-        amount = System.Math.Clamp(amount, 1, capacity);
-        await using var tx = db.Database.CurrentTransaction is null ? await db.Database.BeginTransactionAsync(ct) : null;
-        var row = await LockQuotaRowAsync(db, userId, normalized, capacity, ct);
-        var now = DateTimeOffset.UtcNow;
-        ApplyQuotaRefill(row, capacity, interval, now);
-        row.Tokens = System.Math.Min(capacity, row.Tokens + amount);
-        row.UpdatedAtUtc = now;
-        await db.SaveChangesAsync(ct);
-        if (tx is not null) await tx.CommitAsync(ct);
-        return BuildQuotaView(row, normalized, capacity, interval, now);
-    }
-
-    // One session ID = one admission. Debit, history and the admin outbox are
-    // committed together, before Execution may send user code to a runner.
+    // The durable submission and admin feed commit together; the local Redis
+    // debit is compensated on a confirmed rollback.
     internal static async Task<(bool Accepted, bool Conflict, QuotaView? Quota)> RecordCompilerLaunchAsync(
         SolutionsDbContext db, IConfiguration cfg, Guid sessionId, Guid userId,
-        string language, string code, bool unlimited, CancellationToken ct)
+        string language, string code, bool unlimited, CancellationToken ct, NodeTopEnergy energy, ILogger logger)
     {
         var policy = QuotaPolicy(cfg, "tasks");
         await using var tx = await db.Database.BeginTransactionAsync(ct);
-        var row = unlimited ? null : await LockQuotaRowAsync(db, userId, "tasks", policy.Capacity, ct);
-        var now = DateTimeOffset.UtcNow;
+        // Same immutable session ID is serialized across replicas; unrelated
+        // users/sessions never contend on a durable quota row.
+        var key = BitConverter.ToInt64(sessionId.ToByteArray(), 0);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({key})", ct);
         var existing = await db.Submissions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == sessionId, ct);
         if (existing is not null)
         {
             if (!existing.IsCompilerLaunch() || existing.UserId != userId || existing.Language != language || existing.Code != code)
                 return (false, true, null);
-            if (row is not null && ApplyQuotaRefill(row, policy.Capacity, policy.Interval, now))
-                await db.SaveChangesAsync(ct);
-            var current = row is null ? UnlimitedQuotaView("tasks", policy.Capacity)
-                : BuildQuotaView(row, "tasks", policy.Capacity, policy.Interval, now);
+            var current = unlimited ? UnlimitedQuotaView("tasks", policy.Capacity) : await energy.TaskStatusAsync(userId, cfg, ct);
             await tx.CommitAsync(ct);
             return (true, false, current);
         }
-
-        var quota = row is null ? new QuotaMutationResult(true, UnlimitedQuotaView("tasks", policy.Capacity))
-            : DebitQuota(row, "tasks", policy.Capacity, policy.Interval, 1, now);
-        if (quota.consumed)
+        var reserved = unlimited ? null : await energy.ReserveTaskAsync(userId, sessionId, "submission", 1, cfg, ct);
+        var quota = reserved?.Result ?? new QuotaMutationResult(true, UnlimitedQuotaView("tasks", policy.Capacity));
+        if (!quota.consumed) return (false, false, quota.quota);
+        db.Submissions.Add(new SolutionSubmission
         {
-            db.Submissions.Add(new SolutionSubmission
-            {
-                Id = sessionId, UserId = userId, AssignmentId = Guid.Empty,
-                ExecutionTarget = SolutionSubmission.CompilerExecutionTarget,
-                Status = SolutionSubmission.CompilerLaunchStatus,
-                Language = language, CreatedAt = now,
-                // Keep the exact launched source, just like a code solution.
-                // No stdin, output or grading data in launch history.
-                Code = code, Score = 0
-            });
-        }
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        return (quota.consumed, false, quota.quota);
+            Id = sessionId, UserId = userId, AssignmentId = Guid.Empty,
+            ExecutionTarget = SolutionSubmission.CompilerExecutionTarget, Status = SolutionSubmission.CompilerLaunchStatus,
+            Language = language, CreatedAt = DateTimeOffset.UtcNow, Code = code, Score = 0
+        });
+        await NodeTopEnergy.CommitAdmissionAsync(db, tx, energy, reserved?.Receipt, cfg, logger, ct);
+        await TaskEnergyResultRecovery.ObserveAsync(energy, sessionId, userId, SolutionSubmission.CompilerLaunchStatus, cfg, logger, ct);
+        return (true, false, quota.quota);
     }
 
     internal static void WriteQuotaHeaders(HttpResponse response, QuotaView quota)
@@ -520,37 +311,6 @@ internal static class SolutionsApiCommonService
             retryAfterSeconds = quota.retryAfterSeconds,
             nextRefillAtUtc = quota.nextRefillAtUtc
         }, statusCode: StatusCodes.Status429TooManyRequests);
-    }
-
-    private static bool ApplyQuotaRefill(UserQuotaBucket row, int capacity, TimeSpan interval, DateTimeOffset now)
-    {
-        if (row.Tokens >= capacity)
-        {
-            if (row.Tokens != capacity)
-            {
-                row.Tokens = capacity;
-                row.UpdatedAtUtc = now;
-                return true;
-            }
-            return false;
-        }
-
-        var elapsed = now - row.LastRefillAtUtc;
-        if (elapsed < interval) return false;
-        var refill = (int)System.Math.Floor(elapsed.TotalSeconds / interval.TotalSeconds);
-        if (refill <= 0) return false;
-        row.Tokens = System.Math.Min(capacity, row.Tokens + refill);
-        row.LastRefillAtUtc = row.LastRefillAtUtc.AddSeconds(refill * interval.TotalSeconds);
-        row.UpdatedAtUtc = now;
-        return true;
-    }
-
-    private static QuotaView BuildQuotaView(UserQuotaBucket row, string bucket, int capacity, TimeSpan interval, DateTimeOffset now)
-    {
-        var remaining = System.Math.Clamp(row.Tokens, 0, capacity);
-        var next = row.LastRefillAtUtc.Add(interval);
-        var retry = remaining >= capacity ? 0 : System.Math.Max(1, (int)System.Math.Ceiling((next - now).TotalSeconds));
-        return new QuotaView(bucket, remaining, capacity, retry, next, remaining > 0);
     }
 
     internal static IResult Unauthorized() => Microsoft.AspNetCore.Http.Results.Json(new { message = "Сессия истекла или вы не вошли в систему.", code = "AUTH_REQUIRED" }, statusCode: StatusCodes.Status401Unauthorized);

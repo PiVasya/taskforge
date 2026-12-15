@@ -1,3 +1,4 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using TaskForge.Realtime;
@@ -46,6 +47,8 @@ internal static partial class SolutionsApiEndpoints
             var row = await CodeSolutionService.ReadResultAsync(db, id, uid.Value, waitMs ?? 0, notifications, ct);
             if (row == null) return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Решение не найдено.", code = "SOLUTION_NOT_FOUND" });
             if (row.UserId != uid.Value) return Microsoft.AspNetCore.Http.Results.Json(new { message = "Нет доступа к этому решению.", code = "SOLUTION_FORBIDDEN" }, statusCode: 403);
+            await TaskEnergyResultRecovery.ObserveAsync(http.RequestServices.GetRequiredService<NodeTopEnergy>(), row.Id, row.UserId, row.Status, cfg,
+                http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.TaskEnergy"), ct);
             // The solve page already has the definition. Status waits return only
             // the owned result instead of refetching Tasks metadata on every poll.
             if (waitMs.HasValue) return Microsoft.AspNetCore.Http.Results.Ok(ToDto(row, IsEditor(http, cfg)));

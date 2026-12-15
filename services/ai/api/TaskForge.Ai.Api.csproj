@@ -10,6 +10,7 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="RabbitMQ.Client" Version="7.2.1" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.8">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
@@ -20,6 +21,7 @@
     <PackageReference Include="Microsoft.Extensions.Caching.StackExchangeRedis" Version="10.0.8" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../shared/Messaging/OperationDispatch.cs" Link="Shared/Messaging/OperationDispatch.cs" />
     <Compile Include="../../shared/Import/PostgresImportLock.cs" Link="Shared/Import/PostgresImportLock.cs" />
   </ItemGroup>
   <ItemGroup>

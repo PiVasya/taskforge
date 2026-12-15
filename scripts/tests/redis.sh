@@ -71,7 +71,8 @@ results="$ROOT/artifacts/test-results/redis"
 mkdir -p "$results"
 for project in \
   services/identity/api/tests/TaskForge.Identity.Api.Tests/TaskForge.Identity.Api.Tests.csproj \
-  services/execution/api/tests/TaskForge.Execution.Api.Tests/TaskForge.Execution.Api.Tests.csproj; do
+  services/execution/api/tests/TaskForge.Execution.Api.Tests/TaskForge.Execution.Api.Tests.csproj \
+  services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj; do
   name="$(basename "${project%.csproj}")"
   report="$results/$name/redis.trx"
   rm -f -- "$report"

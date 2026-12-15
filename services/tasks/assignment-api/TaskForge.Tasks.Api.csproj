@@ -10,6 +10,7 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="RabbitMQ.Client" Version="7.2.1" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.8" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.8" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.8">
@@ -23,6 +24,7 @@
     <PackageReference Include="Microsoft.AspNetCore.SignalR.StackExchangeRedis" Version="10.0.15" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../shared/Messaging/OperationDispatch.cs" Link="Shared/Messaging/OperationDispatch.cs" />
     <Compile Include="../../shared/Sql/*.cs" Link="Shared/Sql/%(Filename)%(Extension)" />
     <Compile Include="../../shared/Realtime/*.cs" Link="Shared/Realtime/%(Filename)%(Extension)" />
   </ItemGroup>

@@ -69,6 +69,7 @@ class K3sImageImpactTests(unittest.TestCase):
                          {'tasks-api', 'solutions-api'})
         self.assertEqual(affected('services/shared/Sql/Foo.cs'),
                          {'tasks-api', 'solutions-api', 'execution-api'})
+        self.assertEqual(affected('services/shared/Messaging/OperationDispatch.cs'), {'tasks-api', 'ai-api'})
         self.assertEqual(affected('services/shared/Import/Foo.cs'),
                          {'tasks-api', 'education-api', 'ai-api'})
         self.assertEqual(affected('services/shared/Cluster/Foo.cs'),

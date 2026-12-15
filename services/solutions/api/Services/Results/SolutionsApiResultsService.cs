@@ -1,3 +1,4 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -192,7 +193,7 @@ internal static class SolutionsApiResultsService
     }
 
     internal static async Task<object> GetQuotaStatus(
-        SolutionsDbContext db,
+        NodeTopEnergy topEnergy,
         Guid userId,
         IConfiguration cfg,
         bool unlimitedTasks,
@@ -204,10 +205,10 @@ internal static class SolutionsApiResultsService
         var topPolicy = QuotaPolicy(cfg, "top");
         var tasks = unlimitedTasks
             ? UnlimitedQuotaView("tasks", taskPolicy.Capacity)
-            : await StatusFor(db, userId, "tasks", taskPolicy.Capacity, taskPolicy.Interval, ct);
+            : await topEnergy.TaskStatusAsync(userId, cfg, ct);
         var top = unlimitedTop
             ? UnlimitedQuotaView("top", topPolicy.Capacity)
-            : await StatusFor(db, userId, "top", topPolicy.Capacity, topPolicy.Interval, ct);
+            : (await topEnergy.ExecuteAsync(userId, "status", topPolicy.Capacity, topPolicy.Interval, 1, null, TimeSpan.Zero, ct)).quota;
         return new
         {
             enabled = true,

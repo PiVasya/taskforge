@@ -51,8 +51,8 @@ SeaweedFS smoke сохраняет существующее ограничени
 | `bash scripts/tests/frontend.sh` | Установка зависимостей, Node-модели, React/Jest и production build |
 | `bash scripts/check-sql-go.sh` | Go vet/race, изолированный SQLite, лимиты и жизненный цикл SQL-worker, нагрузочный сценарий 100 Run + 100 Check |
 | `bash scripts/tests/sandbox.sh` | Go-модули поддерживаемых раннеров; Rust-анализатор, C-защита, исполняемые .NET-проверки политик и Java-правила Minecraft |
-| `bash scripts/tests/redis.sh` | Реальный Redis: ротация/отзыв сессий, однократные билеты и общий лимит интерактивных сессий между экземплярами |
-| `bash scripts/tests/stateful-api.sh` | Одноразовые PostgreSQL и Redis: восстановление compute outbox и отзыв сессий при изменении пароля; пропуски тестов запрещены |
+| `bash scripts/tests/redis.sh` | Реальный Redis: ротация/отзыв сессий, однократные билеты, лимит интерактивных сессий, атомарная энергия tasks/top, dedup и межрепличные completion signals |
+| `bash scripts/tests/stateful-api.sh` | Одноразовые PostgreSQL, Redis и RabbitMQ: восстановление compute outbox, отзыв сессий, admission с компенсацией Redis после подтверждённого rollback, энергия tasks/top и событийная доставка операций; пропуски тестов запрещены |
 | `bash scripts/tests/integration-k3s.sh` | Одноразовая YugabyteDB: миграции, запись/чтение, владение таблицами и advisory locks на независимых соединениях |
 | `bash scripts/sql/test-engines.sh` | Одноразовые PostgreSQL, MySQL и RabbitMQ для SQL-worker; пользовательский SQL не направляется в БД приложения |
 | `bash scripts/tests/fast.sh` | Границы репозитория, EF drift, все .NET-проекты/наборы тестов, Node-модели и локальный SQL-worker |
@@ -190,6 +190,15 @@ EF drift и ownership — разные проверки. Если модель �
 генерируйте её штатной командой для нужных контекстов, просматривайте результат и
 проверяйте применение на одноразовой YugabyteDB. Активные EF migrations и
 ModelSnapshot не редактируются вручную ради зелёного теста.
+
+Тесты `OperationDispatch` в `stateful-api.sh` используют настоящий RabbitMQ:
+проверяют откат записи при недоступном брокере, отсутствие повторного поиска
+работы в простое и повторную доставку существующего сообщения до терминального
+состояния. Тест совместимости transaction/session advisory locks входит также
+в `Category=Ysql`. До развёртывания выполнить оба интеграционных gate и
+отдельно проверить потерю соединения, остановку процесса между publisher confirm
+и COMMIT, остановку процесса после COMMIT перед ACK, повторную доставку на другой
+реплике и восстановление незавершённых операций при перезапуске подписчика.
 
 ## Проверки работающего стенда
 

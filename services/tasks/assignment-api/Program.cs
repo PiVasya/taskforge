@@ -1,3 +1,4 @@
+using TaskForge.Shared.Messaging;
 using TaskForge.Database;
 using Npgsql;
 using System.Collections.Concurrent;
@@ -51,6 +52,7 @@ builder.Services.AddHttpClient("interactive-attempt-owner")
     {
         AllowAutoRedirect = false, UseProxy = false
     });
+builder.Services.AddSingleton<OperationDispatch>();
 builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Transfer.GraphTransferWorker>();
 builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Sql.SqlValidationDispatcher>();
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));

@@ -1,3 +1,4 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -22,21 +23,21 @@ internal static partial class SolutionsApiEndpoints
 {
     private static WebApplication MapQuotasEndpoints(WebApplication app)
     {
-        app.MapGet("/api/me/quotas", async (HttpContext http, IConfiguration cfg, SolutionsDbContext db) =>
+        app.MapGet("/api/me/quotas", async (HttpContext http, IConfiguration cfg, NodeTopEnergy topEnergy) =>
         {
             var uid = CurrentUserId(http, cfg);
             if (uid == null) return Unauthorized();
             var isAdmin = IsAdmin(http, cfg);
-            var status = await GetQuotaStatus(db, uid.Value, cfg, HasUnlimitedTaskEnergy(http, cfg), isAdmin, IsAiAccount(http, cfg), http.RequestAborted);
+            var status = await GetQuotaStatus(topEnergy, uid.Value, cfg, HasUnlimitedTaskEnergy(http, cfg), isAdmin, IsAiAccount(http, cfg), http.RequestAborted);
             return Microsoft.AspNetCore.Http.Results.Ok(status);
         });
 
-        app.MapGet("/api/quotas", async (HttpContext http, IConfiguration cfg, SolutionsDbContext db) =>
+        app.MapGet("/api/quotas", async (HttpContext http, IConfiguration cfg, NodeTopEnergy topEnergy) =>
         {
             var uid = CurrentUserId(http, cfg);
             if (uid == null) return Unauthorized();
             var isAdmin = IsAdmin(http, cfg);
-            return Microsoft.AspNetCore.Http.Results.Ok(await GetQuotaStatus(db, uid.Value, cfg, HasUnlimitedTaskEnergy(http, cfg), isAdmin, IsAiAccount(http, cfg), http.RequestAborted));
+            return Microsoft.AspNetCore.Http.Results.Ok(await GetQuotaStatus(topEnergy, uid.Value, cfg, HasUnlimitedTaskEnergy(http, cfg), isAdmin, IsAiAccount(http, cfg), http.RequestAborted));
         });
 
         return app;

@@ -6,6 +6,8 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using StackExchange.Redis;
+using TaskForge.Solutions.Api.Services.Energy;
 using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Domain;
 using TaskForge.Solutions.Api.Services.Common;
@@ -116,41 +118,63 @@ public sealed class SqlSubmissionLatencyTests
     }
 
     [PostgresFact]
-    public async Task StagedDebitAttemptAndAdminEventCommitAtomicallyAndRollbackTogether()
+    public async Task RedisDebitIsCompensatedAfterConfirmedSaveFailureAndSubmissionFeedCommitTogether()
     {
         await using var fixture = await Fixture.Create();
-        var (sub, _) = Attempt();
-        await using (var db = fixture.Db())
+        using var redis = await ConnectionMultiplexer.ConnectAsync(RedisFactAttribute.ConnectionString());
+        var redisDb = redis.GetDatabase();
+        await using var energy = new NodeTopEnergy(redisDb);
+        var cfg = fixture.Config;
+        var (existing, _) = Attempt();
+        var (next, _) = Attempt();
+        next.UserId = existing.UserId;
+        var user = existing.UserId!.Value;
+        try
         {
-            await Assert.ThrowsAsync<InvalidOperationException>(() => SolutionsApiCommonService.StageQuotaDebitAsync(
-                db, sub.UserId!.Value, "tasks", 10, TimeSpan.FromDays(1), 1));
-            await using var transaction = await db.Database.BeginTransactionAsync();
-            var quota = await SolutionsApiCommonService.StageQuotaDebitAsync(db, sub.UserId!.Value,
-                "tasks", 10, TimeSpan.FromDays(1), 1);
-            Assert.True(quota.consumed);
-            db.Submissions.Add(sub);
-            await db.SaveChangesAsync();
+            await fixture.Insert(existing);
+            // A real duplicate PK causes SaveChanges to fail. The admission
+            // implementation must roll back and refund the local debit only once.
+            await using (var db = fixture.Db())
+            {
+                await using var tx = await db.Database.BeginTransactionAsync();
+                var reserved = await energy.ReserveTaskAsync(user, existing.Id, "submission", 1, cfg, default);
+                Assert.True(reserved.Result.consumed);
+                Assert.Equal(9, reserved.Result.quota.remaining);
+                db.Submissions.Add(existing);
+                await Assert.ThrowsAsync<DbUpdateException>(() => NodeTopEnergy.CommitAdmissionAsync(
+                    db, tx, energy, reserved.Receipt, cfg, NullLogger.Instance, default));
+                Assert.Equal(10, (await energy.TaskStatusAsync(user, cfg, default)).remaining);
+                Assert.False((await energy.CompleteTaskAsync(reserved.Receipt!, true, cfg, default)).Result.consumed);
+            }
             await using (var observer = fixture.Db())
             {
-                Assert.False(await observer.Submissions.AnyAsync());
-                Assert.False(await observer.UserQuotaBuckets.AnyAsync());
-                Assert.False(await observer.AdminSolutionFeedEvents.AnyAsync());
+                Assert.Equal(existing.Id, (await observer.Submissions.SingleAsync()).Id);
+                Assert.Equal(existing.Id, (await observer.AdminSolutionFeedEvents.SingleAsync()).ItemId);
             }
-            await transaction.RollbackAsync();
+            await using (var db = fixture.Db())
+            {
+                await using var tx = await db.Database.BeginTransactionAsync();
+                var reserved = await energy.ReserveTaskAsync(user, next.Id, "submission", 1, cfg, default);
+                Assert.True(reserved.Result.consumed);
+                db.Submissions.Add(next);
+                await NodeTopEnergy.CommitAdmissionAsync(db, tx, energy, reserved.Receipt, cfg, NullLogger.Instance, default);
+            }
+            await using var committed = fixture.Db();
+            Assert.Equal(2, await committed.Submissions.CountAsync());
+            Assert.Equal(2, await committed.AdminSolutionFeedEvents.CountAsync());
+            Assert.True(await committed.Submissions.AnyAsync(x => x.Id == next.Id));
+            Assert.True(await committed.AdminSolutionFeedEvents.AnyAsync(x => x.ItemId == next.Id));
+            Assert.Equal(9, (await energy.TaskStatusAsync(user, cfg, default)).remaining);
         }
-        await using (var db = fixture.Db())
+        finally
         {
-            Assert.False(await db.UserQuotaBuckets.AnyAsync());
-            await using var transaction = await db.Database.BeginTransactionAsync();
-            await SolutionsApiCommonService.StageQuotaDebitAsync(db, sub.UserId!.Value, "tasks", 10, TimeSpan.FromDays(1), 1);
-            db.Submissions.Add(sub);
-            await db.SaveChangesAsync();
-            await transaction.CommitAsync();
+            await redisDb.KeyDeleteAsync($"energy:tasks:{user:N}");
+            foreach (var id in new[] { existing.Id, next.Id })
+            {
+                await redisDb.KeyDeleteAsync($"energy:tasks:receipt:{id:N}");
+                await redisDb.SortedSetRemoveAsync("energy:tasks:pending-results", id.ToString("N"));
+            }
         }
-        await using var committed = fixture.Db();
-        Assert.Equal(sub.Id, (await committed.Submissions.SingleAsync()).Id);
-        Assert.Equal(9, (await committed.UserQuotaBuckets.SingleAsync()).Tokens);
-        Assert.Equal(sub.Id, (await committed.AdminSolutionFeedEvents.SingleAsync()).ItemId);
     }
 
     [PostgresFact]
@@ -227,7 +251,7 @@ public sealed class SqlSubmissionLatencyTests
     private sealed class Fixture(string connection) : IAsyncDisposable
     {
         internal IConfiguration Config { get; } = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            { ["InternalApi:Key"] = "test-internal-key" }).Build();
+            { ["InternalApi:Key"] = "test-internal-key", ["Quotas:Tasks:Capacity"] = "10", ["Quotas:Tasks:RefillSeconds"] = "86400" }).Build();
         internal SolutionsDbContext Db() => new(new DbContextOptionsBuilder<SolutionsDbContext>().UseNpgsql(connection).Options);
         internal static async Task<Fixture> Create()
         {

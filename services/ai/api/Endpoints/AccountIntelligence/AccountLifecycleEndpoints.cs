@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using TaskForge.Ai.Api.Data;
 using TaskForge.Ai.Api.Domain;
 using TaskForge.Ai.Api.Services.AccountIntelligence;
+using TaskForge.Shared.Messaging;
 
 namespace TaskForge.Ai.Api.Endpoints;
 
@@ -43,6 +44,7 @@ internal static partial class AiApiEndpoints
             IConfiguration cfg,
             AiDbContext db,
             AccountLifecycleCoordinator coordinator,
+            OperationDispatch dispatch,
             CancellationToken ct) =>
         {
             var actor = TaskForgeRequestSecurity.UserId(http, cfg);
@@ -55,8 +57,9 @@ internal static partial class AiApiEndpoints
             if (!string.Equals(source.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
                 return Results.Conflict(new { message = "Можно блокировать только активный аккаунт.", code = "ACCOUNT_NOT_ACTIVE" });
 
-            var operation = await CreateOperationAsync(db, new AccountOperationCreateRequest(
+            var (operation, dispatched) = await CreateOperationAsync(db, dispatch, new AccountOperationCreateRequest(
                 "block", userId, null, null, request.Reason, request.Note, null, false, request.ExpiresAtUtc), actor.Value, source, null, ct);
+            if (!dispatched) return AccountOperationDispatchUnavailable();
             if (operation == null)
                 return Results.Conflict(new { message = "Для аккаунта уже выполняется операция управления.", code = "ACCOUNT_OPERATION_ALREADY_ACTIVE" });
             return Results.Accepted($"/api/admin/ai/account-manager/operations/{operation.Id}", ToAccountOperationDto(operation));
@@ -68,6 +71,7 @@ internal static partial class AiApiEndpoints
             IConfiguration cfg,
             AiDbContext db,
             AccountLifecycleCoordinator coordinator,
+            OperationDispatch dispatch,
             CancellationToken ct) =>
         {
             var actor = TaskForgeRequestSecurity.UserId(http, cfg);
@@ -77,8 +81,9 @@ internal static partial class AiApiEndpoints
             if (source.UserId == actor.Value) return Results.BadRequest(new { message = "Нельзя менять собственную блокировку.", code = "CANNOT_UNBLOCK_SELF" });
             if (!string.Equals(source.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
                 return Results.Conflict(new { message = "Удалённый или объединённый аккаунт нельзя разблокировать.", code = "ACCOUNT_NOT_ACTIVE" });
-            var operation = await CreateOperationAsync(db, new AccountOperationCreateRequest(
+            var (operation, dispatched) = await CreateOperationAsync(db, dispatch, new AccountOperationCreateRequest(
                 "unblock", userId, null, null, "Разблокировка администратором", null, null), actor.Value, source, null, ct);
+            if (!dispatched) return AccountOperationDispatchUnavailable();
             if (operation == null)
                 return Results.Conflict(new { message = "Для аккаунта уже выполняется операция управления.", code = "ACCOUNT_OPERATION_ALREADY_ACTIVE" });
             return Results.Accepted($"/api/admin/ai/account-manager/operations/{operation.Id}", ToAccountOperationDto(operation));
@@ -90,6 +95,7 @@ internal static partial class AiApiEndpoints
             IConfiguration cfg,
             AiDbContext db,
             AccountLifecycleCoordinator coordinator,
+            OperationDispatch dispatch,
             CancellationToken ct) =>
         {
             var actor = TaskForgeRequestSecurity.UserId(http, cfg);
@@ -135,7 +141,8 @@ internal static partial class AiApiEndpoints
                 }
             }
 
-            var operation = await CreateOperationAsync(db, request with { Type = type }, actor.Value, source, target, ct);
+            var (operation, dispatched) = await CreateOperationAsync(db, dispatch, request with { Type = type }, actor.Value, source, target, ct);
+            if (!dispatched) return AccountOperationDispatchUnavailable();
             if (operation == null)
                 return Results.Conflict(new { message = "Для одного из аккаунтов уже выполняется операция управления.", code = "ACCOUNT_OPERATION_ALREADY_ACTIVE" });
 
@@ -223,19 +230,27 @@ internal static partial class AiApiEndpoints
         app.MapPost("/api/admin/ai/account-manager/operations/{operationId:guid}/retry", async (
             Guid operationId,
             AiDbContext db,
+            OperationDispatch dispatch,
             CancellationToken ct) =>
         {
             var operation = await db.AccountManagementOperations.FirstOrDefaultAsync(x => x.Id == operationId, ct);
             if (operation == null) return Results.NotFound(new { message = "Операция не найдена.", code = "ACCOUNT_OPERATION_NOT_FOUND" });
-            if (operation.Status is not ("failed" or "cancelled"))
+            var committed = await dispatch.CommitAsync(db, OperationDispatch.AccountLifecycle,
+                $"ai-account-lifecycle:{operationId:N}", operationId, ct, async token =>
+                {
+                    await db.Entry(operation).ReloadAsync(token);
+                    if (db.Entry(operation).State == EntityState.Detached || operation.Status is not ("failed" or "cancelled")) return false;
+                    operation.Status = "queued";
+                    operation.Phase = "queued-for-retry";
+                    operation.CancelRequested = false;
+                    operation.ErrorJson = null;
+                    operation.CompletedAtUtc = null;
+                    operation.UpdatedAtUtc = DateTimeOffset.UtcNow;
+                    return true;
+                });
+            if (committed == OperationCommitResult.Rejected)
                 return Results.Conflict(new { message = "Повторить можно только неудачную или отменённую операцию.", code = "ACCOUNT_OPERATION_NOT_RETRYABLE" });
-            operation.Status = "queued";
-            operation.Phase = "queued-for-retry";
-            operation.CancelRequested = false;
-            operation.ErrorJson = null;
-            operation.CompletedAtUtc = null;
-            operation.UpdatedAtUtc = DateTimeOffset.UtcNow;
-            await db.SaveChangesAsync(ct);
+            if (committed != OperationCommitResult.Committed) return AccountOperationDispatchUnavailable();
             return Results.Accepted($"/api/admin/ai/account-manager/operations/{operation.Id}", ToAccountOperationDto(operation));
         });
 
@@ -294,8 +309,9 @@ internal static partial class AiApiEndpoints
         return app;
     }
 
-    private static async Task<AccountManagementOperation?> CreateOperationAsync(
+    private static async Task<(AccountManagementOperation? Operation, bool Dispatched)> CreateOperationAsync(
         AiDbContext db,
+        OperationDispatch dispatch,
         AccountOperationCreateRequest request,
         Guid actorUserId,
         AccountLifecycleCoordinator.IdentityAccountState source,
@@ -307,7 +323,7 @@ internal static partial class AiApiEndpoints
             .Where(x => x.ArchivedAtUtc == null && (x.Status == "queued" || x.Status == "starting" || x.Status == "running"))
             .AnyAsync(x => x.SourceUserId == source.UserId || x.TargetUserId == source.UserId ||
                 (target != null && (x.SourceUserId == target.UserId || x.TargetUserId == target.UserId)), ct);
-        if (active) return null;
+        if (active) return (null, true);
 
         var operation = new AccountManagementOperation
         {
@@ -328,9 +344,12 @@ internal static partial class AiApiEndpoints
             TargetSnapshotJson = target == null ? null : JsonSerializer.Serialize(target, AccountLifecycleJsonOptions),
         };
         db.AccountManagementOperations.Add(operation);
-        await db.SaveChangesAsync(ct);
-        return operation;
+        var committed = await dispatch.CommitAsync(db, OperationDispatch.AccountLifecycle, $"ai-account-lifecycle:{operation.Id:N}", operation.Id, ct);
+        return committed == OperationCommitResult.Committed ? (operation, true) : (null, false);
     }
+
+    private static IResult AccountOperationDispatchUnavailable() =>
+        Results.Json(new { code = "ACCOUNT_OPERATION_DISPATCH_UNAVAILABLE" }, statusCode: 503);
 
     private static object ToAccountOperationDto(AccountManagementOperation operation) => new
     {

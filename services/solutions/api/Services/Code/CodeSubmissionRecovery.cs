@@ -1,3 +1,4 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Realtime;
@@ -37,6 +38,10 @@ internal sealed class CodeSubmissionRecovery(
                 using var scope = scopes.CreateScope();
                 var db = scope.ServiceProvider.GetRequiredService<SolutionsDbContext>();
                 var now = DateTimeOffset.UtcNow;
+                var energy = scope.ServiceProvider.GetRequiredService<NodeTopEnergy>();
+                try { await TaskEnergyResultRecovery.ReconcileAsync(energy, db, cfg, stoppingToken); }
+                catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+                { logger.LogWarning("Local energy result recovery deferred: {ErrorType}", ex.GetType().Name); }
                 var preparingBefore = now.AddMinutes(-Math.Clamp(cfg.GetValue("ExecutionQueue:PreparingTimeoutMinutes", 15), 5, 1440));
                 var pendingBefore = now.AddMinutes(-Math.Clamp(cfg.GetValue("ExecutionQueue:PendingTimeoutMinutes", 90), 30, 10080));
                 if (now >= _nextDiagnostics)
@@ -84,6 +89,8 @@ internal sealed class CodeSubmissionRecovery(
                         await db.SaveChangesAsync(stoppingToken);
                     }
                     await feedTransaction.CommitAsync(stoppingToken);
+                    scope.ServiceProvider.GetRequiredService<TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal>().Publish(row.Id);
+                    await TaskEnergyResultRecovery.ObserveAsync(energy, row.Id, row.UserId, "JudgeUnavailable", cfg, logger, stoppingToken);
                     logger.LogWarning("[TFQUEUE] SUBMISSION_EXPIRED api={ApiInstance} submission={SubmissionId} assignment={AssignmentId} previousStatus={PreviousStatus} reason={Reason} ageSeconds={AgeSeconds}",
                         Instance, row.Id, row.AssignmentId, row.Status,
                         isPreparing ? "not_enqueued" : "pending_timeout", Math.Max(0, (long)(DateTimeOffset.UtcNow - row.CreatedAt).TotalSeconds));

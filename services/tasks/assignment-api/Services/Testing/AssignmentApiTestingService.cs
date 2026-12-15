@@ -49,26 +49,18 @@ internal static class AssignmentApiTestingService
             new InteractiveAttemptClient.AttemptSearch("test", userId.Value, assignmentId, Take: 1), ct)).Total;
         var max = unlimitedAttempts ? int.MaxValue : spec.Settings.MaxAttempts;
         if (used + 1 > max) return Microsoft.AspNetCore.Http.Results.Json(new { message = "Достигнут лимит попыток.", code = "ATTEMPT_LIMIT_REACHED" }, statusCode: StatusCodes.Status409Conflict);
-        if (await ConsumeTaskEnergyAsync(http, cfg, clients, userId.Value, "test-attempt-start", ct) is { } quotaProblem) return quotaProblem;
+        // Interactive attempts are limited by Solutions, not by task energy.
         var attempt = new TaskAttempt { Kind = "test", TaskAssignmentId = assignmentId, UserId = userId.Value, AttemptNumber = used + 1, TimeLimitSeconds = ignoreTimeLimit ? null : TimeLimitFor(spec.Settings.AttemptTimeLimitsSeconds, used + 1) };
         attempt.OrderJson = TestAttemptQuestionOrder.Create(OrderedIds(spec.Questions.Select(x => x.Id), spec.Settings.ShuffleQuestions, attempt.Id));
         try
         {
             var result = await InteractiveAttemptClient.StartAsync(clients, cfg, attempt, max,
                 spec.Settings.AttemptTimeLimitsSeconds.ToArray(), ignoreTimeLimit, ct);
-            if (!result.Created)
-                await RefundTaskEnergyAsync(http, cfg, clients, userId.Value, "test-attempt-already-active", CancellationToken.None);
             return Microsoft.AspNetCore.Http.Results.Ok(TestStartDto(result.Attempt, spec, unlimitedAttempts, ignoreTimeLimit, revision));
         }
         catch (InteractiveAttemptConflictException ex) when (ex.Code == "ATTEMPT_LIMIT_REACHED")
         {
-            await RefundTaskEnergyAsync(http, cfg, clients, userId.Value, "test-attempt-limit", CancellationToken.None);
             return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "ATTEMPT_LIMIT_REACHED", message = "Достигнут лимит попыток." });
-        }
-        catch
-        {
-            await RefundTaskEnergyAsync(http, cfg, clients, userId.Value, "test-attempt-start-failed", CancellationToken.None);
-            throw;
         }
     }
 

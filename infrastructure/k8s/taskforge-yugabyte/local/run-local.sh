@@ -86,7 +86,8 @@ fi
 # hostname between inspection and apply. Later pinned deployments need no stop.
 python3 "$THIS/prepare-rabbitmq-identity.py" --quiesce "$TASKFORGE_RABBITMQ_NODENAME" >/dev/null
 kubectl apply -f "$RENDER/01-infra.json.yaml"
-infra_deployments=(redis rabbitmq seaweedfs)
+energy_redis="$(cd "$SOURCE" && node --input-type=module -e 'import {energyRedisName} from "./tools/k3s/local/generate.mjs"; console.log(energyRedisName("rf1-lab"));')"
+infra_deployments=(redis rabbitmq seaweedfs "$energy_redis")
 if [[ "$PROFILE" == all-api ]]; then infra_deployments+=(sql-postgres sql-mysql); fi
 echo 'Waiting for local infrastructure...'
 for dep in "${infra_deployments[@]}"; do

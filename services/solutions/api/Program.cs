@@ -1,4 +1,5 @@
 using TaskForge.Database;
+using TaskForge.Solutions.Api.Services.Energy;
 using Npgsql;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
@@ -36,6 +37,7 @@ if (builder.Configuration.GetValue("Cluster:MultiNode", false) &&
 builder.Services.AddTaskForgeDebugDiagnostics("solutions-api");
 builder.Services.AddTaskForgeRedisCache(builder.Configuration, "solutions-api");
 builder.Services.AddHealthChecks();
+builder.Services.AddSingleton<NodeTopEnergy>();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
@@ -54,6 +56,8 @@ builder.Services.AddHostedService<TaskForge.Solutions.Api.Services.Sql.SqlSubmis
 builder.Services.AddHostedService<TaskForge.Solutions.Api.Services.Code.CodeSubmissionRecovery>();
 
 var app = builder.Build();
+// Validate the explicitly selected energy configuration before serving requests.
+_ = app.Services.GetRequiredService<NodeTopEnergy>();
 
 // Explicit, opt-in protection for the new K3s environment: never silently send
 // its writes (or EF schema migrations) to the legacy PostgreSQL server.
@@ -95,6 +99,17 @@ else if (builder.Configuration.GetValue("Database:EnsureCreated", false))
 
 if (app.Environment.IsDevelopment()) { app.UseSwagger(); app.UseSwaggerUI(); }
 app.UseTaskForgeRequestSecurity("solutions");
+// A local Redis outage must not charge a different node or fall back to SQL.
+app.Use(async (http, next) =>
+{
+    try { await next(http); }
+    catch (NodeEnergyUnavailableException) when (!http.Response.HasStarted)
+    {
+        app.Logger.LogWarning("Local energy Redis unavailable; returning 503.");
+        http.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+        await http.Response.WriteAsJsonAsync(new { code = "QUOTA_SERVICE_UNAVAILABLE", message = "Энергия временно недоступна." });
+    }
+});
 
 app.MapSolutionsApiEndpoints();
 

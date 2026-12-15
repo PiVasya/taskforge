@@ -58,6 +58,9 @@ def load_config(path):
         require(isinstance(n.get('roles'), dict) and type(n['roles'].get('database')) is bool, 'Invalid database role')
     require(len({n['name'] for n in c['nodes']}) == len(c['nodes']), 'Duplicate node name')
     require(len(db_nodes(c)) >= 3, 'RF3 requires at least three database nodes')
+    require(all(n['roles'].get('database') for n in c['nodes'] if n['roles'].get('fullApi')),
+            'Every full-API node requires a local database TServer')
+    require(c.get('storageNode') in db_nodes(c), 'storageNode requires a local database TServer for rating-worker')
     d = {**DEFAULT_DATABASE, **c.get('database', {})}
     require(d.get('mode') in ('new', 'existing'), 'Choose database.mode=new or existing explicitly')
     require(d['chartVersion'] == '2026.1.2', 'Database chart is pinned to 2026.1.2; upgrades are separate maintenance')
@@ -145,7 +148,7 @@ def resources(c):
                        'egress': [{'to': [{'podSelector': selector}], 'ports': ports(7100, 9100)},
                                   {'to': [dns], 'ports': [{'protocol': p, 'port': 53} for p in ('TCP', 'UDP')]}]}}
     result = [policy, {'apiVersion': 'v1', 'kind': 'Service', 'metadata': metadata(c, SQL_SERVICE),
-                       'spec': {'type': 'ClusterIP', 'selector': sql_selector,
+                       'spec': {'type': 'ClusterIP', 'internalTrafficPolicy': 'Local', 'selector': sql_selector,
                                 'ports': [{'name': 'ysql', 'protocol': 'TCP', 'port': 5433, 'targetPort': 5433}]}}]
     # Chart PDB defaults vary by release. Explicit budgets protect voluntary
     # eviction of both quorums, but never claim protection from physical loss.
@@ -320,16 +323,60 @@ def verify_cluster(c, *, initial=False, allow_restore=False):
     return universe
 
 
+def validate_local_sql_endpoints(c, service, slices, pods):
+    """Validate API objects at deployment time, not on the request path.
+
+    This checks the YSQL TCP entrypoint, not tablet replica routing.
+    EndpointSlices legitimately list all Ready TServers; kube-proxy filters
+    them by node because internalTrafficPolicy is Local.
+    """
+    expected = next(o for o in resources(c)['items'] if o['kind'] == 'Service')['spec']
+    spec = service['spec']
+    require(spec.get('type', 'ClusterIP') == 'ClusterIP' and not spec.get('externalIPs')
+            and spec.get('clusterIP') not in (None, '', 'None')
+            and not spec.get('publishNotReadyAddresses')
+            and spec.get('internalTrafficPolicy') == 'Local'
+            and spec.get('selector') == expected['selector'],
+            'YSQL endpoint must be private, node-local and select only Ready TServers')
+    expected_names = {pod(c, 'tserver', i) for i in range(len(db_nodes(c)))}
+    ready = {p['metadata']['name']: p for p in pods if not p['metadata'].get('deletionTimestamp')
+             and any(x.get('type') == 'Ready' and x.get('status') == 'True'
+                     for x in p.get('status', {}).get('conditions', []))}
+    require(set(ready) == expected_names, 'Unexpected Ready TServer pods')
+    nodes = [p['spec']['nodeName'] for p in ready.values()]
+    require(len(nodes) == len(set(nodes)) and set(nodes) == db_nodes(c),
+            'Expected one Ready TServer on every database node')
+    seen = set()
+    for item in slices:
+        require(item.get('metadata', {}).get('labels', {}).get('kubernetes.io/service-name') == SQL_SERVICE,
+                'Unexpected YSQL EndpointSlice')
+        require(any(p.get('port') == 5433 and p.get('protocol', 'TCP') == 'TCP'
+                    for p in item.get('ports', [])), 'Unexpected YSQL endpoint port')
+        for ep in item.get('endpoints', []):
+            if ep.get('conditions', {}).get('ready') is not True:
+                continue
+            ref = ep.get('targetRef', {})
+            name = ref.get('name')
+            require(name in ready and ref.get('kind') == 'Pod' and ref.get('namespace') == c['dbNamespace'],
+                    'YSQL endpoint is not a Ready TServer Pod')
+            target = ready[name]
+            ips = {ip['ip'] for ip in target['status'].get('podIPs', [])}
+            if target['status'].get('podIP'):
+                ips.add(target['status']['podIP'])
+            require(ref.get('uid') == target['metadata']['uid'] and ep.get('nodeName') == target['spec']['nodeName']
+                    and bool(ep.get('addresses')) and set(ep['addresses']) <= ips
+                    and not ep.get('conditions', {}).get('terminating'),
+                    'YSQL endpoint UID, addresses or node do not match its Ready TServer')
+            seen.add(name)
+    require(seen == expected_names, 'YSQL Service does not expose every Ready TServer')
+
+
 def verify_service(c):
     svc = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'service', SQL_SERVICE, '-o', 'json'))
-    require(svc['spec'].get('type', 'ClusterIP') == 'ClusterIP' and not svc['spec'].get('externalIPs')
-            and svc['spec'].get('clusterIP') not in (None, '', 'None')
-            and not svc['spec'].get('publishNotReadyAddresses'), 'YSQL endpoint must be private and route only Ready pods')
     slices = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'endpointslices', '-l', 'kubernetes.io/service-name='+SQL_SERVICE, '-o', 'json'))['items']
-    targets = {ep.get('targetRef', {}).get('name') for x in slices
-               if any(p.get('port') == 5433 and p.get('protocol', 'TCP') == 'TCP' for p in x.get('ports', []))
-               for ep in x.get('endpoints', []) if ep.get('conditions', {}).get('ready') is True}
-    require(targets == {pod(c, 'tserver', i) for i in range(len(db_nodes(c)))}, 'YSQL Service does not expose all three Ready tablet servers')
+    pods = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'pods', '-l',
+                             f"app.kubernetes.io/name=yb-tserver,release={c['database']['release']}", '-o', 'json'))['items']
+    validate_local_sql_endpoints(c, svc, slices, pods)
 
 
 def role_status(c, service, verifier):

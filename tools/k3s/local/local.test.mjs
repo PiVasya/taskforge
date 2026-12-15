@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {render, DATABASE_SERVICES, BACKGROUND_DB_CONSUMERS, EXTRA_DATABASES} from '../manifest.mjs';
-import {CORE_NAMES,OPTIONAL_NAMES,buildLocalManifests,localImageNames,gatewayConfig,writeLocalFiles,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG,GATEWAY_IMAGE,GATEWAY_VERSION} from './generate.mjs';
+import {CORE_NAMES,OPTIONAL_NAMES,energyRedisName,buildLocalManifests,localImageNames,gatewayConfig,writeLocalFiles,LOCAL_IMAGE_PREFIX,LOCAL_IMAGE_TAG,GATEWAY_IMAGE,GATEWAY_VERSION} from './generate.mjs';
 
 const root=path.dirname(fileURLToPath(import.meta.url));
 const patchLab=path.resolve(root,'../../../payload/infrastructure/k8s/taskforge-yugabyte/local');
@@ -34,10 +34,10 @@ test('Core deploys five DB-owning APIs plus rating worker, front, gateway and lo
  assert.ok(!m.apps.some(x=>x.metadata.name==='rating-worker'&&x.kind==='Service'), 'Worker must not expose an HTTP service');
  assert.deepEqual(new Set(m.dbNames),new Set(CORE_NAMES.map(s=>`taskforge_${s.replace('-api','')}`)));
  assert.equal(m.web.filter(x=>x.kind==='Deployment').length,2);
- assert.deepEqual(new Set(m.infra.filter(x=>x.kind==='Deployment').map(x=>x.metadata.name)),new Set(['redis','rabbitmq','seaweedfs']));
+ assert.deepEqual(new Set(m.infra.filter(x=>x.kind==='Deployment').map(x=>x.metadata.name)),new Set(['redis','rabbitmq','seaweedfs',energyRedisName('rf1-lab')]));
  assert.equal(m.infra.filter(x=>x.kind==='PersistentVolumeClaim').length,3);
  assert.equal(m.infra.filter(x=>x.kind==='Namespace').length,1);
- assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,8);
+ assert.equal(m.infra.filter(x=>x.kind==='NetworkPolicy').length,9);
  assert.ok(m.infra.some(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config'));
  for(const obj of m.apps.filter(x=>x.kind==='Deployment')){
   assert.equal(obj.spec.replicas,1);
@@ -45,10 +45,29 @@ test('Core deploys five DB-owning APIs plus rating worker, front, gateway and lo
   if(obj.metadata.name.endsWith('-api')){
    const c=obj.spec.template.spec.containers[0];
    assert.equal(c.readinessProbe.httpGet.path,'/health/ready');
+   assert.equal(c.readinessProbe.periodSeconds,15);
+   assert.equal(c.readinessProbe.failureThreshold,2);
+   assert.equal(c.startupProbe.periodSeconds,5);
    assert.equal(c.startupProbe.httpGet.path,'/health/live');
   }
  }
  assert.deepEqual(m.web.find(x=>x.metadata.name==='front').spec.template.spec.containers[0].image,`${LOCAL_IMAGE_PREFIX}/front:${LOCAL_IMAGE_TAG}`);
+});
+
+test('RF1 energy has its own ephemeral Redis and no database fallback',()=>{
+ for(const profile of ['core','all-api']){
+  const m=buildLocalManifests(profile), name=energyRedisName('rf1-lab');
+  const redis=m.infra.find(x=>x.kind==='Deployment'&&x.metadata.name===name);
+  assert.equal(redis.spec.replicas,1);
+  assert.ok(redis.spec.template.spec.volumes.every(x=>x.emptyDir));
+  assert.equal(m.infra.find(x=>x.kind==='Service'&&x.metadata.name===name).spec.internalTrafficPolicy,'Local');
+  const env=m.apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='solutions-api').spec.template.spec.containers[0].env;
+  assert.ok(env.some(x=>x.name==='Quotas__Top__Storage'&&x.value==='NodeRedis'));
+  assert.ok(env.some(x=>x.name==='Quotas__Tasks__Storage'&&x.value==='NodeRedis'));
+  assert.ok(env.some(x=>x.name==='EnergyRedis__Node'&&x.value==='rf1-lab'));
+  assert.ok(env.some(x=>x.name==='EnergyRedis__Password'&&x.valueFrom.secretKeyRef.key==='REDIS_PASSWORD'));
+  assert.ok(m.infra.some(x=>x.kind==='NetworkPolicy'&&x.metadata.name==='energy-redis-isolation'));
+ }
 });
 
 test('No stale CT/LLM worker, real Yugabyte mandatory, no external port exposed',()=>{

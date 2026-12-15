@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using TaskForge.Ai.Api.Data;
 using TaskForge.Ai.Api.Domain;
 using TaskForge.Ai.Api.Services.AccountIntelligence;
+using TaskForge.Shared.Messaging;
 
 namespace TaskForge.Ai.Api.Endpoints;
 
@@ -16,6 +17,7 @@ internal static partial class AiApiEndpoints
             HttpContext http,
             IConfiguration cfg,
             AiDbContext db,
+            OperationDispatch dispatch,
             CancellationToken ct) =>
         {
             var requestedBy = TaskForgeRequestSecurity.UserId(http, cfg);
@@ -44,7 +46,9 @@ internal static partial class AiApiEndpoints
                 AlgorithmVersion = "account-intelligence-v1.2",
             };
             db.AccountAnalysisRuns.Add(run);
-            await db.SaveChangesAsync(ct);
+            var committed = await dispatch.CommitAsync(db, OperationDispatch.AccountAnalysis, $"ai-account-analysis:{run.Id:N}", run.Id, ct);
+            if (committed != OperationCommitResult.Committed)
+                return AccountOperationDispatchUnavailable();
             return Results.Accepted($"/api/admin/ai/account-manager/runs/{run.Id}", ToAccountAnalysisRunDto(run));
         });
 

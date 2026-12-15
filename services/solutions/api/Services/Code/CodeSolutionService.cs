@@ -1,3 +1,4 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Diagnostics;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -122,21 +123,22 @@ internal static class CodeSolutionService
             return Microsoft.AspNetCore.Http.Results.Ok(ToSubmitDto(sub, canRevealHidden));
         }
 
-        var taskPolicy = QuotaPolicy(cfg, "tasks");
-        // The attempt, its outbox event and its quota debit become visible in one
-        // commit. A rejected quota never creates a ghost Preparing attempt, and
-        // admission no longer commits the submission and quota separately.
+        var energy = http.RequestServices.GetRequiredService<NodeTopEnergy>();
+        TaskEnergyReceipt? receipt = null;
+        // Admission and outbox remain atomic in Solutions DB. Node Redis has a
+        // separate receipt; compensate a confirmed rollback, never an unknown COMMIT.
         await using (var admission = await db.Database.BeginTransactionAsync(ct))
         {
             if (!unlimitedTaskEnergy)
             {
-                var quotaResult = await StageQuotaDebitAsync(db, userId.Value, "tasks", taskPolicy.Capacity, taskPolicy.Interval, 1, ct);
+                var reserved = await energy.ReserveTaskAsync(userId.Value, sub.Id, "submission", 1, cfg, ct);
+                var quotaResult = reserved.Result;
+                receipt = reserved.Receipt;
                 WriteQuotaHeaders(http.Response, quotaResult.quota);
                 if (!quotaResult.consumed) return QuotaExceeded(quotaResult.quota);
             }
             db.Submissions.Add(sub);
-            await db.SaveChangesAsync(ct);
-            await admission.CommitAsync(ct);
+            await NodeTopEnergy.CommitAdmissionAsync(db, admission, energy, receipt, cfg, queueLogger, ct);
         }
         RecordCreated();
 
@@ -157,11 +159,6 @@ internal static class CodeSolutionService
         {
             queueLogger.LogWarning("[TFQUEUE] ENQUEUE_FAILED submission={SubmissionId} assignment={AssignmentId} durationMs={DurationMs:F1} outcome={Outcome}",
                 sub.Id, assignmentId, Stopwatch.GetElapsedTime(enqueueStarted).TotalMilliseconds, enqueue.Message);
-            if (!unlimitedTaskEnergy)
-            {
-                var refundedQuota = await RefundQuotaAsync(db, userId.Value, "tasks", taskPolicy.Capacity, taskPolicy.Interval, 1, ct);
-                WriteQuotaHeaders(http.Response, refundedQuota);
-            }
             var unavailableResult = new JudgeRunResult(
                 "JudgeUnavailable", 0, false, false,
                 enqueue.Message ?? "Execution pipeline временно недоступен.",
@@ -192,6 +189,8 @@ internal static class CodeSolutionService
             }
             db.Entry(sub).State = EntityState.Detached;
             var latest = await db.Submissions.AsNoTracking().SingleAsync(x => x.Id == sub.Id, ct);
+            var resolved = await TaskEnergyResultRecovery.ObserveAsync(energy, latest.Id, latest.UserId, latest.Status, cfg, queueLogger, ct);
+            if (resolved is not null) WriteQuotaHeaders(http.Response, resolved);
             return Microsoft.AspNetCore.Http.Results.Ok(ToSubmitDto(latest, canRevealHidden));
         }
 
@@ -228,6 +227,8 @@ internal static class CodeSolutionService
             ("status", returned.Status),
             ("score", returned.Score),
             ("terminalObserved", IsTerminalVerdict(final?.Status)));
+        var completedQuota = await TaskEnergyResultRecovery.ObserveAsync(energy, returned.Id, returned.UserId, returned.Status, cfg, queueLogger, ct);
+        if (completedQuota is not null) WriteQuotaHeaders(http.Response, completedQuota);
         return Microsoft.AspNetCore.Http.Results.Ok(ToSubmitDto(returned, canRevealHidden));
     }
 }

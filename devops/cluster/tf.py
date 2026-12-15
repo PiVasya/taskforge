@@ -345,6 +345,24 @@ def ensure_secret(c, kube, name, values):
                      'annotations': {CLUSTER_LABEL: c['clusterId']}}, 'type': 'Opaque', 'data': encoded})
 
 
+def ensure_energy_secret(c, state, kube):
+    # Separate private credential. No mutation of the original shared Redis
+    # credential file, no regeneration if an existing Secret lost its source.
+    name = 'taskforge-energy-redis'
+    path = state / 'energy-redis-credentials.json'
+    if not path.exists():
+        require(not kube.get('secret', name, c['namespace']),
+                'Restore the original private energy-redis-credentials.json; no automatic rotation')
+        json_new(path, {'password': secrets.token_hex(32)})
+    private_file(path)
+    values = json.loads(path.read_text())
+    require(isinstance(values, dict) and set(values) == {'password'}
+            and isinstance(values['password'], str) and len(values['password']) == 64
+            and all(ch in '0123456789abcdef' for ch in values['password']),
+            'Invalid private energy Redis credential')
+    ensure_secret(c, kube, name, values)
+
+
 def ensure_secrets(c, state, kube):
     path = state / 'application-credentials.json'
     if not path.exists():
@@ -355,6 +373,7 @@ def ensure_secrets(c, state, kube):
     private_file(path)
     for name, values in secret_values(c, json.loads(path.read_text())).items():
         ensure_secret(c, kube, name, values)
+    ensure_energy_secret(c, state, kube)
     key = state / 'code-analyzer-private.pem'
     if not key.exists():
         require(not kube.get('secret', 'taskforge-code-analyzer-private', c['namespace'])

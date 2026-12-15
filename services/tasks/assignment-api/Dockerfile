@@ -6,6 +6,7 @@ COPY services/tasks/assignment-api services/tasks/assignment-api
 COPY services/shared/Sql services/shared/Sql
 COPY services/shared/Realtime services/shared/Realtime
 COPY services/shared/Import services/shared/Import
+COPY services/shared/Messaging services/shared/Messaging
 COPY services/shared/Cluster services/shared/Cluster
 COPY services/shared/Diagnostics services/shared/Diagnostics
 COPY services/shared/Database services/shared/Database

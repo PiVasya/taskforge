@@ -285,7 +285,7 @@ function proxyLocation(location,service,port,opts={}){
  return lines.join('\n');
 }
 
-export function gatewayConfig(minecraftEnabled=true){
+export function gatewayConfig(minecraftEnabled=true,nodeEnergy=false){
  const base=`# One-node K3s direct HTTP edge. Never trust client-supplied forwarding headers.
 # Retain the exact browser authority (including non-default ports) for CSRF
 # origin validation and S3 signatures. Default port follows the public scheme.
@@ -330,7 +330,16 @@ server {
   rewrite ^(/api/.+)/+$ $1 last;
   location = /health/gateway { default_type text/plain; return 200 'ok'; }
 `;
- const config=routes.map(([pattern,service,opts])=>!minecraftEnabled&&service==='minecraft-api'
+ const effectiveRoutes=nodeEnergy?[
+  ['^/api/(?:leaderboard|quotas)(?:/|$)','solutions-api-energy'],
+  ['^/api/me/quotas(?:/|$)','solutions-api-energy'],
+  ['^/api/image-assignments(?:/|$)','tasks-api-energy',{body:'16m'}],
+  ['^/api/compiler/sessions/[^/]+/socket$','execution-api-energy',{socket:true,timeout:'300s'}],
+  ['^/api/compiler(?:/|$)','execution-api-energy'],
+  ...routes.filter(([pattern])=>pattern!=='^/api/compiler/sessions/[^/]+/socket$').map(([pattern,service,opts])=>[pattern,
+   pattern==='^/api/(?:code-solutions|image-solutions|sql-solutions)(?:/|$)'?'solutions-api-energy':service,opts])
+ ]:routes;
+ const config=effectiveRoutes.map(([pattern,service,opts])=>!minecraftEnabled&&service==='minecraft-api'
   ?`  location ~* ${pattern} { return 503; }`
   :service?proxyLocation(`~* ${pattern}`,service,8080,opts)
   :`  location ~* ${pattern} { return 404; }`).join('\n');
@@ -486,7 +495,47 @@ function rabbitResources(node){
   svc('rabbitmq',5672,5672,[{name:'management',port:15672,targetPort:15672}])];
 }
 
-export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null,rabbitNode=RABBIT_NODE){
+export function energyRedisName(node){
+ return 'energy-redis-'+createHash('sha256').update(node).digest('hex').slice(0,16);
+}
+
+// Standalone ephemeral Redis; both the RF1 lab and the unified cluster use
+// exactly the same memory, security and fail-local policy.
+export function energyRedisResources(namespace,node,secretName,passwordKey){
+ const label='taskforge.io/energy-redis';
+ const meta=name=>({name,namespace});
+ const secret=(name,key)=>({name,valueFrom:{secretKeyRef:{name:secretName,key}}});
+  const name=energyRedisName(node), labels={app:name,[label]:'true'};
+  const selector={app:name};
+  const probe={exec:{command:['sh','-ec','test "$(redis-cli ping)" = PONG']},periodSeconds:5,timeoutSeconds:2};
+  const pod={automountServiceAccountToken:false,enableServiceLinks:false,
+   securityContext:{runAsNonRoot:true,runAsUser:10001,runAsGroup:10001,fsGroup:10001,seccompProfile:{type:'RuntimeDefault'}},
+   containers:[{name:'redis',image:'redis:7.4-alpine',ports:[{name:'redis',containerPort:6379}],
+    command:['sh','-ec'],args:[`umask 077
+printf 'save ""\\nappendonly no\\nmaxmemory 128mb\\nmaxmemory-policy noeviction\\nrequirepass %s\\n' "$REDISCLI_AUTH" > /data/redis.conf
+exec redis-server /data/redis.conf`],
+    env:[secret('REDISCLI_AUTH',passwordKey)],workingDir:'/data',
+    securityContext:{allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:['ALL']}},
+    resources:{requests:{cpu:'50m',memory:'64Mi'},limits:{cpu:'1',memory:'256Mi'}},
+    readinessProbe:probe,startupProbe:{...probe,failureThreshold:24},
+    volumeMounts:[{name:'data',mountPath:'/data'}]}],volumes:[{name:'data',emptyDir:{sizeLimit:'16Mi'}}]};
+  return [{apiVersion:'apps/v1',kind:'Deployment',metadata:meta(name),spec:{replicas:1,strategy:{type:'Recreate'},selector:{matchLabels:selector},template:{metadata:{labels},spec:pod}}},
+   {apiVersion:'v1',kind:'Service',metadata:meta(name),spec:{type:'ClusterIP',internalTrafficPolicy:'Local',selector,ports:[{name:'redis',port:6379,targetPort:'redis'}]}}];
+}
+
+export function isolateEnergyRedis(infra,namespace){
+ const label='taskforge.io/energy-redis';
+ const meta=name=>({name,namespace});
+ // NetworkPolicies are additive. Exclude these pods from the existing broad
+ // trusted ingress, otherwise a narrow extra policy would not restrict them.
+ const broad=infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='lab-same-namespace-ingress');
+ broad.spec.podSelector={...broad.spec.podSelector,matchExpressions:[...broad.spec.podSelector.matchExpressions,{key:label,operator:'DoesNotExist'}]};
+ const broadEgress=infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='sandbox-no-external-egress');
+ broadEgress.spec.podSelector={...broadEgress.spec.podSelector,matchExpressions:[...broadEgress.spec.podSelector.matchExpressions,{key:label,operator:'DoesNotExist'}]};
+ infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:meta('energy-redis-isolation'),spec:{podSelector:{matchLabels:{[label]:'true'}},policyTypes:['Ingress','Egress'],egress:[],ingress:[{from:[{podSelector:{matchLabels:{app:'solutions-api'},matchExpressions:[{key:'taskforge.io/role',operator:'NotIn',values:['migration']},{key:'taskforge.io/execution-isolated',operator:'DoesNotExist'},{key:'taskforge.io/node-control',operator:'DoesNotExist'}]}}],ports:[{protocol:'TCP',port:6379}]}]}});
+}
+
+export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_IMAGE_DEFAULTS,releaseImages=null,rabbitNode=RABBIT_NODE,includeLabEnergy=true){
  if(sqlImages!==SQL_IMAGE_DEFAULTS){
   for(const name of ['postgres','mysql'])if(!new RegExp(`^(?:docker.io/library/)?${name}@sha256:[a-f0-9]{64}$`).test(sqlImages?.[name]||''))throw new Error('Invalid pinned student SQL image');
  }
@@ -568,6 +617,17 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
     env:[envSecret('AWS_ACCESS_KEY_ID','S3_ACCESS_KEY','taskforge-s3-secrets'),envSecret('AWS_SECRET_ACCESS_KEY','S3_SECRET_KEY','taskforge-s3-secrets'),envSecret('WEED_ADMIN_PASSWORD','S3_ADMIN_PASSWORD','taskforge-s3-secrets'),{name:'S3_BUCKET',value:STORAGE_BUCKET}],tcpReady:true}),
   svc('seaweedfs',8333),
  ];
+ // The RF1 lab is explicitly single-node. It uses its own ephemeral Redis
+ // instance too, and never enables the retired SQL quota backend.
+ if(includeLabEnergy){
+  const node='rf1-lab';
+  infra.push(...energyRedisResources(LOCAL_NAMESPACE,node,'taskforge-app-secrets','REDIS_PASSWORD'));
+  isolateEnergyRedis(infra,LOCAL_NAMESPACE);
+  const solutions=apps.find(x=>x.kind==='Deployment'&&x.metadata.name==='solutions-api').spec.template.spec.containers[0];
+  solutions.env.push({name:'Quotas__Top__Storage',value:'NodeRedis'},
+   {name:'Quotas__Tasks__Storage',value:'NodeRedis'},
+   {name:'EnergyRedis__Node',value:node},envSecret('EnergyRedis__Password','REDIS_PASSWORD'));
+ }
  if(profile==='all-api'){
   infra.push(...sqlProvider('postgres',sqlImages.postgres),...sqlProvider('mysql',sqlImages.mysql));
   const agent=nodeAgentResources(apiAccess);infra.push(...agent.resources);apps.push(agent.daemon);

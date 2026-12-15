@@ -3,47 +3,31 @@ using TaskForge.Tasks.Api.Services.Sql;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Shared.Import;
+using TaskForge.Shared.Messaging;
 using TaskForge.Tasks.Api.Data;
 using TaskForge.Tasks.Api.Domain;
 using TaskForge.Tasks.Api.Endpoints;
 
 namespace TaskForge.Tasks.Api.Services.Transfer;
 
-internal sealed class GraphTransferWorker(IServiceScopeFactory scopes, IConfiguration cfg, ILogger<GraphTransferWorker> logger) : BackgroundService
+internal sealed class GraphTransferWorker(IServiceScopeFactory scopes, IConfiguration cfg, OperationDispatch dispatch, ILogger<GraphTransferWorker> logger) : BackgroundService
 {
     protected override Task ExecuteAsync(CancellationToken stoppingToken) => Task.WhenAll(
-        LaneAsync("metadata", stoppingToken), LaneAsync("content", stoppingToken), CleanupAsync(stoppingToken));
+        RunLaneAsync("metadata", stoppingToken), RunLaneAsync("content", stoppingToken), CleanupAsync(stoppingToken));
 
-    private async Task LaneAsync(string lane, CancellationToken stop)
+    private Task RunLaneAsync(string lane, CancellationToken stop) =>
+        dispatch.ConsumeAsync(OperationDispatch.GraphQueue(lane), ct => PendingAsync(lane, ct),
+            (id, ct) => RunOneAsync(lane, id, ct), stop);
+
+    private async Task<Guid[]> PendingAsync(string lane, CancellationToken ct)
     {
-        while (!stop.IsCancellationRequested)
-        {
-            try
-            {
-                Guid[] ids;
-                await using (var scope = scopes.CreateAsyncScope())
-                {
-                    var db = scope.ServiceProvider.GetRequiredService<TasksDbContext>();
-                    ids = await db.TaskGraphTransfers.AsNoTracking().Where(x => x.Lane == lane && (x.State == "queued" || x.State == "running"))
-                        .OrderBy(x => x.CreatedAt).Select(x => x.Id).Take(64).ToArrayAsync(stop);
-                }
-                foreach (var id in ids)
-                {
-                    stop.ThrowIfCancellationRequested();
-                    if (await RunOneAsync(id, stop)) break;
-                }
-                await Task.Delay(ids.Length == 0 ? 1000 : 200, stop);
-            }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
-            catch (Exception error)
-            {
-                logger.LogError(error, "TASK_GRAPH_TRANSFER_QUEUE Lane={Lane}", lane);
-                await Task.Delay(3000, stop);
-            }
-        }
+        await using var scope = scopes.CreateAsyncScope();
+        var db = scope.ServiceProvider.GetRequiredService<TasksDbContext>();
+        return await db.TaskGraphTransfers.AsNoTracking().Where(x => x.Lane == lane && (x.State == "queued" || x.State == "running"))
+            .OrderBy(x => x.CreatedAt).Select(x => x.Id).ToArrayAsync(ct);
     }
 
-    private async Task<bool> RunOneAsync(Guid id, CancellationToken stop)
+    private async Task<bool> RunOneAsync(string lane, Guid id, CancellationToken stop)
     {
         // A session advisory lock, not a time-based lease: a slow commit must
         // never allow two workers to mutate the same operation concurrently.
@@ -54,7 +38,7 @@ internal sealed class GraphTransferWorker(IServiceScopeFactory scopes, IConfigur
         await using var scope = scopes.CreateAsyncScope();
         var db = scope.ServiceProvider.GetRequiredService<TasksDbContext>();
         var job = await db.TaskGraphTransfers.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, stop);
-        if (job is null || job.State is not ("queued" or "running")) return false;
+        if (job is null || job.Lane != lane || job.State is not ("queued" or "running")) return true;
         if (job.CancelRequested)
         {
             await FinishAsync(id, "cancelled", null, "TRANSFER_CANCELLED", 409, 0, stop);

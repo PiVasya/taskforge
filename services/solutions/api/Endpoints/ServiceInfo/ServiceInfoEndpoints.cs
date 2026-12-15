@@ -28,7 +28,7 @@ internal static partial class SolutionsApiEndpoints
 
         app.MapGet("/", () => Microsoft.AspNetCore.Http.Results.Ok(new { service = "taskforge-solutions-api", database = "taskforge_solutions", status = "solutions microservice active" }));
 
-        app.MapGet("/api/solutions/api/schema-owner", () => Microsoft.AspNetCore.Http.Results.Ok(new { database = "taskforge_solutions", ownedEntities = new[] { "Submission", "UserRating", "Badge", "UserBadge", "UserQuotaBucket", "UserImageTaskSolution" } }));
+        app.MapGet("/api/solutions/api/schema-owner", () => Microsoft.AspNetCore.Http.Results.Ok(new { database = "taskforge_solutions", ownedEntities = new[] { "Submission", "UserRating", "Badge", "UserBadge", "UserImageTaskSolution" } }));
 
         return app;
     }

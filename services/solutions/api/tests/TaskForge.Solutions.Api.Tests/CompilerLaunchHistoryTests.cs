@@ -1,4 +1,8 @@
 using System.Text.Json;
+using System.Collections.Concurrent;
+using Microsoft.Extensions.Logging.Abstractions;
+using StackExchange.Redis;
+using TaskForge.Solutions.Api.Services.Energy;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
@@ -51,7 +55,7 @@ public sealed class CompilerLaunchHistoryTests
 
     [PostgresFact]
     [Trait("Category", "CompilerHistory")]
-    public async Task QuotaHistoryAndAdminEventCommitTogetherAndShareAssignmentEnergy()
+    public async Task CompilerAndAssignmentShareLocalEnergyAndHistoryCommitsWithAdminEvent()
     {
         var connection = PostgresFactAttribute.ConnectionString();
         var parsed = new NpgsqlConnectionStringBuilder(connection);
@@ -63,6 +67,10 @@ public sealed class CompilerLaunchHistoryTests
         {
             ["Quotas:Tasks:Capacity"] = "2", ["Quotas:Tasks:RefillSeconds"] = "86400"
         }).Build();
+        using var redis = await ConnectionMultiplexer.ConnectAsync(RedisFactAttribute.ConnectionString());
+        var redisDb = redis.GetDatabase();
+        await using var energy = new NodeTopEnergy(redisDb);
+        var debitIds = new ConcurrentBag<Guid>();
         var ct = CancellationToken.None;
         var user = Guid.NewGuid();
         var admin = Guid.NewGuid();
@@ -80,13 +88,14 @@ public sealed class CompilerLaunchHistoryTests
                 Guid id, Guid uid, bool unlimited = false, string code = "print(42)")
             {
                 await using var replica = new SolutionsDbContext(options);
-                return await SolutionsApiCommonService.RecordCompilerLaunchAsync(replica, cfg, id, uid, "python", code, unlimited, ct);
+                return await SolutionsApiCommonService.RecordCompilerLaunchAsync(replica, cfg, id, uid, "python", code, unlimited, ct, energy, NullLogger.Instance);
             }
             async Task<bool> AssignmentDebit(Guid uid)
             {
-                await using var replica = new SolutionsDbContext(options);
-                var result = await SolutionsApiCommonService.ConsumeQuotaAsync(replica, uid, "tasks", 2, TimeSpan.FromDays(1), ct: ct);
-                return result.consumed;
+                var id = Guid.NewGuid();
+                debitIds.Add(id);
+                var result = await energy.ReserveTaskAsync(uid, id, "sync", 1, cfg, ct);
+                return result.Result.consumed;
             }
 
             var first = await Record(session, user);
@@ -101,7 +110,7 @@ public sealed class CompilerLaunchHistoryTests
             Assert.False(exhausted.Accepted);
             Assert.Equal(0, exhausted.Quota!.remaining);
             Assert.True((await Record(adminSession, admin, unlimited: true)).Accepted);
-            Assert.False(await db.UserQuotaBuckets.AnyAsync(x => x.UserId == admin, ct));
+            Assert.False(await redisDb.KeyExistsAsync($"energy:tasks:{admin:N}"));
 
             Assert.True(await AssignmentDebit(concurrentUser));
             // Two different API DbContexts compete for the last shared token.
@@ -110,7 +119,7 @@ public sealed class CompilerLaunchHistoryTests
             await Task.WhenAll(compilerTask, assignmentTask);
             var compilerWon = (await compilerTask).Accepted;
             Assert.NotEqual(compilerWon, await assignmentTask);
-            Assert.Equal(0, (await db.UserQuotaBuckets.AsNoTracking().SingleAsync(x => x.UserId == concurrentUser, ct)).Tokens);
+            Assert.Equal(0, (await energy.TaskStatusAsync(concurrentUser, cfg, ct)).remaining);
 
             var rows = await db.Submissions.AsNoTracking().Where(x => x.UserId.HasValue && users.Contains(x.UserId.Value)).ToListAsync(ct);
             Assert.Equal(compilerWon ? 3 : 2, rows.Count);
@@ -131,7 +140,12 @@ public sealed class CompilerLaunchHistoryTests
         {
             await db.AdminSolutionFeedEvents.Where(x => users.Contains(x.UserId)).ExecuteDeleteAsync(ct);
             await db.Submissions.Where(x => x.UserId.HasValue && users.Contains(x.UserId.Value)).ExecuteDeleteAsync(ct);
-            await db.UserQuotaBuckets.Where(x => users.Contains(x.UserId)).ExecuteDeleteAsync(ct);
+            foreach (var uid in users) await redisDb.KeyDeleteAsync($"energy:tasks:{uid:N}");
+            foreach (var id in debitIds.Concat([session, denied, adminSession, concurrentSession]))
+            {
+                await redisDb.KeyDeleteAsync($"energy:tasks:receipt:{id:N}");
+                await redisDb.SortedSetRemoveAsync("energy:tasks:pending-results", id.ToString("N"));
+            }
         }
     }
 }

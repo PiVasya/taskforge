@@ -17,17 +17,6 @@ public sealed class UserBadge
     public DateTimeOffset AwardedAt { get; set; } = DateTimeOffset.UtcNow;
 }
 
-public sealed class UserQuotaBucket
-{
-    public Guid Id { get; set; } = Guid.NewGuid();
-    public Guid UserId { get; set; }
-    public string BucketType { get; set; } = "tasks";
-    public int Tokens { get; set; }
-    public DateTimeOffset LastRefillAtUtc { get; set; } = DateTimeOffset.UtcNow;
-    public DateTimeOffset CreatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
-    public DateTimeOffset UpdatedAtUtc { get; set; } = DateTimeOffset.UtcNow;
-}
-
 public sealed class UserImageTaskSolution
 {
     public Guid Id { get; set; } = Guid.NewGuid();

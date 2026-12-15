@@ -34,4 +34,4 @@ public sealed record CreateExecutionJobRequest(Guid SubmissionId, Guid? Assignme
 
 public sealed record BadgeUserRequest(Guid UserId, Guid BadgeId);
 
-public sealed record QuotaMutationRequest(Guid UserId, string? Bucket, int Amount = 1, string? Reason = null);
+public sealed record QuotaMutationRequest(Guid UserId, string? Bucket, int Amount = 1, string? Reason = null, Guid? OperationId = null);

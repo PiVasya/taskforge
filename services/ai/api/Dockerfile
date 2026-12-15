@@ -4,6 +4,7 @@ COPY services/ai/api/TaskForge.Ai.Api.csproj services/ai/api/
 RUN dotnet restore services/ai/api/TaskForge.Ai.Api.csproj
 COPY services/ai/api services/ai/api
 COPY services/shared/Import services/shared/Import
+COPY services/shared/Messaging services/shared/Messaging
 COPY services/shared/Diagnostics services/shared/Diagnostics
 COPY services/shared/Database services/shared/Database
 RUN dotnet publish services/ai/api/TaskForge.Ai.Api.csproj -c Release -o /app/publish /p:UseAppHost=false

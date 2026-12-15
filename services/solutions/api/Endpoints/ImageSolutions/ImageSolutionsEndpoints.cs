@@ -37,7 +37,10 @@ internal static partial class SolutionsApiEndpoints
 
             var client = clients.CreateClient();
             client.Timeout = TimeSpan.FromSeconds(120);
-            var tasksUrl = ServiceUrl(cfg, "TasksApi", "http://tasks-api:8080").TrimEnd('/');
+            var localTasks = cfg["Services:TasksEnergyApi"];
+            if (cfg.GetValue("Cluster:NodeLocalEnergy", false) && string.IsNullOrWhiteSpace(localTasks))
+                return Problem(503, "QUOTA_SERVICE_UNAVAILABLE", "image-solutions.energy", "Локальный сервис проверки недоступен.");
+            var tasksUrl = (localTasks ?? ServiceUrl(cfg, "TasksApi", "http://tasks-api:8080")).TrimEnd('/');
             using var message = new HttpRequestMessage(HttpMethod.Post, $"{tasksUrl}/api/internal/image-assignments/{request.AssignmentId:D}/evaluate-solution")
             {
                 Content = JsonContent.Create(new { request.Language, request.Code, request.Input, request.TimeoutSeconds }, options: JsonOptions())

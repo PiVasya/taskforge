@@ -10,6 +10,11 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Services/Energy/TopEnergy.lua" LogicalName="TaskForge.Solutions.TopEnergy.lua" />
+    <EmbeddedResource Include="Services/Energy/TaskEnergy.lua" LogicalName="TaskForge.Solutions.TaskEnergy.lua" />
+    <EmbeddedResource Include="Services/Energy/TaskEnergyDue.lua" LogicalName="TaskForge.Solutions.TaskEnergyDue.lua" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Microsoft.EntityFrameworkCore" Version="10.0.8" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.8" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.8">

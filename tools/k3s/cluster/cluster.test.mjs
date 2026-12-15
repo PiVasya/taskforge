@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {buildClusterManifests,writeClusterFiles,workloadName} from './generate.mjs';
+import {buildClusterManifests,writeClusterFiles,workloadName,energyRedisName} from './generate.mjs';
 import {DATABASE_SERVICES} from '../manifest.mjs';
 import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX} from '../local/generate.mjs';
 
@@ -30,6 +30,67 @@ test('all APIs and public site run as a full group on every full-api node',()=>{
  assert.equal(m.web.filter(o=>o.kind==='DaemonSet').length,2);
  assert.equal(m.jobs.length,11);
  assert.ok(m.jobs.every(o=>o.metadata.name.endsWith('-r-test')));
+});
+test('node tasks and top energy has one standalone endpoint per full API node and no shared-secret or remote fallback',()=>{
+ const c=config();c.nodes[2].roles.fullApi=true;
+ const m=buildClusterManifests(c,images);
+ const redis=m.infra.filter(o=>o.kind==='Deployment'&&o.metadata.name.startsWith('energy-redis-'));
+ assert.equal(redis.length,3);
+ for(const n of c.nodes){
+  const name=energyRedisName(n.name),d=redis.find(o=>o.metadata.name===name),p=pod(d);
+  assert.deepEqual(onlyNode(d),[n.name]);
+  assert.equal(d.spec.replicas,1);assert.equal(d.spec.strategy.type,'Recreate');
+  assert.equal(p.volumes[0].emptyDir.sizeLimit,'16Mi');
+  assert.ok(!p.volumes.some(v=>v.persistentVolumeClaim));
+  assert.equal(p.containers[0].env[0].valueFrom.secretKeyRef.name,'taskforge-energy-redis');
+  assert.equal(p.containers[0].securityContext.readOnlyRootFilesystem,true);
+  const service=m.infra.find(o=>o.kind==='Service'&&o.metadata.name===name);
+  assert.equal(service.spec.internalTrafficPolicy,'Local');
+  assert.deepEqual(service.spec.selector,{app:name});
+  assert.equal(redis.filter(x=>x.spec.template.metadata.labels.app===service.spec.selector.app).length,1);
+ }
+ const api=m.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='solutions-api');
+ assert.ok(pod(api).containers[0].env.some(e=>e.name==='Quotas__Top__Storage'&&e.value==='NodeRedis'));
+ assert.ok(pod(api).containers[0].env.some(e=>e.name==='EnergyRedis__Node'&&e.valueFrom.fieldRef.fieldPath==='spec.nodeName'));
+ assert.ok(pod(api).containers[0].env.some(e=>e.name==='Quotas__Tasks__Storage'&&e.value==='NodeRedis'));
+ for(const name of ['solutions-api','tasks-api','execution-api']){
+  const service=m.apps.find(o=>o.kind==='Service'&&o.metadata.name===name+'-energy');
+  assert.equal(service.spec.internalTrafficPolicy,'Local');
+  assert.equal(service.spec.trafficDistribution,undefined);
+  assert.equal(service.spec.selector['taskforge.io/node-energy'],'true');
+  assert.equal(m.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name===name).spec.template.metadata.labels['taskforge.io/node-energy'],'true');
+ }
+ const env=m.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config').data;
+ assert.equal(env.Cluster__NodeLocalEnergy,'true');
+ assert.equal(env.Services__SolutionsEnergyApi,'http://solutions-api-energy:8080');
+ assert.equal(env.Services__TasksEnergyApi,'http://tasks-api-energy:8080');
+ const configText=m.web.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='local-gateway-config').data['site.conf'];
+ assert.ok(configText.indexOf('solutions-api-energy.') < configText.indexOf('location ~* ^/api/(?:solutions|judge|judge2|leaderboard|badges|quotas)'));
+ assert.match(configText,/location ~\* \^\/api\/image-assignments[^\n]*\n\s+set \$tf_backend 'tasks-api-energy\./);
+ assert.match(configText,/location ~\* \^\/api\/compiler\/sessions[^\n]*\n\s+set \$tf_backend 'execution-api-energy\./);
+ assert.match(configText,/location ~\* \^\/api\/\(\?:code-solutions\|image-solutions\|sql-solutions\)[^\n]*\n\s+set \$tf_backend 'solutions-api-energy\./);
+ for(const name of ['lab-same-namespace-ingress','sandbox-no-external-egress']){
+  const policy=m.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name===name);
+  assert.ok(policy.spec.podSelector.matchExpressions.some(e=>e.key==='taskforge.io/energy-redis'&&e.operator==='DoesNotExist'));
+ }
+ assert.deepEqual(m.infra.find(o=>o.metadata.name==='energy-redis-isolation').spec.egress,[]);
+ assert.ok(m.infra.some(o=>o.kind==='Deployment'&&o.metadata.name==='redis'));
+});
+test('API readiness retains DB check with 15-second steady-state period',()=>{
+ const m=buildClusterManifests(config(),images);
+ for(const d of m.apps.filter(o=>o.kind==='DaemonSet'&&o.metadata.name.endsWith('-api'))){
+  const c=pod(d).containers[0];
+  assert.equal(c.readinessProbe.httpGet.path,'/health/ready');
+  assert.equal(c.readinessProbe.periodSeconds,15);
+  assert.equal(c.readinessProbe.failureThreshold,2);
+  assert.equal(c.startupProbe.periodSeconds,5);
+ }
+});
+test('all YSQL clients have eligible local database nodes including singleton rating worker',()=>{
+ const c=config();c.nodes[1].roles.database=false;
+ assert.throws(()=>buildClusterManifests(c,images),/full-API node requires/);
+ const s=config();s.nodes[2].roles.database=false;s.storageNode='node-c';
+ assert.throws(()=>buildClusterManifests(s,images),/storageNode requires/);
 });
 test('compute-only nodes join the same queues and headless pool; slot ownership is per physical node',()=>{
  const m=buildClusterManifests(config(),images);

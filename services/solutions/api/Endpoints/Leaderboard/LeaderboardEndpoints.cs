@@ -1,10 +1,10 @@
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Caching.Distributed;
 using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Domain;
 
@@ -24,7 +24,7 @@ internal static partial class SolutionsApiEndpoints
 {
     private static WebApplication MapLeaderboardEndpoints(WebApplication app)
     {
-        app.MapGet("/api/leaderboard", async (HttpContext http, IConfiguration cfg, SolutionsDbContext db, IDistributedCache cache, IHttpClientFactory httpFactory, Guid? courseId, int? days, Guid? groupId, string? q, Guid? viewId, int top = 100, int? page = null, int? pageSize = null, CancellationToken ct = default) =>
+        app.MapGet("/api/leaderboard", async (HttpContext http, IConfiguration cfg, SolutionsDbContext db, NodeTopEnergy topEnergy, IHttpClientFactory httpFactory, Guid? courseId, int? days, Guid? groupId, string? q, Guid? viewId, int top = 100, int? page = null, int? pageSize = null, CancellationToken ct = default) =>
         {
             var uid = CurrentUserId(http, cfg);
             if (uid == null) return Unauthorized();
@@ -63,7 +63,9 @@ internal static partial class SolutionsApiEndpoints
 
             if (!IsAdmin(http, cfg))
             {
-                var quotaResult = await ConsumeLeaderboardViewQuotaAsync(db, cache, cfg, uid.Value, viewId, ct);
+                var policy = QuotaPolicy(cfg, "top");
+                var viewTtl = TimeSpan.FromSeconds(System.Math.Clamp(cfg.GetValue("Quotas:Top:ViewSessionSeconds", 7200), 60, 86400));
+                var quotaResult = await topEnergy.ExecuteAsync(uid.Value, "spend", policy.Capacity, policy.Interval, 1, viewId, viewTtl, ct);
                 WriteQuotaHeaders(http.Response, quotaResult.quota);
                 if (!quotaResult.consumed) return QuotaExceeded(quotaResult.quota);
             }

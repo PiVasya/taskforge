@@ -55,6 +55,7 @@ class SingleCluster(unittest.TestCase):
         objs = m.resources(self.c)['items']
         service = next(o for o in objs if o['kind'] == 'Service')
         self.assertEqual(service['spec']['type'], 'ClusterIP')
+        self.assertEqual(service['spec']['internalTrafficPolicy'], 'Local')
         self.assertFalse(service['spec'].get('publishNotReadyAddresses', False))
         self.assertEqual(service['spec']['ports'][0]['port'], 5433)
         policy = next(o for o in objs if o['kind'] == 'NetworkPolicy')['spec']
@@ -62,6 +63,38 @@ class SingleCluster(unittest.TestCase):
         source = policy['ingress'][1]['from'][0]
         self.assertEqual(source['namespaceSelector']['matchLabels']['kubernetes.io/metadata.name'], self.c['namespace'])
         self.assertIn({'key': 'taskforge.io/execution-isolated', 'operator': 'DoesNotExist'}, source['podSelector']['matchExpressions'])
+
+    def test_verify_local_endpoint_rejects_wrong_pod_uid_ip_node_or_remote_policy(self):
+        c = self.c
+        service = copy.deepcopy(next(o for o in m.resources(c)['items'] if o['kind'] == 'Service'))
+        service['spec']['clusterIP'] = '10.53.0.50'
+        pods = [{'metadata': {'name': m.pod(c, 'tserver', i), 'uid': f'uid-{i}'},
+                 'spec': {'nodeName': node}, 'status': {'podIP': f'10.52.0.{i+10}',
+                 'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+                for i, node in enumerate(sorted(m.db_nodes(c)))]
+        endpoints = [{'targetRef': {'kind': 'Pod', 'name': p['metadata']['name'],
+                     'uid': p['metadata']['uid'], 'namespace': c['dbNamespace']},
+                     'nodeName': p['spec']['nodeName'], 'addresses': [p['status']['podIP']],
+                     'conditions': {'ready': True}} for p in pods]
+        slices = [{'metadata': {'labels': {'kubernetes.io/service-name': m.SQL_SERVICE}},
+                   'ports': [{'port': 5433, 'protocol': 'TCP'}], 'endpoints': endpoints}]
+        m.validate_local_sql_endpoints(c, service, slices, pods)
+        for field, value in [('nodeName', 'other-node'), ('addresses', ['10.52.0.99'])]:
+            bad = copy.deepcopy(slices)
+            bad[0]['endpoints'][0][field] = value
+            with self.assertRaises(ValueError):
+                m.validate_local_sql_endpoints(c, service, bad, pods)
+        bad = copy.deepcopy(slices)
+        bad[0]['endpoints'][0]['targetRef']['uid'] = 'stale-uid'
+        with self.assertRaises(ValueError):
+            m.validate_local_sql_endpoints(c, service, bad, pods)
+        bad = copy.deepcopy(slices)
+        bad[0]['endpoints'].pop()
+        with self.assertRaises(ValueError):
+            m.validate_local_sql_endpoints(c, service, bad, pods)
+        service['spec']['internalTrafficPolicy'] = 'Cluster'
+        with self.assertRaises(ValueError):
+            m.validate_local_sql_endpoints(c, service, slices, pods)
 
     def test_extra_compute_nodes_do_not_change_database_layout(self):
         c = copy.deepcopy(self.c)

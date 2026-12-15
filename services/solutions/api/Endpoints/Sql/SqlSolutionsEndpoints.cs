@@ -1,3 +1,5 @@
+using TaskForge.Solutions.Api.Contracts;
+using TaskForge.Solutions.Api.Services.Energy;
 using System.Net;
 using System.Diagnostics;
 using System.Text.Json;
@@ -30,11 +32,13 @@ internal static partial class SolutionsApiEndpoints
             var row = await SqlSubmissionService.ReadResult(db, id, userId.Value, waitMs ?? 0, notifications, ct);
             if (row is null) return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Решение не найдено.", code = "SOLUTION_NOT_FOUND" });
             if (row.UserId != userId.Value) return Microsoft.AspNetCore.Http.Results.Json(new { message = "Нет доступа к этому решению.", code = "SOLUTION_FORBIDDEN" }, statusCode: 403);
+            await TaskEnergyResultRecovery.ObserveAsync(http.RequestServices.GetRequiredService<NodeTopEnergy>(), row.Id, row.UserId, row.Status, cfg,
+                http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.TaskEnergy"), ct);
             return Microsoft.AspNetCore.Http.Results.Ok(ToDto(row, IsEditor(http, cfg)));
         });
 
         app.MapPost("/api/internal/solutions/submissions/{submissionId:guid}/sql-verdict", async
-            (Guid submissionId, SqlVerdictInput input, SolutionsDbContext db, IConfiguration cfg, SubmissionCompletionSignal notifications, CancellationToken ct) =>
+            (Guid submissionId, SqlVerdictInput input, SolutionsDbContext db, IConfiguration cfg, SubmissionCompletionSignal notifications, NodeTopEnergy energy, ILoggerFactory logs, CancellationToken ct) =>
         {
             if (input.Verdict is not ("Accepted" or "WrongAnswer" or "RuntimeError" or "TimeLimitExceeded" or "OutputLimitExceeded" or "JudgeUnavailable")
                 || input.Passed != (input.Verdict == "Accepted") || input.Score != (input.Passed ? 100 : 0)
@@ -50,6 +54,7 @@ internal static partial class SolutionsApiEndpoints
             await SqlSubmissionService.Finish(db, sub, cfg, input.Verdict, input.Result, ct);
             await tx.CommitAsync(ct);
             notifications.Publish(submissionId);
+            await TaskEnergyResultRecovery.ObserveAsync(energy, sub.Id, sub.UserId, sub.Status, cfg, logs.CreateLogger("TaskForge.TaskEnergy"), ct);
 
             return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, submissionId, status = sub.Status });
         });
@@ -91,7 +96,7 @@ internal static partial class SolutionsApiEndpoints
         });
 
         group.MapPost("/check", async (SqlAttemptInput request, HttpContext http, IConfiguration cfg,
-            SolutionsDbContext db, IHttpClientFactory factory, CancellationToken ct) =>
+            SolutionsDbContext db, NodeTopEnergy energy, IHttpClientFactory factory, ILoggerFactory logs, CancellationToken ct) =>
         {
             if (CheckUserRateLimit(http, cfg, "solution-submit") is { } limited) return limited;
             var userId = CurrentUserId(http, cfg);
@@ -107,15 +112,18 @@ internal static partial class SolutionsApiEndpoints
             var payload = contract.Spec.Sql!;
             var admissionStarted = Stopwatch.GetTimestamp();
             await using var tx = await db.Database.BeginTransactionAsync(ct);
-            var key = BitConverter.ToInt64(userId.Value.ToByteArray(), 0);
+            // Serialize admission of the immutable submission receipt, not the energy balance.
+            var key = BitConverter.ToInt64(id.ToByteArray(), 0);
             await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock({key})", ct);
             existing = await db.Submissions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
             if (existing is not null) return ExistingSqlSubmission(existing, request, userId.Value);
             var charged = !HasUnlimitedTaskEnergy(http, cfg);
+            TaskEnergyReceipt? receipt = null;
             if (charged)
             {
-                var policy = QuotaPolicy(cfg, "tasks");
-                var quota = await StageQuotaDebitAsync(db, userId.Value, "tasks", policy.Capacity, policy.Interval, 1, ct);
+                var reserved = await energy.ReserveTaskAsync(userId.Value, id, "submission", 1, cfg, ct);
+                var quota = reserved.Result;
+                receipt = reserved.Receipt;
                 WriteQuotaHeaders(http.Response, quota.quota);
                 if (!quota.consumed) return QuotaExceeded(quota.quota);
             }
@@ -134,8 +142,7 @@ internal static partial class SolutionsApiEndpoints
                 ResultJson = SqlWire.Serialize(new { verdict = "Preparing", kind = "sql", pending = true, energyCharged = charged })
             };
             db.Submissions.Add(sub);
-            await db.SaveChangesAsync(ct);
-            await tx.CommitAsync(ct);
+            await NodeTopEnergy.CommitAdmissionAsync(db, tx, energy, receipt, cfg, logs.CreateLogger("TaskForge.TaskEnergy"), ct);
             TaskForgeLatency.Record("pipeline", "sql.admission", admissionStarted, operation: sub.Id.ToString("N"));
 
             var response = sub;

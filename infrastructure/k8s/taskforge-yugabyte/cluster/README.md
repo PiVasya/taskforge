@@ -13,9 +13,16 @@
 - Обязательная anti-affinity по `kubernetes.io/hostname` использует фактические
   labels chart `2026.1.2`: `app.kubernetes.io/name` и `release`. Node affinity
   ограничена именами DB-нод из общей конфигурации.
-- Один обычный ClusterIP Service `taskforge-ysql` направляет приложения только
-  на Ready YB-TServer. Headless-сервис Helm нужен внутреннему обмену базы;
-  его `publishNotReadyAddresses` не используется как клиентский endpoint.
+- ClusterIP Service `taskforge-ysql` использует `internalTrafficPolicy: Local`:
+  TCP-соединение API устанавливается только с Ready TServer на его ноде. Все
+  `fullApi` ноды и `storageNode` (rating-worker) обязаны иметь роль database.
+  Миграционные Jobs размещаются на full-API нодах. При отсутствии локального
+  endpoint удалённого fallback нет. Headless-сервис Helm нужен внутреннему обмену.
+- `verify_service` сверяет Ready TServer Pod, их UID/IP и nodeName с EndpointSlices.
+  Это проверка инфраструктуры при развёртывании, не дополнительное действие API
+  перед SELECT. Сами EndpointSlices содержат все endpoints; фильтрует их
+  kube-proxy. Не доказательство маршрута YB tablet RPC или follower reads.
+  RF3, параметры placement и режим согласованности YSQL не изменяются.
 - Service databases сохраняют имена `taskforge_k3s_*`, роли — `tf_*`.
   Один Secret `taskforge-db-connections` в app namespace содержит 11 API-ключей
   и ключ `rating-worker`, разделяющий только роль Solutions.

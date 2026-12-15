@@ -42,26 +42,18 @@ internal static class AssignmentApiMathService
             new InteractiveAttemptClient.AttemptSearch("math", userId.Value, assignmentId, Take: 1), ct)).Total;
         var max = unlimitedAttempts ? int.MaxValue : spec.Settings.MaxAttempts;
         if (used + 1 > max) return Microsoft.AspNetCore.Http.Results.Json(new { message = "Достигнут лимит попыток.", code = "ATTEMPT_LIMIT_REACHED" }, statusCode: StatusCodes.Status409Conflict);
-        if (await ConsumeTaskEnergyAsync(http, cfg, clients, userId.Value, "math-attempt-start", ct) is { } quotaProblem) return quotaProblem;
+        // Interactive attempts are limited by Solutions, not by task energy.
         var attempt = new TaskAttempt { Kind = "math", TaskAssignmentId = assignmentId, UserId = userId.Value, AttemptNumber = used + 1, TimeLimitSeconds = ignoreTimeLimit ? null : TimeLimitFor(spec.Settings.AttemptTimeLimitsSeconds, used + 1) };
         attempt.OrderJson = JsonSerializer.Serialize(OrderedIds(spec.Blocks.Select(x => x.Id), spec.Settings.ShuffleBlocks, attempt.Id), JsonOptions());
         try
         {
             var result = await InteractiveAttemptClient.StartAsync(clients, cfg, attempt, max,
                 spec.Settings.AttemptTimeLimitsSeconds.ToArray(), ignoreTimeLimit, ct);
-            if (!result.Created)
-                await RefundTaskEnergyAsync(http, cfg, clients, userId.Value, "math-attempt-already-active", CancellationToken.None);
             return Microsoft.AspNetCore.Http.Results.Ok(MathStartDto(result.Attempt, spec, unlimitedAttempts, ignoreTimeLimit));
         }
         catch (InteractiveAttemptConflictException ex) when (ex.Code == "ATTEMPT_LIMIT_REACHED")
         {
-            await RefundTaskEnergyAsync(http, cfg, clients, userId.Value, "math-attempt-limit", CancellationToken.None);
             return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "ATTEMPT_LIMIT_REACHED", message = "Достигнут лимит попыток." });
-        }
-        catch
-        {
-            await RefundTaskEnergyAsync(http, cfg, clients, userId.Value, "math-attempt-start-failed", CancellationToken.None);
-            throw;
         }
     }
 

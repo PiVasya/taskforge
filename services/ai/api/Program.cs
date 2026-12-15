@@ -1,3 +1,4 @@
+using TaskForge.Shared.Messaging;
 using TaskForge.Database;
 using Npgsql;
 using Microsoft.EntityFrameworkCore;
@@ -27,6 +28,7 @@ builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
 builder.Services.AddSingleton<AccountIntelligenceScanner>();
 builder.Services.AddSingleton<AccountLifecycleCoordinator>();
+builder.Services.AddSingleton<OperationDispatch>();
 builder.Services.AddHostedService<AccountIntelligenceWorker>();
 builder.Services.AddHostedService<AccountLifecycleWorker>();
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));

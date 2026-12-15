@@ -45,7 +45,8 @@ function podContainer(service,options,migration){
     env:configEnv(service,migration,options),
     ...(migration?{}:{
       ports:[{name:'http',containerPort:8080}],
-      readinessProbe:{httpGet:{path:'/health/ready',port:'http'},periodSeconds:5,timeoutSeconds:3},
+      // Keep the real owner-DB check; do not query it every five seconds in steady state.
+      readinessProbe:{httpGet:{path:'/health/ready',port:'http'},periodSeconds:15,timeoutSeconds:3,failureThreshold:2},
       startupProbe:{httpGet:{path:'/health/live',port:'http'},failureThreshold:30,periodSeconds:5,timeoutSeconds:3},
       resources:{requests:{cpu:'100m',memory:'256Mi'},limits:{memory:'1Gi'}},
     }),

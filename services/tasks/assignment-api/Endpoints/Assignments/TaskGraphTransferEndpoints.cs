@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using System.Linq.Expressions;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Shared.Import;
+using TaskForge.Shared.Messaging;
 using TaskForge.Tasks.Api.Data;
 using TaskForge.Tasks.Api.Domain;
 using TaskForge.Tasks.Api.Services.Transfer;
@@ -49,7 +50,7 @@ internal static partial class AssignmentApiEndpoints
     private static void MapTaskGraphTransferEndpoints(WebApplication app)
     {
         app.MapPost("/api/courses/{courseId:guid}/assignments/transfers", async (Guid courseId, TransferStart input,
-            HttpContext http, IConfiguration cfg, TasksDbContext db, IHttpClientFactory clients, CancellationToken ct) =>
+            HttpContext http, IConfiguration cfg, TasksDbContext db, IHttpClientFactory clients, OperationDispatch dispatch, CancellationToken ct) =>
         {
             if (!await CanReadImportJournal(courseId, http, cfg, clients, ct)) return CourseEditForbidden();
             var user = RequireUser(http, cfg);
@@ -92,7 +93,9 @@ internal static partial class AssignmentApiEndpoints
                 ImportOperationId = opId, Kind = input.Kind, Lane = TransferLane(input.Kind, payload), RequestHash = hash,
                 PayloadJson = payload.GetRawText(), ExpiresAt = DateTimeOffset.UtcNow.AddHours(Math.Clamp(cfg.GetValue("GraphTransfers:RetentionHours", 24), 1, 168)) };
             db.TaskGraphTransfers.Add(job);
-            await db.SaveChangesAsync(ct);
+            var committed = await dispatch.CommitAsync(db, OperationDispatch.GraphQueue(job.Lane), $"task-graph-transfer:{job.Id:D}", job.Id, ct);
+            if (committed != OperationCommitResult.Committed)
+                return HttpResults.Json(new { code = "TRANSFER_DISPATCH_UNAVAILABLE" }, statusCode: 503);
             http.Response.Headers.CacheControl = "no-store";
             http.Response.Headers.RetryAfter = "1";
             var view = await db.TaskGraphTransfers.AsNoTracking().Where(x => x.Id == job.Id).Select(TransferStatusProjection).SingleAsync(ct);

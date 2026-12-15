@@ -67,27 +67,6 @@ internal static partial class SolutionsApiEndpoints
                 }
             }
 
-            var targetQuotas = await db.UserQuotaBuckets.Where(x => x.UserId == targetId).ToListAsync(ct);
-            var quotaMap = targetQuotas.ToDictionary(x => x.BucketType, StringComparer.OrdinalIgnoreCase);
-            var sourceQuotas = await db.UserQuotaBuckets.Where(x => x.UserId == request.SourceUserId).ToListAsync(ct);
-            var mergedQuotas = 0;
-            foreach (var quota in sourceQuotas)
-            {
-                if (quotaMap.TryGetValue(quota.BucketType, out var targetQuota))
-                {
-                    targetQuota.Tokens = Math.Max(targetQuota.Tokens, quota.Tokens);
-                    targetQuota.LastRefillAtUtc = targetQuota.LastRefillAtUtc >= quota.LastRefillAtUtc ? targetQuota.LastRefillAtUtc : quota.LastRefillAtUtc;
-                    targetQuota.UpdatedAtUtc = DateTimeOffset.UtcNow;
-                    db.UserQuotaBuckets.Remove(quota);
-                    mergedQuotas++;
-                }
-                else
-                {
-                    quota.UserId = targetId;
-                    quotaMap[quota.BucketType] = quota;
-                }
-            }
-
             await db.RatingAcceptedActivities.Where(x => x.UserId == request.SourceUserId).ExecuteDeleteAsync(ct);
             var sourceRating = await db.UserRatings.FirstOrDefaultAsync(x => x.UserId == request.SourceUserId, ct);
             if (sourceRating != null) db.UserRatings.Remove(sourceRating);
@@ -122,7 +101,8 @@ internal static partial class SolutionsApiEndpoints
                 movedInteractiveAttempts = interactive.Count,
                 movedBadges = sourceBadges.Count - duplicateBadges,
                 duplicateBadges,
-                mergedQuotas,
+                // Local balances are ephemeral; no inter-node merge.
+                mergedQuotas = 0,
                 ratingScheduledForRebuild = true,
                 removedLeaderboardEntries = sourceLeaderboard.Count,
             });
@@ -150,7 +130,6 @@ internal static partial class SolutionsApiEndpoints
             db.AdminSolutionFeedEvents.AddRange(
                 images.Select(OwnershipDeletionEvents.ForAccountDeletedImage));
             var badges = await db.UserBadges.Where(x => x.UserId == request.SourceUserId).ToListAsync(ct);
-            var quotas = await db.UserQuotaBuckets.Where(x => x.UserId == request.SourceUserId).ToListAsync(ct);
             await db.RatingAcceptedActivities.Where(x => x.UserId == request.SourceUserId).ExecuteDeleteAsync(ct);
             var ratings = await db.UserRatings.Where(x => x.UserId == request.SourceUserId).ToListAsync(ct);
             var dirty = await db.RatingDirtyUsers.Where(x => x.UserId == request.SourceUserId).ToListAsync(ct);
@@ -159,7 +138,6 @@ internal static partial class SolutionsApiEndpoints
             db.ImageSolutions.RemoveRange(images);
             db.TaskAttempts.RemoveRange(interactive);
             db.UserBadges.RemoveRange(badges);
-            db.UserQuotaBuckets.RemoveRange(quotas);
             db.UserRatings.RemoveRange(ratings);
             db.RatingDirtyUsers.RemoveRange(dirty);
             db.LeaderboardEntries.RemoveRange(leaderboard);
@@ -177,7 +155,7 @@ internal static partial class SolutionsApiEndpoints
                 deletedImageSolutions = images.Count,
                 deletedInteractiveAttempts = interactive.Count,
                 deletedBadges = badges.Count,
-                deletedQuotaBuckets = quotas.Count,
+                deletedQuotaBuckets = 0,
                 deletedRatings = ratings.Count,
                 deletedLeaderboardEntries = leaderboard.Count,
             });
