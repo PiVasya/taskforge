@@ -147,9 +147,14 @@ for _ in $(seq 1 180); do
   pg_marker="$(docker exec -e PGPASSWORD="$password" "$pg" psql -h 127.0.0.1 -U postgres -d postgres -Atc 'SELECT token FROM taskforge_sql_guard.runtime WHERE singleton=1' 2>/dev/null || true)"
   my_marker="$(docker exec -e MYSQL_PWD="$password" "$my" mysql --protocol=tcp -h 127.0.0.1 -uroot -Nse 'SELECT token FROM taskforge_sql_guard.runtime WHERE singleton=1' 2>/dev/null || true)"
 
+  # Wait for the broker-owned cookie before launching any Erlang CLI.
   if sql_gate_final_daemons_ready "$pg_pid1" "$my_pid1" "$pg_marker" "$my_marker" "$marker" && \
-     docker exec "$rabbit" rabbitmq-diagnostics -q check_running >/dev/null 2>&1 && \
-     docker exec "$rabbit" rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then
+     docker exec --user rabbitmq "$rabbit" sh -ec '
+       test -s /var/lib/rabbitmq/.erlang.cookie &&
+       test -r /var/lib/rabbitmq/.erlang.cookie &&
+       rabbitmq-diagnostics -q check_running &&
+       rabbitmq-diagnostics -q check_port_connectivity
+     ' >/dev/null 2>&1; then
     stable=$((stable + 1))
     if [ "$stable" -ge 3 ]; then
       ready=true

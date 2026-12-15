@@ -86,11 +86,17 @@ for _ in {1..120}; do
   done
   # The entrypoint's temporary init server only listens on a Unix socket.
   # A TCP query waits for the final PostgreSQL process before tests begin.
+  # The broker must create its private cookie before any Erlang CLI starts.
+  # Run those CLI checks as the broker user, never as root.
   if docker exec -e PGPASSWORD="$stateful_test_password" "$pg" \
       psql -h 127.0.0.1 -U taskforge -d postgres -Atc 'SELECT 1' >/dev/null 2>&1 \
     && [[ "$(docker exec "$redis" redis-cli ping 2>/dev/null)" == PONG ]] \
-    && docker exec "$rabbit" rabbitmq-diagnostics -q check_running >/dev/null 2>&1 \
-    && docker exec "$rabbit" rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then
+    && docker exec --user rabbitmq "$rabbit" sh -ec '
+      test -s /var/lib/rabbitmq/.erlang.cookie &&
+      test -r /var/lib/rabbitmq/.erlang.cookie &&
+      rabbitmq-diagnostics -q check_running &&
+      rabbitmq-diagnostics -q check_port_connectivity
+    ' >/dev/null 2>&1; then
     ready=true
     break
   fi
