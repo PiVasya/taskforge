@@ -14,8 +14,11 @@ function PortraitAvatar({ entry }) {
       {name.charAt(0).toUpperCase()}
       {entry.avatarUrl && (
         <img
+          key={entry.avatarUrl}
           src={entry.avatarUrl}
           alt=""
+          decoding="async"
+          referrerPolicy="no-referrer"
           onError={(event) => { event.currentTarget.style.display = 'none'; }}
         />
       )}

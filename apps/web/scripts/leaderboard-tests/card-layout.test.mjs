@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { measureLeaderboardMarquee } from '../../src/components/leaderboardMarqueeMotion.mjs';
-import { getLeaderboardRowRevealDelay } from '../../src/components/leaderboardPodiumModel.mjs';
+import { mergeLeaderboardPage } from '../../src/components/leaderboardPodiumModel.mjs';
 
 
 test('marquee stays still when text fits and animates only for an actual overflow', () => {
@@ -26,11 +26,16 @@ test('long text triggers the marquee when it exceeds the viewport', () => {
 });
 
 
-test('row reveal delay applies only to initial rows', () => {
-  // The podium occupies three slots of page one. Newly fetched rows must not
-  // be delayed behind that offset on page two.
-  assert.equal(getLeaderboardRowRevealDelay(20, 3, 24), 700);
-  assert.equal(getLeaderboardRowRevealDelay(21, 3, 24), null);
-  assert.equal(getLeaderboardRowRevealDelay(22, 3, 24), null);
-  assert.equal(getLeaderboardRowRevealDelay(23, 3, 24), null);
+test('overlapping pages do not duplicate or restart rows; resetting replaces the batch', () => {
+  const first = { userId: 'old', rank: 1 };
+  const next = { userId: 'new', rank: 2 };
+  const previous = mergeLeaderboardPage({ entries: [], revealDelays: new Map() }, [first], true);
+  const appended = mergeLeaderboardPage(previous, [{ ...first }, next, { ...next }]);
+  assert.deepEqual(appended.entries, [first, next]);
+  assert.equal(appended.entries[0], first);
+  assert.equal(appended.revealDelays.get(first), previous.revealDelays.get(first));
+  assert.equal(appended.revealDelays.get(next), 0);
+  const reset = mergeLeaderboardPage(appended, [next], true);
+  assert.deepEqual(reset.entries, [next]);
+  assert.equal(reset.revealDelays.has(first), false);
 });

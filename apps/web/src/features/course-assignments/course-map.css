@@ -807,7 +807,7 @@ html.neo-brutal .course-map-toolbar-left,
 html.neo-brutal .course-map-controls.react-flow__controls,
 html.neo-brutal .course-map-server-changed,
 html.neo-brutal .course-map-unplaced-trigger,
-html.neo-brutal html.neo-brutal .course-map-toolbar-icon,
+html.neo-brutal .course-map-toolbar-icon,
 html.neo-brutal .course-map-search-field input {
   border: 2px solid rgb(var(--neo-ink));
   border-radius: .68rem;

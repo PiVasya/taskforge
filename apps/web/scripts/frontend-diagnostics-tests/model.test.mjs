@@ -78,3 +78,23 @@ test('focused course map export keeps map events and related requests but drops 
   assert.equal(model.isCourseMapDiagnosticEvent(entry('realtime', 'reconnecting', { hub: 'course-map' })), true);
   assert.equal(model.isCourseMapDiagnosticEvent(entry('console', 'warn', { args: ['unrelated'] })), true);
 });
+
+
+test('Firefox-like performance observers subscribe only to supported entry types', () => {
+  assert.equal(model.supportsPerformanceEntryType({ supportedEntryTypes: ['resource', 'mark'] }, 'longtask'), false);
+  assert.equal(model.supportsPerformanceEntryType({ supportedEntryTypes: ['resource', 'mark'] }, 'resource'), true);
+  assert.equal(model.supportsPerformanceEntryType({ supportedEntryTypes: ['longtask'] }, 'longtask'), true);
+  assert.equal(model.supportsPerformanceEntryType({}, 'longtask'), false);
+  assert.equal(model.supportsPerformanceEntryType(undefined, 'resource'), false);
+});
+
+test('console reports an allowlisted component and exception kind without leaking content', () => {
+  const secret = 'private-console-sentinel';
+  const summary = model.summarizeConsoleDiagnostic(['[TaskForge route]', new TypeError(secret), { token: secret }]);
+  assert.deepEqual(summary, { source: 'route-boundary', count: 3, errorCount: 1, errorKind: 'TypeError' });
+  assert.deepEqual(model.sanitizeDiagnosticValue(summary), summary);
+  const unknown = new Error(secret);
+  unknown.name = secret;
+  assert.deepEqual(model.summarizeConsoleDiagnostic([secret, unknown]), { source: 'other', count: 2, errorCount: 1, errorKind: 'other' });
+  assert.doesNotMatch(JSON.stringify(model.sanitizeDiagnosticValue({ source: secret, errorKind: secret })), new RegExp(secret));
+});

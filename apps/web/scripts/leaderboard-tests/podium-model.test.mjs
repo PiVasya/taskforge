@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { splitLeaderboardEntries, getLeaderboardName, getLeaderboardLogin, getLeaderboardSolved, getLeaderboardRowRevealDelay, getLeaderboardPodiumIdentity } from '../../src/components/leaderboardPodiumModel.mjs';
+import { splitLeaderboardEntries, getLeaderboardName, getLeaderboardLogin, getLeaderboardSolved, mergeLeaderboardPage, getLeaderboardPodiumIdentity } from '../../src/components/leaderboardPodiumModel.mjs';
 
 test('three ranked users are separated and shown in levitation display in 2-1-3 order', () => {
   const entries = Array.from({ length: 24 }, (_, i) => ({ userId: String(i + 1), rank: i + 1 }));
@@ -28,20 +28,23 @@ test('leaderboard data uses server names, logins, and solved counts including ze
 });
 
 
-test('each added page appears without the three long empty slots left by the top podium', () => {
-  const entries = Array.from({ length: 48 }, (_, i) => ({ userId: String(i + 1), rank: i + 1 }));
-  const { podium, regular } = splitLeaderboardEntries(entries);
+test('appending a page preserves old rows and starts a fresh, bounded reveal batch', () => {
+  const rows = Array.from({ length: 48 }, (_, i) => ({ userId: String(i + 1), rank: i + 1 }));
+  const first = mergeLeaderboardPage({ entries: [], revealDelays: new Map() }, rows.slice(0, 24), true);
+  const after = mergeLeaderboardPage(first, rows.slice(24));
+  assert.equal(after.entries.length, 48);
+  assert.equal(after.revealDelays.get(rows[24]), 0);
+  assert.equal(after.revealDelays.get(rows[25]), 20);
+  assert.equal(after.revealDelays.get(rows[47]), 120);
+  for (let i = 0; i < 24; i++) {
+    assert.equal(after.entries[i], first.entries[i]);
+    assert.equal(after.revealDelays.get(rows[i]), first.revealDelays.get(rows[i]));
+  }
+  assert.equal(first.entries.length, 24);
+  const { podium, regular } = splitLeaderboardEntries(after.entries);
   assert.equal(podium.length, 3);
   assert.equal(regular.length, 45);
-  assert.equal(getLeaderboardRowRevealDelay(0, podium.length), 0);
-  assert.equal(getLeaderboardRowRevealDelay(20, podium.length), 700);
-  for (let index = 21; index < regular.length; index++) {
-    assert.equal(getLeaderboardRowRevealDelay(index, podium.length), null, `new row at index ${index} must not be hidden`);
-  }
-  assert.equal(getLeaderboardRowRevealDelay(0, 0), 0);
-  assert.equal(getLeaderboardRowRevealDelay(23, 0), 805);
-  assert.equal(getLeaderboardRowRevealDelay(24, 0), null);
-  assert.equal(getLeaderboardRowRevealDelay(-1, 3), null);
+  assert.equal(getLeaderboardPodiumIdentity(podium), getLeaderboardPodiumIdentity(splitLeaderboardEntries(first.entries).podium));
 });
 
 test('existing winners keep their GPU particle scene when another leaderboard page arrives', () => {

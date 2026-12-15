@@ -8,7 +8,7 @@ import { getGroups } from '../../api/groups';
 import LeaderboardCard from '../../components/LeaderboardCard';
 import LeaderboardPodium from '../../components/LeaderboardPodium';
 import LeaderboardProfileDialog from '../../components/LeaderboardProfileDialog';
-import { splitLeaderboardEntries, getLeaderboardRowRevealDelay } from '../../components/leaderboardPodiumModel.mjs';
+import { splitLeaderboardEntries, mergeLeaderboardPage } from '../../components/leaderboardPodiumModel.mjs';
 import QuotaPill from '../../components/QuotaPill';
 import { Card, Input, Select, Button } from '../../components/ui';
 import { useNotify } from '../../components/notify/NotifyProvider';
@@ -39,13 +39,15 @@ function normalizePagedLeaderboard(payload) {
 
 export default function LeaderboardPage() {
   const notify = useNotify();
-  const [entries, setEntries] = useState([]);
+  const [{ entries, revealDelays }, setLeaderboard] = useState(() => ({ entries: [], revealDelays: new Map() }));
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState(null);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [total, setTotal] = useState(0);
+  const requestRef = useRef(null);
+  const appliedFiltersRef = useRef({ courseFilter: "", daysFilter: "", groupFilter: "", queryFilter: "" });
   const { podium, regular } = useMemo(() => splitLeaderboardEntries(entries), [entries]);
   const [profileEntry, setProfileEntry] = useState(null);
   const profileTriggerRef = useRef(null);
@@ -85,9 +87,15 @@ export default function LeaderboardPage() {
   }, [notify]);
 
   const fetchEntries = useCallback(async ({ reset = true, courseFilter = '', daysFilter = '', groupFilter = '', queryFilter = '', currentPage = 0 } = {}) => {
+    if (!reset && requestRef.current) return;
+    requestRef.current?.abort();
+    const controller = new AbortController();
+    requestRef.current = controller;
     try {
-      if (reset) setLoading(true);
-      else setLoadingMore(true);
+      if (reset) {
+        setLoading(true);
+        setLoadingMore(false);
+      } else setLoadingMore(true);
       setError(null);
 
       const params = { viewId: leaderboardViewId.current };
@@ -106,13 +114,16 @@ export default function LeaderboardPage() {
       params.page = nextPage;
       params.pageSize = LEADERBOARD_PAGE_SIZE;
 
-      const data = await getLeaderboard(params);
+      const data = await getLeaderboard(params, { signal: controller.signal });
+      if (controller.signal.aborted || requestRef.current !== controller) return;
       const parsed = normalizePagedLeaderboard(data);
-      setEntries((prev) => reset ? parsed.items : [...prev, ...parsed.items]);
+      if (reset) appliedFiltersRef.current = { courseFilter, daysFilter, groupFilter, queryFilter };
+      setLeaderboard((prev) => mergeLeaderboardPage(prev, parsed.items, reset));
       setPage(parsed.page);
       setHasMore(parsed.hasMore);
       setTotal(parsed.total);
     } catch (e) {
+      if (controller.signal.aborted || requestRef.current !== controller) return;
       if (e?.response?.status === 429) {
         const ra = e.response?.data?.retryAfterSeconds;
         const msg = getApiErrorMessage(e, 'Энергия рейтинга закончилась');
@@ -122,23 +133,32 @@ export default function LeaderboardPage() {
         setError(parsed?.userMessage || 'Не удалось загрузить топ');
       }
     } finally {
-      setLoading(false);
-      setLoadingMore(false);
+      if (requestRef.current === controller) {
+        requestRef.current = null;
+        setLoading(false);
+        setLoadingMore(false);
+      }
     }
   }, [notify]);
 
 
   const loadEntries = ({ reset = true } = {}) => fetchEntries({
     reset,
-    courseFilter: courseId,
-    daysFilter: days,
-    groupFilter: groupId,
-    queryFilter: query,
+    ...(reset ? {
+      courseFilter: courseId,
+      daysFilter: days,
+      groupFilter: groupId,
+      queryFilter: query,
+    } : appliedFiltersRef.current),
     currentPage: page,
   });
 
   useEffect(() => {
     fetchEntries({ reset: true });
+    return () => {
+      requestRef.current?.abort();
+      requestRef.current = null;
+    };
   }, [fetchEntries]);
 
   return (
@@ -232,10 +252,10 @@ export default function LeaderboardPage() {
           </div>
         </Card>
 
-        {loading && (
-          <div className="tf-leaderboard-grid grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+        {loading && !entries.length && (
+          <div className="tf-leaderboard-grid grid gap-3 md:grid-cols-2 xl:grid-cols-3" aria-busy="true">
             {Array.from({ length: 6 }).map((_, index) => (
-              <div key={index} className="tf-leaderboard-skeleton tf-reveal-item border border-neutral-200/70 bg-[rgb(var(--card))] dark:border-neutral-800/70" style={{ "--tf-reveal-delay": `${index * 45}ms` }}>
+              <div key={index} className="tf-leaderboard-skeleton border border-neutral-200/70 bg-[rgb(var(--card))] dark:border-neutral-800/70">
                 <div className="flex h-full items-center gap-3">
                   <div className="tf-leaderboard-avatar tf-skeleton" />
                   <div className="min-w-0 flex-1">
@@ -249,27 +269,19 @@ export default function LeaderboardPage() {
           </div>
         )}
 
-        {error && (
-          <Card className="border-rose-300 bg-rose-50 text-rose-700">
-            <div className="flex items-start gap-2">
-              <AlertTriangle size={18} className="mt-0.5" />
-              <div className="text-sm whitespace-pre-wrap">{error}</div>
-            </div>
-          </Card>
-        )}
 
-        {!loading && !error && (
+        {(entries.length > 0 || (!loading && !error)) && (
           
           <>
             {podium.length === 3 && <LeaderboardPodium entries={podium} onOpenProfile={openProfile} profileOpen={Boolean(profileEntry)} />}
-            <div className="tf-leaderboard-grid grid items-stretch gap-3 md:grid-cols-2 xl:grid-cols-3">
+            <div className="tf-leaderboard-grid grid items-stretch gap-3 md:grid-cols-2 xl:grid-cols-3" aria-busy={loading || loadingMore}>
               {regular.map((e, index) => {
-                const revealDelay = getLeaderboardRowRevealDelay(index, podium.length, LEADERBOARD_PAGE_SIZE);
+                const revealDelay = revealDelays.get(e) ?? 0;
                 return (
                   <div
                     key={e.userId || index}
-                    className={`${revealDelay === null ? '' : 'tf-reveal-item '}h-full min-w-0`}
-                    style={revealDelay === null ? undefined : { '--tf-reveal-delay': `${revealDelay}ms` }}
+                    className="tf-leaderboard-row-enter h-full min-w-0"
+                    style={{ '--tf-leaderboard-enter-delay': `${revealDelay}ms` }}
                   >
                     <LeaderboardCard entry={e} onOpenProfile={openProfile} />
                   </div>
@@ -280,13 +292,21 @@ export default function LeaderboardPage() {
               <div className="mt-4 flex flex-col items-center gap-2">
                 <div className="text-xs text-neutral-500">Показано {entries.length}{total ? ` из ${total}` : ''}</div>
                 {hasMore && (
-                  <Button variant="outline" onClick={() => loadEntries({ reset: false })} disabled={loadingMore}>
+                  <Button variant="outline" onClick={() => loadEntries({ reset: false })} disabled={loading || loadingMore}>
                     {loadingMore ? 'Загружаем ещё…' : 'Показать ещё'}
                   </Button>
                 )}
               </div>
             )}
           </>
+        )}
+        {error && (
+          <Card className="border-rose-300 bg-rose-50 text-rose-700">
+            <div className="flex items-start gap-2">
+              <AlertTriangle size={18} className="mt-0.5" />
+              <div className="text-sm whitespace-pre-wrap">{error}</div>
+            </div>
+          </Card>
         )}
       </div>
       {profileEntry && (

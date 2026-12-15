@@ -7,6 +7,8 @@ import {
   sanitizeDiagnosticUrl,
   sanitizeDiagnosticValue,
   isCourseMapDiagnosticEvent,
+  supportsPerformanceEntryType,
+  summarizeConsoleDiagnostic,
 } from './frontendDiagnosticsModel';
 
 // Do not export legacy records captured by the old payload-based logger.
@@ -286,12 +288,6 @@ export function logFrontendEvent(category, event, detail = null, level = 'info')
   return enqueueFrontendDiagnostic(category, event, detail, level, now);
 }
 
-function serializeConsoleArg(value) {
-  if (value instanceof Error) return sanitizeDiagnosticValue(value);
-  if (typeof value === 'string') return value;
-  return sanitizeDiagnosticValue(value);
-}
-
 function installGlobalRuntimeLogging() {
   if (typeof window === 'undefined') return () => {};
   const cleanup = [];
@@ -388,18 +384,20 @@ function installGlobalRuntimeLogging() {
   const originalWarn = console.warn;
   const originalError = console.error;
   console.warn = (...args) => {
-    logFrontendEvent('console', 'warn', { args: args.map(serializeConsoleArg) }, 'warn');
-    return originalWarn.call(console, "[TaskForge] warning (details omitted)");
+    const detail = summarizeConsoleDiagnostic(args);
+    logFrontendEvent('console', 'warn', detail, 'warn');
+    return originalWarn.call(console, '[TaskForge] warning', detail);
   };
   console.error = (...args) => {
-    logFrontendEvent('console', 'error', { args: args.map(serializeConsoleArg) }, 'error');
-    return originalError.call(console, "[TaskForge] error (details omitted)");
+    const detail = summarizeConsoleDiagnostic(args);
+    logFrontendEvent('console', 'error', detail, 'error');
+    return originalError.call(console, '[TaskForge] error', detail);
   };
   cleanup.push(() => { console.warn = originalWarn; console.error = originalError; });
 
   const observers = [];
   if (typeof PerformanceObserver !== 'undefined') {
-    try {
+    if (supportsPerformanceEntryType(PerformanceObserver, 'longtask')) try {
       const longTaskObserver = new PerformanceObserver((list) => {
         list.getEntries().forEach((entry) => logFrontendEvent('performance', 'long-task', {
           durationMs: Math.round(entry.duration),
@@ -409,7 +407,7 @@ function installGlobalRuntimeLogging() {
       longTaskObserver.observe({ type: 'longtask', buffered: true });
       observers.push(longTaskObserver);
     } catch {}
-    try {
+    if (supportsPerformanceEntryType(PerformanceObserver, 'resource')) try {
       const resourceObserver = new PerformanceObserver((list) => {
         list.getEntries().forEach((entry) => {
           if (entry.duration < 1000) return;

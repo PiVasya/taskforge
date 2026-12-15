@@ -18,6 +18,7 @@ import {
 } from '../features/course-assignments/courseProgressionFreshness';
 
 const COURSE_PAGE_SIZE = 50;
+const COURSE_PLACEHOLDER_COUNT = 6;
 const COURSES_PAGE_STATE_KEY = ['page-state', 'courses'];
 const COURSES_CACHE_STALE_MS = 60_000;
 
@@ -90,7 +91,6 @@ function compareCourses(a, b) {
 
 function CourseCard({
   course,
-  revealIndex = 0,
   editorTools,
   progress,
   isDragged,
@@ -106,15 +106,17 @@ function CourseCard({
   onDrop,
   onDragEnd,
 }) {
+  const placeholder = !course;
   const progressText = progress?.loading ? "—/—" : `${progress?.solved ?? 0}/${progress?.total ?? 0}`;
-  const unavailable = course.canAccess === false || course.isAccessible === false || course.isAvailable === false;
-  const foreignInEditor = editorTools && course.canEdit === false;
-  const hiddenFromStudents = editorTools && Boolean(course.isHiddenFromStudents);
-  const groupRestricted = editorTools && !hiddenFromStudents && course.isPublic === false;
-  const canDrag = editorTools && course.canEdit !== false;
+  const unavailable = course?.canAccess === false || course?.isAccessible === false || course?.isAvailable === false;
+  const foreignInEditor = editorTools && course?.canEdit === false;
+  const hiddenFromStudents = editorTools && Boolean(course?.isHiddenFromStudents);
+  const groupRestricted = editorTools && !hiddenFromStudents && course?.isPublic === false;
+  const canDrag = Boolean(!placeholder && editorTools && course.canEdit !== false);
   const cardClass =
-    "transition hover:shadow-lg cursor-pointer p-5 min-h-[190px] " +
-    (progress?.isComplete || course.isCompletedForCurrentUser
+    "course-catalog-card p-5 " +
+    (!placeholder ? "transition hover:shadow-lg " : "") +
+    (progress?.isComplete || course?.isCompletedForCurrentUser
       ? "border-emerald-400/40 bg-emerald-500/5 "
       : foreignInEditor || unavailable
         ? "border-neutral-300/60 bg-neutral-500/5 opacity-70 grayscale-[0.25] "
@@ -124,39 +126,50 @@ function CourseCard({
     (isDropTarget && dropMode !== "inside" ? "dnd-insert-target " : "") +
     (isDropTarget && dropMode === "inside" ? "dnd-nest-target " : "") +
     (isDropTarget && dropMode !== "inside" && dropEdge ? `dnd-insert-${dropEdge} ` : "") +
-    (canDrag ? "cursor-move " : "cursor-pointer ");
+    (placeholder ? "" : canDrag ? "cursor-move " : "cursor-pointer ");
 
   return (
-    <div className="tf-reveal-item" style={{ "--tf-reveal-delay": `${(revealIndex % COURSE_PAGE_SIZE) * 35}ms` }}>
+    <div className="min-w-0">
       <Card
         className={cardClass}
         onClick={onNavigate}
         onContextMenuCapture={onContextMenu}
-        role="button"
-        tabIndex={0}
+        role={placeholder ? undefined : "button"}
+        tabIndex={placeholder ? undefined : 0}
         draggable={canDrag}
-        data-dnd-course-id={course.id}
+        aria-hidden={placeholder || undefined}
+        data-dnd-course-id={course?.id}
         onDragStart={onDragStart}
         onDragEnter={onDragEnter}
         onDragOver={onDragOver}
         onDragLeave={onDragLeave}
         onDrop={onDrop}
         onDragEnd={onDragEnd}
-        title={canDrag ? "Край карточки — изменить порядок. Центр другой карточки — вложить курс внутрь." : "Открыть курс"}
-        data-taskforge-automation-id={`course-${course.id}`}
-        data-taskforge-agent-role="course-card"
-        data-taskforge-agent-action="open-course"
-        data-taskforge-agent-state={(progress?.isComplete || course.isCompletedForCurrentUser) ? "completed" : "incomplete"}
+        title={placeholder ? undefined : canDrag ? "Край карточки — изменить порядок. Центр другой карточки — вложить курс внутрь." : "Открыть курс"}
+        data-taskforge-automation-id={placeholder ? undefined : `course-${course.id}`}
+        data-taskforge-agent-role={placeholder ? undefined : "course-card"}
+        data-taskforge-agent-action={placeholder ? undefined : "open-course"}
+        data-taskforge-agent-state={placeholder ? undefined : ((progress?.isComplete || course.isCompletedForCurrentUser) ? "completed" : "incomplete")}
       >
         <div className="flex h-full flex-col justify-between gap-4">
           <div className="min-w-0">
             <div className="flex min-w-0 items-center gap-2">
-              <div className="min-w-0 flex-1 text-lg font-semibold leading-7 truncate">{course.title}</div>
+              <div className="min-w-0 flex-1 h-7 text-lg font-semibold leading-7 truncate">
+                {placeholder ? <span className="tf-skeleton inline-block h-5 w-2/3 align-middle rounded-full" /> : course.title}
+              </div>
               {hiddenFromStudents ? <Badge intent="outline"><EyeOff size={13} className="mr-1 inline" />Скрыт</Badge> : null}
               {groupRestricted ? <Badge intent="outline">По группам</Badge> : null}
             </div>
 
-            {course.description ? (
+            {placeholder ? (
+              <div className="mt-2">
+                {["w-full", "w-5/6", "w-2/3"].map((width) => (
+                  <div key={width} className="flex h-5 items-center">
+                    <span className={`tf-skeleton block h-3 rounded-full ${width}`} />
+                  </div>
+                ))}
+              </div>
+            ) : course.description ? (
               <p className="text-sm text-neutral-500 mt-2 line-clamp-3">{course.description}</p>
             ) : (
               <p className="text-sm text-neutral-400 mt-2">Описание пока не добавлено.</p>
@@ -164,12 +177,17 @@ function CourseCard({
           </div>
 
           <div className="mt-auto space-y-2">
-            <div className="text-xs font-medium text-neutral-500">{progressText}</div>
+            <div className="h-4 text-xs font-medium text-neutral-500">
+              {placeholder ? <span className="tf-skeleton inline-block h-3 w-12 align-middle rounded-full" /> : progressText}
+            </div>
             <div className="h-2 overflow-hidden rounded-full bg-neutral-200/70 dark:bg-white/10">
-              <div
-                className="h-full rounded-full bg-[rgb(var(--accent))] transition-all duration-500"
-                style={{ width: `${progress?.total > 0 ? progress.percent : 0}%` }}
-              />
+              {placeholder ? <div key="placeholder" className="tf-skeleton h-full rounded-full" /> : (
+                <div
+                  key="progress"
+                  className="h-full rounded-full bg-[rgb(var(--accent))] transition-[width] duration-500"
+                  style={{ width: `${progress?.total > 0 ? progress.percent : 0}%` }}
+                />
+              )}
             </div>
           </div>
         </div>
@@ -190,6 +208,9 @@ export default function CoursesPage() {
   const [dataLoadedAt, setDataLoadedAt] = useState(() => Number(cachedState.dataLoadedAt || 0));
   const [loading, setLoading] = useState(() => !cachedState.dataLoadedAt);
   const [loadingMore, setLoadingMore] = useState(false);
+  // Initial placeholders hand their DOM slots to the first real courses.
+  // After that, identity follows the course ID (including drag/reorder/search).
+  const [initialCardKeys, setInitialCardKeys] = useState(() => new Map());
   const [loadError, setLoadError] = useState("");
   const [page, setPage] = useState(() => Number(cachedState.page || 1));
   const [hasMore, setHasMore] = useState(() => Boolean(cachedState.hasMore));
@@ -254,7 +275,7 @@ export default function CoursesPage() {
     for (const course of rootCourses) {
       const subtreeIds = collectCourseSubtreeIds(course.id, childrenByParent);
       const progress = sumCourseProgress(subtreeIds, directProgressByCourseId);
-      next[course.id] = progressLoading
+      next[course.id] = progressLoading && subtreeIds.some((id) => !directProgressByCourseId.has(String(id)))
         ? { ...progress, loading: true }
         : progress;
     }
@@ -269,6 +290,11 @@ export default function CoursesPage() {
       setLoadError("");
       const payload = await getCourses({ tree: true, page: nextPage, pageSize: COURSE_PAGE_SIZE });
       const parsed = normalizePagedCourses(payload);
+      if (reset && !dataLoadedAt) {
+        const firstRoots = parsed.items.filter((course) => !course?.parentCourseId).sort(compareCourses);
+        setInitialCardKeys(new Map(firstRoots.slice(0, COURSE_PLACEHOLDER_COUNT)
+          .map((course, index) => [String(course.id), `course-slot-${index}`])));
+      }
       setItems((prev) => reset ? parsed.items : [...prev, ...parsed.items]);
       setPage(parsed.page);
       setHasMore(parsed.hasMore);
@@ -281,7 +307,7 @@ export default function CoursesPage() {
       setLoading(false);
       setLoadingMore(false);
     }
-  }, [notify, page]);
+  }, [dataLoadedAt, notify, page]);
 
   useEffect(() => {
     if (initialCoursesLoadRef.current) return;
@@ -519,124 +545,112 @@ export default function CoursesPage() {
         />
       </Card>
 
+      <div
+        className="auto-fill-grid course-catalog-grid pb-3 pr-3"
+        aria-busy={loading || loadingMore}
+        onContextMenuCapture={(event) => { if (event.target === event.currentTarget) openContextMenu(event, null); }}
+        onDragOver={(event) => {
+          if (!draggedCourseId || !editorTools) return;
+          if (isPointerInsideDndItem(event, '[data-dnd-course-id]')) return;
+          const intent = resolveGridGapDropIntent(
+            event.currentTarget,
+            event.clientX,
+            event.clientY,
+            '[data-dnd-course-id]',
+            String(draggedCourseId),
+            (element) => String(element.dataset.dndCourseId || ''),
+          );
+          if (!intent) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+          setDragOverCourseId(intent.key);
+          setDragOverMode(intent.mode);
+          setDragOverEdge(intent.edge);
+        }}
+        onDrop={(event) => {
+          if (!draggedCourseId || !editorTools) return;
+          if (isPointerInsideDndItem(event, '[data-dnd-course-id]')) return;
+          const intent = resolveGridGapDropIntent(
+            event.currentTarget,
+            event.clientX,
+            event.clientY,
+            '[data-dnd-course-id]',
+            String(draggedCourseId),
+            (element) => String(element.dataset.dndCourseId || ''),
+          );
+          if (!intent) return;
+          event.preventDefault();
+          const targetCourse = orderedRootCourses.find((item) => String(item.id) === String(intent.key));
+          if (targetCourse) handleDropCourse(targetCourse, intent.mode);
+        }}
+      >
+        {loading && !dataLoadedAt ? Array.from({ length: COURSE_PLACEHOLDER_COUNT }, (_, index) => (
+          <CourseCard key={`course-slot-${index}`} />
+        )) : rootCourses.map((course) => (
+          <CourseCard
+            key={initialCardKeys.get(String(course.id)) || `course-${course.id}`}
+            course={course}
+            editorTools={editorTools}
+            progress={progressByCourseId[course.id]}
+            isDragged={String(draggedCourseId || "") === String(course.id)}
+            isDropTarget={String(dragOverCourseId || "") === String(course.id)}
+            dropMode={String(dragOverCourseId || "") === String(course.id) ? dragOverMode : ""}
+            dropEdge={String(dragOverCourseId || "") === String(course.id) && dragOverMode !== "inside" ? dragOverEdge : ""}
+            onNavigate={() => navigateCourse(course)}
+            onContextMenu={(event) => openContextMenu(event, course)}
+            onDragStart={(e) => {
+              if (!editorTools || course.canEdit === false) {
+                e.preventDefault();
+                return;
+              }
+              dragStartedRef.current = true;
+              e.dataTransfer.effectAllowed = "move";
+              e.dataTransfer.setData("text/plain", String(course.id));
+              setDraggedCourseId(course.id);
+            }}
+            onDragEnter={(e) => {
+              if (!draggedCourseId || String(draggedCourseId) === String(course.id)) return;
+              e.preventDefault();
+              const intent = getDropIntent(e, course);
+              setDragOverCourseId(course.id);
+              setDragOverMode(intent.mode);
+              setDragOverEdge(intent.edge);
+            }}
+            onDragOver={(e) => {
+              if (!draggedCourseId || String(draggedCourseId) === String(course.id)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              const intent = getDropIntent(e, course);
+              setDragOverCourseId(course.id);
+              setDragOverMode(intent.mode);
+              setDragOverEdge(intent.edge);
+            }}
+            onDragLeave={(e) => {
+              if (e.currentTarget?.contains?.(e.relatedTarget)) return;
+              if (String(dragOverCourseId || "") === String(course.id)) {
+                setDragOverCourseId(null);
+                setDragOverMode("before");
+                setDragOverEdge("top");
+              }
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const intent = getDropIntent(e, course);
+              handleDropCourse(course, intent.mode);
+            }}
+            onDragEnd={resetDrag}
+          />
+        ))}
+      </div>
+
       {loadError && (
         <div className="rounded-2xl border border-rose-300 bg-rose-500/10 p-4 text-sm text-rose-700 dark:text-rose-300 mb-4">
           {loadError}
         </div>
       )}
-      {loading && (
-        <div className="auto-fill-grid pb-3 pr-3">
-          {Array.from({ length: 6 }).map((_, index) => (
-            <div key={index} className="tf-skeleton-card tf-reveal-item" style={{ "--tf-reveal-delay": `${index * 45}ms` }}>
-              <div className="tf-skeleton tf-skeleton-line mb-4 w-2/3" />
-              <div className="tf-skeleton tf-skeleton-line mb-2 w-full" />
-              <div className="tf-skeleton tf-skeleton-line mb-2 w-5/6" />
-              <div className="tf-skeleton tf-skeleton-line mt-6 w-1/3" />
-            </div>
-          ))}
-        </div>
-      )}
 
-      {!loading && (
-        <div
-          className="auto-fill-grid pb-3 pr-3"
-          onContextMenuCapture={(event) => { if (event.target === event.currentTarget) openContextMenu(event, null); }}
-          onDragOver={(event) => {
-            if (!draggedCourseId || !editorTools) return;
-            if (isPointerInsideDndItem(event, '[data-dnd-course-id]')) return;
-            const intent = resolveGridGapDropIntent(
-              event.currentTarget,
-              event.clientX,
-              event.clientY,
-              '[data-dnd-course-id]',
-              String(draggedCourseId),
-              (element) => String(element.dataset.dndCourseId || ''),
-            );
-            if (!intent) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = 'move';
-            setDragOverCourseId(intent.key);
-            setDragOverMode(intent.mode);
-            setDragOverEdge(intent.edge);
-          }}
-          onDrop={(event) => {
-            if (!draggedCourseId || !editorTools) return;
-            if (isPointerInsideDndItem(event, '[data-dnd-course-id]')) return;
-            const intent = resolveGridGapDropIntent(
-              event.currentTarget,
-              event.clientX,
-              event.clientY,
-              '[data-dnd-course-id]',
-              String(draggedCourseId),
-              (element) => String(element.dataset.dndCourseId || ''),
-            );
-            if (!intent) return;
-            event.preventDefault();
-            const targetCourse = orderedRootCourses.find((item) => String(item.id) === String(intent.key));
-            if (targetCourse) handleDropCourse(targetCourse, intent.mode);
-          }}
-        >
-          {rootCourses.map((course, index) => (
-            <CourseCard
-              key={course.id}
-              course={course}
-              revealIndex={index}
-              editorTools={editorTools}
-              progress={progressByCourseId[course.id]}
-              isDragged={String(draggedCourseId || "") === String(course.id)}
-              isDropTarget={String(dragOverCourseId || "") === String(course.id)}
-              dropMode={String(dragOverCourseId || "") === String(course.id) ? dragOverMode : ""}
-              dropEdge={String(dragOverCourseId || "") === String(course.id) && dragOverMode !== "inside" ? dragOverEdge : ""}
-              onNavigate={() => navigateCourse(course)}
-              onContextMenu={(event) => openContextMenu(event, course)}
-              onDragStart={(e) => {
-                if (!editorTools || course.canEdit === false) {
-                  e.preventDefault();
-                  return;
-                }
-                dragStartedRef.current = true;
-                e.dataTransfer.effectAllowed = "move";
-                e.dataTransfer.setData("text/plain", String(course.id));
-                setDraggedCourseId(course.id);
-              }}
-              onDragEnter={(e) => {
-                if (!draggedCourseId || String(draggedCourseId) === String(course.id)) return;
-                e.preventDefault();
-                const intent = getDropIntent(e, course);
-                setDragOverCourseId(course.id);
-                setDragOverMode(intent.mode);
-                setDragOverEdge(intent.edge);
-              }}
-              onDragOver={(e) => {
-                if (!draggedCourseId || String(draggedCourseId) === String(course.id)) return;
-                e.preventDefault();
-                e.dataTransfer.dropEffect = "move";
-                const intent = getDropIntent(e, course);
-                setDragOverCourseId(course.id);
-                setDragOverMode(intent.mode);
-                setDragOverEdge(intent.edge);
-              }}
-              onDragLeave={(e) => {
-                if (e.currentTarget?.contains?.(e.relatedTarget)) return;
-                if (String(dragOverCourseId || "") === String(course.id)) {
-                  setDragOverCourseId(null);
-                  setDragOverMode("before");
-                  setDragOverEdge("top");
-                }
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                const intent = getDropIntent(e, course);
-                handleDropCourse(course, intent.mode);
-              }}
-              onDragEnd={resetDrag}
-            />
-          ))}
-        </div>
-      )}
-
-      {!loading && rootCourses.length === 0 && (
+      {!loading && !loadError && rootCourses.length === 0 && (
         <div className="card-muted p-8 mt-6 text-center text-neutral-500">Курсы пока не найдены.</div>
       )}
 

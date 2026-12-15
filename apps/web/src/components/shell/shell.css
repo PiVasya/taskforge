@@ -21,6 +21,17 @@
   gap: 1.25rem;
 }
 
+/* The catalog replaces skeleton content inside the same card slots.
+   Never replay the generic entrance animation on these persistent slots. */
+.auto-fill-grid.course-catalog-grid > * {
+  animation: none;
+}
+
+.course-catalog-card {
+  box-sizing: border-box;
+  height: 190px;
+}
+
 .auto-fill-grid.auto-fill-grid--dense {
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
 }

@@ -5,9 +5,44 @@ export const MAX_DIAGNOSTIC_STRING = 4096;
 export const MAX_DIAGNOSTIC_STACK = 16000;
 
 const ROUTE_FAMILIES = new Set(['courses','groups','assignments','task-graph','imports','taskgraph','auth','me','admin','sql','sql-assignments','sql-solutions','code-assignments','code-solutions','image-assignments','image-solutions','test-assignments','math-assignments','leaderboard','activity','browser','site','compiler','files','support','notifications','register','login','profile','assignment','health','news']);
-const SAFE_NUMERIC = new Set(['status','durationMs','elapsedMs','startMs','bytes','transferSize','responseBytes','contentLength','width','height','dpr','x','y','count','nodes','edges','lockedNodes','syntheticEdges','version','revision','segmentCount','retry','windowMs','maxEvents','suppressed','staleTime','updatedAt','lineno','colno','sizeBytes']);
+const SAFE_NUMERIC = new Set(['status','durationMs','elapsedMs','startMs','bytes','transferSize','responseBytes','contentLength','width','height','dpr','x','y','count','nodes','edges','lockedNodes','syntheticEdges','version','revision','segmentCount','retry','windowMs','maxEvents','suppressed','staleTime','updatedAt','lineno','colno','sizeBytes','errorCount']);
 const SAFE_FLAGS = new Set(['online','persisted','force','fresh','checked','ctrl','meta','alt','shift','accepted','refetch','bypass','dirty','loading','enabled']);
 const SAFE_STRINGS = new Set(['GET','HEAD','POST','PUT','PATCH','DELETE','OPTIONS','course-map','support','minecraft-chat','hidden','visible','button','a','input','select','textarea','form','unknown','checkbox','radio','text','fetch','xhr','script','link','img','[redacted]']);
+
+const CONSOLE_SOURCES = new Map([
+  ['[BgFxSolarWebgl]', 'background-webgl'],
+  ['[BgFxSolarWebgl] WebGL context creation error', 'background-webgl'],
+  ['[AETHER]', 'background-aether'],
+  ['[TaskForge route]', 'route-boundary'],
+  ['TaskForge particles: WebGL unavailable, using CSS fallback', 'leaderboard-webgl-fallback'],
+]);
+const SAFE_CONSOLE_SOURCES = new Set([...CONSOLE_SOURCES.values(), 'react', 'other']);
+const SAFE_ERROR_KINDS = new Set(['Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError', 'DOMException', 'AbortError', 'other']);
+
+// PerformanceObserver itself can exist in browsers without Long Tasks support.
+export function supportsPerformanceEntryType(observer, type) {
+  return Array.isArray(observer?.supportedEntryTypes) && observer.supportedEntryTypes.includes(type);
+}
+
+// Console events must remain useful without retaining messages, stacks,
+// URLs, response payloads, user content or arbitrary object properties.
+export function summarizeConsoleDiagnostic(args) {
+  const list = Array.isArray(args) ? args : [];
+  const first = typeof list[0] === 'string' ? list[0] : '';
+  let source = CONSOLE_SOURCES.get(first) || 'other';
+  if (source === 'other' && /^(?:Warning: |Minified React error #)/.test(first)) source = 'react';
+  let errorCount = 0;
+  let errorKind;
+  for (const arg of list) {
+    if (!(arg instanceof Error)) continue;
+    errorCount++;
+    if (!errorKind) {
+      const name = arg.name;
+      errorKind = SAFE_ERROR_KINDS.has(name) ? name : 'other';
+    }
+  }
+  return { source, count: list.length, errorCount, ...(errorKind ? { errorKind } : {}) };
+}
 
 export function advanceDiagnosticRateLimit(state, now, maxEvents = 150, windowMs = 1000) {
   const currentTime = Number(now) || 0;
@@ -61,6 +96,8 @@ export function sanitizeDiagnosticValue(value, options = {}, depth = 0, seen = n
   if (value == null) return null;
   if (depth > 4) return '[redacted]';
   if (typeof value === 'string') {
+    if (key === 'source') return SAFE_CONSOLE_SOURCES.has(value) ? value : '[redacted]';
+    if (key === 'errorKind') return SAFE_ERROR_KINDS.has(value) ? value : '[redacted]';
     if (['url','route','href','pathname','filename'].includes(key)) return sanitizeDiagnosticUrl(value);
     return ['method','hub','state','tag','role','type','transport','initiatorType'].includes(key) && SAFE_STRINGS.has(value) ? value : '[redacted]';
   }
@@ -73,7 +110,7 @@ export function sanitizeDiagnosticValue(value, options = {}, depth = 0, seen = n
   if (Array.isArray(value)) return { count: value.length };
   const out = {};
   for (const [childKey, childValue] of Object.entries(value).slice(0, 80)) {
-    if (SAFE_NUMERIC.has(childKey) || SAFE_FLAGS.has(childKey) || ['url','route','href','pathname','filename','method','hub','state','tag','role','type','transport','initiatorType','target','error','reason','detail','nested'].includes(childKey)) {
+    if (SAFE_NUMERIC.has(childKey) || SAFE_FLAGS.has(childKey) || ['url','route','href','pathname','filename','method','hub','state','tag','role','type','transport','initiatorType','target','error','reason','detail','nested','source','errorKind'].includes(childKey)) {
       out[childKey] = sanitizeDiagnosticValue(childValue, options, depth + 1, seen, childKey);
     }
   }

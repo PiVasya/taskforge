@@ -41,3 +41,19 @@
 .tf-leaderboard-name { height: 22px; line-height: 22px; }
 .tf-leaderboard-meta { height: 16px; line-height: 16px; }
 .tf-leaderboard-stats { height: 22px; line-height: 16px; }
+
+/* Each appended page uses its own short, visible entrance. Existing keyed
+   rows keep their animation state, and even delayed rows occupy visible cells. */
+@keyframes tfLeaderboardRowEnter {
+  from { opacity: .8; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.tf-leaderboard-row-enter {
+  animation: tfLeaderboardRowEnter 220ms cubic-bezier(.22, 1, .36, 1) backwards;
+  animation-delay: var(--tf-leaderboard-enter-delay, 0ms);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tf-leaderboard-row-enter { animation: none; }
+}

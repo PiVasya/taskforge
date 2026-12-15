@@ -17,32 +17,42 @@ export default function LeaderboardMarquee({ children, title, className = '' }) 
     if (!viewport || !content) return undefined;
 
     let active = true;
+    let frame = null;
     const measure = () => {
       if (!active) return;
       const available = viewport.clientWidth;
-      const required = Math.ceil(Math.max(content.getBoundingClientRect().width, content.scrollWidth));
+      // Layout widths are independent of the row entrance/hover transform.
+      const required = Math.max(content.offsetWidth, content.scrollWidth);
       const next = measureLeaderboardMarquee(required, available);
       setMetrics((previous) => (
         previous.overflow === next.overflow && previous.distance === next.distance ? previous : next
       ));
     };
 
-    measure();
-    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    const scheduleMeasure = () => {
+      if (!active || frame !== null) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        measure();
+      });
+    };
+    scheduleMeasure();
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleMeasure) : null;
     if (observer) {
       observer.observe(viewport);
       observer.observe(content);
     } else {
-      window.addEventListener('resize', measure);
+      window.addEventListener('resize', scheduleMeasure);
     }
 
     // Fonts can finish loading after the first measurement.
-    if (document.fonts?.ready) document.fonts.ready.then(measure).catch(() => {});
+    if (document.fonts?.ready) document.fonts.ready.then(scheduleMeasure).catch(() => {});
 
     return () => {
       active = false;
+      if (frame !== null) window.cancelAnimationFrame(frame);
       observer?.disconnect();
-      if (!observer) window.removeEventListener('resize', measure);
+      if (!observer) window.removeEventListener('resize', scheduleMeasure);
     };
   }, [children]);
 

@@ -30,12 +30,23 @@ export function getLeaderboardSolved(entry) {
   return entry?.solvedAssignments ?? entry?.solvedCount ?? entry?.solved ?? 0;
 }
 
-// The first server page is animated once. Later pages render immediately so
-// appended entries never leave empty grid cells waiting for staggered delays.
-export function getLeaderboardRowRevealDelay(gridIndex, podiumCount = 0, pageSize = 24) {
-  if (!Number.isInteger(gridIndex) || gridIndex < 0 || !Number.isInteger(pageSize) || pageSize < 1) return null;
-  const firstPageOffset = Math.max(0, Number(podiumCount) || 0);
-  return gridIndex + firstPageOffset < pageSize ? gridIndex * 35 : null;
+// A page is a new animation batch, independent of global rank and podium size.
+// Keep delays short even on a large page, and preserve previous row identities.
+export function mergeLeaderboardPage(previous, incoming, reset = false) {
+  const entries = reset ? [] : [...previous.entries];
+  const revealDelays = reset ? new Map() : new Map(previous.revealDelays);
+  const seen = new Set(entries.map((entry) => entry?.userId).filter(Boolean).map(String));
+  let batchIndex = 0;
+  for (const entry of Array.isArray(incoming) ? incoming : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    const userId = entry.userId ? String(entry.userId) : '';
+    if (userId && seen.has(userId)) continue;
+    if (userId) seen.add(userId);
+    entries.push(entry);
+    revealDelays.set(entry, Math.min(batchIndex * 20, 120));
+    batchIndex++;
+  }
+  return { entries, revealDelays };
 }
 
 // Rebuilding the GPU scene when more rows are appended causes avoidable gaps

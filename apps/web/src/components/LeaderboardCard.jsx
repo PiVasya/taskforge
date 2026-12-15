@@ -6,10 +6,11 @@ import { useNotify } from './notify/NotifyProvider';
 import LeaderboardMarquee from './LeaderboardMarquee';
 import './LeaderboardCard.css';
 
-export default function LeaderboardCard({ entry, onOpenProfile }) {
+function LeaderboardCard({ entry, onOpenProfile }) {
   const nav = useNavigate();
   const notify = useNotify();
   const [contextMenu, setContextMenu] = React.useState({ open: false, x: 0, y: 0 });
+  const [failedAvatarUrl, setFailedAvatarUrl] = React.useState(null);
   const solved = entry.solvedAssignments ?? entry.solvedCount ?? entry.solved ?? 0;
   const login = String(entry.login || entry.userLogin || entry.username || '').trim();
   const name = entry.displayName || entry.userName || entry.fullName || login || entry.maskedEmail || entry.email || 'Пользователь';
@@ -56,10 +57,14 @@ export default function LeaderboardCard({ entry, onOpenProfile }) {
         </div>
 
         <div className="tf-leaderboard-avatar shrink-0 overflow-hidden bg-[rgb(var(--muted))] shadow-sm ring-1 ring-inset ring-neutral-300/60 dark:ring-neutral-700/60">
-          {entry.avatarUrl ? (
+          {entry.avatarUrl && failedAvatarUrl !== entry.avatarUrl ? (
             <img
               src={entry.avatarUrl}
               alt={name}
+              loading="lazy"
+              decoding="async"
+              referrerPolicy="no-referrer"
+              onError={() => setFailedAvatarUrl(entry.avatarUrl)}
               className="block h-full w-full object-cover"
             />
           ) : (
@@ -175,3 +180,5 @@ export default function LeaderboardCard({ entry, onOpenProfile }) {
     </>
   );
 }
+
+export default React.memo(LeaderboardCard);
