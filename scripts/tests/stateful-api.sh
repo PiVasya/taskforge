@@ -12,9 +12,37 @@ docker info >/dev/null 2>&1 || { echo 'ERROR: a working Docker daemon is require
 pg=''
 redis=''
 rabbit=''
+stateful_test_password=''
+rabbit_test_password=''
+ready=false
+
+# Only inspect disposable containers created by this invocation, and only
+# before application tests begin. Never dump container environment variables.
+print_startup_diagnostics() {
+  local name container line
+  for name in pg redis rabbit; do
+    container="${!name}"
+    [[ -n "$container" ]] || continue
+    echo "===== stateful-api startup: $name =====" >&2
+    docker inspect --format 'status={{.State.Status}} running={{.State.Running}} oom_killed={{.State.OOMKilled}} exit_code={{.State.ExitCode}}' "$container" >&2 || true
+    docker logs --tail 100 "$container" 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ -n "$stateful_test_password" ]]; then
+        line="${line//"$stateful_test_password"/[redacted]}"
+      fi
+      if [[ -n "$rabbit_test_password" ]]; then
+        line="${line//"$rabbit_test_password"/[redacted]}"
+      fi
+      printf '%s\n' "$line" >&2
+    done || true
+  done
+}
+
 cleanup() {
   local result=$?
   trap - EXIT
+  if [[ "$result" -ne 0 && "$ready" != true ]]; then
+    print_startup_diagnostics
+  fi
   # IDs come only from docker create in this invocation; never delete by a
   # supplied name or touch a host-mounted database directory.
   for container in "$pg" "$redis" "$rabbit"; do
@@ -43,11 +71,19 @@ rabbit_test_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))
 rabbit="$(docker create --label taskforge.test=stateful-api \
   -p 127.0.0.1::5672 --memory 768m --memory-swap 768m --cpus 1 --pids-limit 256 \
   -e RABBITMQ_DEFAULT_USER=taskforge -e RABBITMQ_DEFAULT_PASS="$rabbit_test_password" \
+  -e 'RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=+S 2:2 +A 4' \
   rabbitmq:3.13-management-alpine)"
 docker start "$rabbit" >/dev/null
 
-ready=false
+# Keep the Erlang scheduler count bounded, as in scripts/sql/test-engines.sh.
+# Check every dependency individually, including broker failures.
 for _ in {1..120}; do
+  for name in pg redis rabbit; do
+    if [[ "$(docker inspect "${!name}" --format '{{.State.Running}}')" != true ]]; then
+      echo "ERROR: disposable $name stopped during startup." >&2
+      exit 1
+    fi
+  done
   # The entrypoint's temporary init server only listens on a Unix socket.
   # A TCP query waits for the final PostgreSQL process before tests begin.
   if docker exec -e PGPASSWORD="$stateful_test_password" "$pg" \
@@ -57,12 +93,6 @@ for _ in {1..120}; do
     && docker exec "$rabbit" rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then
     ready=true
     break
-  fi
-  if [[ "$(docker inspect "$pg" --format '{{.State.Running}}')" != true ]] \
-    || [[ "$(docker inspect "$redis" --format '{{.State.Running}}')" != true ]] \
-    || [[ "$(docker inspect "$rabbit" --format '{{.State.Running}}')" != true ]]; then
-    echo 'ERROR: a newly created test database stopped during startup.' >&2
-    exit 1
   fi
   sleep 0.5
 done

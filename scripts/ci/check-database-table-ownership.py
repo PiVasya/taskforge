@@ -41,8 +41,9 @@ def main():
         print(f"::error::{problem}",file=sys.stderr)
     if problems:
         print('The target inventory and EF snapshots differ. This is not a passing schema check.', file=sys.stderr)
-        print('For the fresh K3s lab, scaffold the new migrations with:', file=sys.stderr)
-        print('  bash scripts/generate-migrations.sh ConsolidateAttempts tasks,solutions', file=sys.stderr)
+        print('If the model really changed, generate and review the new EF migration first.', file=sys.stderr)
+        print('After reviewing the generated migration, refresh only its owner inventory with:', file=sys.stderr)
+        print('  python3 scripts/ci/refresh-database-table-ownership.py <owner>', file=sys.stderr)
         print('Then rerun this check; do not hand-edit the target table map.', file=sys.stderr)
         return 1
     print("PASS: ownership inventory matches current EF model snapshots (not a database migration)")
