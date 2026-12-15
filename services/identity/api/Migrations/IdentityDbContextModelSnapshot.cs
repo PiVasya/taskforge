@@ -146,6 +146,53 @@ namespace TaskForge.Identity.Api.Migrations
                         });
                 });
 
+            modelBuilder.Entity("TaskForge.Identity.Api.Domain.IdentityRateWindow", b =>
+                {
+                    b.Property<string>("Key")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<int>("Count")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Key");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.ToTable("IdentityRateWindows", (string)null);
+                });
+
+            modelBuilder.Entity("TaskForge.Identity.Api.Domain.IdentityRecoveryRecord", b =>
+                {
+                    b.Property<string>("UserKey")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Key")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<string>("Payload")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("UserKey");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("Key")
+                        .IsUnique();
+
+                    b.ToTable("IdentityRecoveryRecords", (string)null);
+                });
+
             modelBuilder.Entity("TaskForge.Identity.Api.Domain.IdentityUser", b =>
                 {
                     b.Property<Guid>("Id")

@@ -3,6 +3,8 @@
     "BlockedAccounts",
     "DiscordLinkCodes",
     "FeatureRoles",
+    "IdentityRateWindows",
+    "IdentityRecoveryRecords",
     "ServiceSchemaMarkers",
     "TelegramLinkCodes",
     "UserFeatureRoles",
@@ -56,8 +58,10 @@
     "UserRatings"
   ],
   "execution": [
+    "ExecutionInteractiveReservations",
     "ExecutionJobs",
     "ExecutionResults",
+    "ExecutionVerdictLeases",
     "RunnerHeartbeats",
     "ServiceSchemaMarkers"
   ],

@@ -22,6 +22,38 @@ namespace TaskForge.Execution.Api.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("TaskForge.Execution.Api.Domain.ExecutionInteractiveReservation", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("Active")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Payload")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("TicketHash")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("UserId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.HasIndex("UserId", "ExpiresAt");
+
+                    b.ToTable("ExecutionInteractiveReservations", (string)null);
+                });
+
             modelBuilder.Entity("TaskForge.Execution.Api.Domain.ExecutionJob", b =>
                 {
                     b.Property<Guid>("Id")
@@ -183,6 +215,26 @@ namespace TaskForge.Execution.Api.Migrations
                         .IsUnique();
 
                     b.ToTable("ExecutionResults", (string)null);
+                });
+
+            modelBuilder.Entity("TaskForge.Execution.Api.Domain.ExecutionVerdictLease", b =>
+                {
+                    b.Property<Guid>("JobId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Owner")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("JobId");
+
+                    b.HasIndex("ExpiresAt");
+
+                    b.ToTable("ExecutionVerdictLeases", (string)null);
                 });
 
             modelBuilder.Entity("TaskForge.Execution.Api.Domain.RunnerHeartbeat", b =>
