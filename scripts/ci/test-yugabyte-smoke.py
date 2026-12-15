@@ -12,6 +12,11 @@ MOCK = r'''#!/bin/sh
 printf '%s\n' "$*" >> "$MOCK_ROOT/calls.txt"
 case "$1" in
   container)
+    if [ "$2" = ls ]; then
+      [ "${MOCK_DOCKER_LIST_FAIL:-0}" != 1 ] || exit 1
+      if [ -f "$MOCK_ROOT/running" ]; then echo taskforge-k3s-lab-ci-db; fi
+      exit 0
+    fi
     [ -f "$MOCK_ROOT/running" ] && exit 0 || exit 1
     ;;
   pull) exit 0 ;;
@@ -197,6 +202,22 @@ echo mock dotnet build
         self.assertIn('postgresql: fake diagnostic line',content)
         self.assertNotIn('Starting the YugabyteDB Processes',content)
         self.run_phase('cleanup')
+
+    def test_diagnostics_before_database_start_preserves_original_failure(self):
+        r = self.run_phase('diagnose')
+        self.assertIn('No disposable YugabyteDB container', r.stdout)
+        content = (self.path/'taskforge-ysql-diagnostics/summary.txt').read_text()
+        self.assertIn('inspect the preceding CI failure', content)
+        commands = (self.path/'calls.txt').read_text()
+        self.assertNotIn('inspect --format', commands)
+        self.assertNotIn('exec ', commands)
+        self.assertNotIn('rm ', commands)
+
+    def test_diagnostics_does_not_hide_docker_list_failure(self):
+        self.env['MOCK_DOCKER_LIST_FAIL'] = '1'
+        r = self.run_phase('diagnose', success=False)
+        self.assertIn('Cannot list Docker containers', r.stderr)
+        self.assertFalse((self.path/'taskforge-ysql-diagnostics/summary.txt').exists())
 
     def test_refuses_to_reuse_existing_container(self):
         (self.path/'running').touch()

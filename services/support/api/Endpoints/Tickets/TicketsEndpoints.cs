@@ -197,25 +197,25 @@ internal static partial class SupportApiEndpoints
             var to = toUtc ?? DateTimeOffset.UtcNow;
             var from = fromUtc ?? to.AddDays(-days);
 
-            var (messages, tickets, adminMessages, userMessages, allByTicket) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            var (messages, tickets, adminMessages, userMessages, allByTicket, ticketIds) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
             {
                 var messagesRow = await db.Messages.AsNoTracking()
                     .Where(x => x.CreatedAt >= from && x.CreatedAt <= to)
                     .OrderBy(x => x.CreatedAt)
                     .ToListAsync(token);
 
-                var ticketIds = messagesRow.Select(x => x.TicketId).Distinct().ToArray();
-                var ticketsRow = ticketIds.Length == 0
+                var ticketIdsRow = messagesRow.Select(x => x.TicketId).Distinct().ToArray();
+                var ticketsRow = ticketIdsRow.Length == 0
                     ? new List<SupportTicket>()
-                    : await db.Tickets.AsNoTracking().Where(x => ticketIds.Contains(x.Id)).ToListAsync(token);
+                    : await db.Tickets.AsNoTracking().Where(x => ticketIdsRow.Contains(x.Id)).ToListAsync(token);
 
                 var adminMessagesRow = messagesRow.Where(x => string.Equals(x.AuthorRole, "admin", StringComparison.OrdinalIgnoreCase)).ToList();
                 var userMessagesRow = messagesRow.Where(x => !string.Equals(x.AuthorRole, "admin", StringComparison.OrdinalIgnoreCase)).ToList();
-                var allByTicketRow = ticketIds.Length == 0
+                var allByTicketRow = ticketIdsRow.Length == 0
                     ? new List<SupportMessage>()
-                    : await db.Messages.AsNoTracking().Where(x => ticketIds.Contains(x.TicketId) && x.CreatedAt <= to).OrderBy(x => x.CreatedAt).ToListAsync(token);
+                    : await db.Messages.AsNoTracking().Where(x => ticketIdsRow.Contains(x.TicketId) && x.CreatedAt <= to).OrderBy(x => x.CreatedAt).ToListAsync(token);
 
-                return (messagesRow, ticketsRow, adminMessagesRow, userMessagesRow, allByTicketRow);
+                return (messagesRow, ticketsRow, adminMessagesRow, userMessagesRow, allByTicketRow, ticketIdsRow);
             }, ct);
 
             var responseMinutes = userMessages.Select(m =>

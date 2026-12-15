@@ -199,6 +199,20 @@ verify() {
 
 diagnose() {
   mkdir -p "$DIAG_DIR"
+  # The EF preflight can fail before the database container is even created.
+  # Distinguish absence from an unowned container (and from a Docker error).
+  local names
+  names="$(docker container ls --all --filter "name=^/${CONTAINER}$" --format '{{.Names}}')" \
+    || fail 'Cannot list Docker containers for diagnostics'
+  if [[ -z "$names" ]]; then
+    local message='No disposable YugabyteDB container was created or remains; inspect the preceding CI failure.'
+    log "$message"
+    printf '%s\n' "$message" > "$DIAG_DIR/summary.txt"
+    summary "- **YugabyteDB diagnostics:** $message"
+    return 0
+  fi
+  [[ "$names" == "$CONTAINER" ]] || fail 'Unexpected container list for diagnostics'
+  require_owned_container
   log "Writing actionable diagnostics to $DIAG_DIR"
   {
     echo '# YugabyteDB / CI diagnostics'
@@ -244,7 +258,7 @@ case "${1:-}" in
   create) require_owned_container; create_databases ;;
   migrate) require_owned_container; migrate ;;
   verify) require_owned_container; verify ;;
-  diagnose) require_owned_container; diagnose ;;
+  diagnose) diagnose ;;
   cleanup) cleanup ;;
   *) printf 'Usage: %s {start|create|migrate|verify|diagnose|cleanup}\n' "$0" >&2; exit 2 ;;
 esac
