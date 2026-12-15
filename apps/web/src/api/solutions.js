@@ -27,3 +27,11 @@ export async function getMySolutionDetails(id) {
   const res = await api.get(`/api/me/solutions/${id}`);
   return res.data;
 }
+
+// Lightweight page shared by all history tabs; details remain separate.
+export async function getMySolutionHistory({ tab = 'all', days = null, cursor = null, signal } = {}) {
+  const { data } = await api.get('/api/me/solutions/history', {
+    params: { tab, days, cursor, take: 20 }, signal,
+  });
+  return data;
+}

@@ -202,6 +202,14 @@ internal static partial class AssignmentApiEndpoints
             });
         });
 
+        // A history page needs only titles, not full definitions or rating eligibility.
+        app.MapPost("/api/internal/assignments/history-metadata", async (AssignmentIdsRequest request, TasksDbContext db, CancellationToken ct) =>
+        {
+            var ids = (request.AssignmentIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(200).ToArray();
+            return Microsoft.AspNetCore.Http.Results.Ok(await db.Assignments.AsNoTracking()
+                .Where(x => ids.Contains(x.Id)).Select(x => new { x.Id, x.CourseId, x.Title }).ToListAsync(ct));
+        });
+
         app.MapPost("/api/internal/assignments/summaries", async (AssignmentIdsRequest request, TasksDbContext db, IDistributedCache cache, IConfiguration cfg, IHttpClientFactory clients, ILogger<Program> logger, CancellationToken ct) =>
         {
             var ids = (request.AssignmentIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(2000).OrderBy(x => x).ToArray();

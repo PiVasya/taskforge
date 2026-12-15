@@ -44,6 +44,14 @@ internal static partial class EducationApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(memberships);
         });
 
+        // A history page needs only titles, not full definitions or rating eligibility.
+        app.MapPost("/api/internal/courses/history-metadata", async (CourseIdsRequest request, EducationDbContext db, CancellationToken ct) =>
+        {
+            var ids = (request.CourseIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(200).ToArray();
+            return Microsoft.AspNetCore.Http.Results.Ok(await db.Courses.AsNoTracking()
+                .Where(x => ids.Contains(x.Id)).Select(x => new { x.Id, x.Title }).ToListAsync(ct));
+        });
+
         app.MapPost("/api/internal/courses/metadata", async (CourseIdsRequest request, EducationDbContext db, IDistributedCache cache, IConfiguration cfg, ILogger<Program> logger, CancellationToken ct) =>
         {
             var ids = (request.CourseIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(1000).OrderBy(x => x).ToArray();

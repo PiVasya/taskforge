@@ -134,6 +134,8 @@ run_gate taskforge_compiler_history_test CompilerHistory \
   services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
 run_gate taskforge_submission_latency_test SubmissionLatency \
   services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
+run_gate taskforge_solution_history_test SolutionHistory \
+  services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
 run_gate taskforge_energy_test Redis \
   services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
 run_gate taskforge_operation_dispatch_test OperationDispatch \

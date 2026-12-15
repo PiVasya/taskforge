@@ -1,4 +1,5 @@
 using TaskForge.Solutions.Api.Services.Results;
+using TaskForge.Solutions.Api.Services.History;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -24,6 +25,29 @@ internal static partial class SolutionsApiEndpoints
 {
     private static WebApplication MapSubmissionsEndpoints(WebApplication app)
     {
+        app.MapGet("/api/me/solutions/history", async (HttpContext http, IConfiguration cfg, SolutionsDbContext db,
+            IHttpClientFactory clients, string? tab, int? days, string? cursor, int take = 20, CancellationToken ct = default) =>
+        {
+            var uid = CurrentUserId(http, cfg);
+            if (uid == null) return Unauthorized();
+            tab ??= "all";
+            if (!SolutionHistoryService.IsTab(tab) || !SolutionHistoryService.TryCursor(cursor, out var position) ||
+                days is < 0 or > 36500)
+                return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "INVALID_HISTORY_FILTER" });
+            var limit = System.Math.Clamp(take, 1, 200);
+            var since = days is > 0 ? DateTimeOffset.UtcNow.AddDays(-days.Value) : DateTimeOffset.MinValue;
+            var rows = await SolutionHistoryService.ReadAsync(db, uid.Value, tab, since, position, limit, ct);
+            var more = rows.Count > limit;
+            if (more) rows.RemoveAt(rows.Count - 1);
+            var metadata = await SolutionHistoryService.MetadataAsync(rows.Select(x => x.AssignmentId), cfg, clients, ct);
+            var items = rows.Select(x => SolutionHistoryService.ToItem(x, metadata.GetValueOrDefault(x.AssignmentId))).ToArray();
+            var last = rows.LastOrDefault();
+            var nextCursor = more && last is not null
+                ? new SolutionHistoryService.Cursor(last.SubmittedAt, last.Id, last.Kind).Encode() : null;
+            http.Response.Headers.CacheControl = "no-store";
+            return Microsoft.AspNetCore.Http.Results.Ok(new { items, nextCursor });
+        });
+
         app.MapGet("/api/me/solutions", async (HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory httpFactory, Guid? assignmentId, int? days, string? kind, int skip = 0, int take = 50, CancellationToken ct = default) =>
         {
             if (!IsValidSolutionHistoryKind(kind)) return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "INVALID_SOLUTION_KIND" });

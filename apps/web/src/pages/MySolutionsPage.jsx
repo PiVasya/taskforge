@@ -1,16 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useState, useSyncExternalStore } from 'react';
 import { Card, Button, Badge } from '../components/ui';
 import CodeEditor from '../components/CodeEditor';
-import { getMySolutions, getMySolutionDetails } from '../api/solutions';
-import { getMyTaskTestAttempts, getMyTaskTestAttemptReview } from '../api/taskTestAttempts';
-import { getMyImageSolutions, getMyImageSolutionDetails } from '../api/imageSolutions';
-import { getMyMathAttempts, getMyMathAttemptReview } from '../api/mathTaskAttempts';
+import { getMySolutionHistory, getMySolutionDetails } from '../api/solutions';
+import { getMyTaskTestAttemptReview } from '../api/taskTestAttempts';
+import { getMyImageSolutionDetails } from '../api/imageSolutions';
+import { getMyMathAttemptReview } from '../api/mathTaskAttempts';
 import MathAttemptReview from '../components/math/MathAttemptReview';
 import QuizAttemptReviewQuestions from '../features/task-test/QuizAttemptReviewQuestions';
 import { useNotify } from '../components/notify/NotifyProvider';
 import { handleApiError } from '../utils/handleApiError';
 import {
-  dateMs,
   formatDateTime,
   getImageReferenceUrl,
   getImageSimilarityPercent,
@@ -26,7 +25,8 @@ import {
   getSolutionTitle,
 } from '../utils/solutionUi';
 import { useQueryClient } from '../data/QueryClientProvider';
-import { mergeSolutionTimeline, timelineHasMore, timelineNextPageRequests, SOLUTION_TIMELINE_KINDS, MY_SOLUTIONS_PAGE_STATE_KEY } from '../utils/solutionTimeline';
+import { MY_SOLUTIONS_PAGE_STATE_KEY } from '../utils/solutionTimeline';
+import { createSolutionHistoryPages, historyTimelineEntry } from '../utils/solutionHistoryPages';
 
 const PAGE_SIZE = 20;
 const TIMELINE_LABELS = {
@@ -121,9 +121,12 @@ function ImageSolutionDetails({ solution, fallbackLanguage }) {
   const stdout = getSolutionOutput(solution, 'stdout');
   const stderr = getSolutionOutput(solution, 'stderr');
   const message = getSolutionMessage(solution) || solution.runnerError;
+  const similarity = getImageSimilarityPercent(solution);
+  const threshold = getImageThresholdPercent(solution);
 
   return (
     <div className="mt-4 space-y-4">
+      {typeof similarity === 'number' ? <Badge intent={solution.passed ? 'success' : 'danger'}>{Math.round(similarity * 10) / 10}%{typeof threshold === 'number' ? ` / ${Math.round(threshold)}%` : ''}</Badge> : null}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <Card className="p-3">
           <div className="text-sm font-medium mb-2">Эталон</div>
@@ -176,384 +179,65 @@ function ImageSolutionDetails({ solution, fallbackLanguage }) {
 export default function MySolutionsPage() {
   const notify = useNotify();
   const queryClient = useQueryClient();
-  const cachedStateRef = useRef(queryClient.getQueryData(MY_SOLUTIONS_PAGE_STATE_KEY));
-  const cachedState = cachedStateRef.current || {};
-  const cachedStateFresh = Number(cachedState.savedAt || 0) > 0
-    && Date.now() - Number(cachedState.savedAt) < MY_SOLUTIONS_CACHE_STALE_MS;
-  const filterInitializedRef = useRef(false);
-  const requestEpochRef = useRef(0);
-
+  const [cachedState] = useState(() => queryClient.getQueryData(MY_SOLUTIONS_PAGE_STATE_KEY) || {});
   const [tab, setTab] = useState(() => cachedState.tab || 'all');
   const [filterDays, setFilterDays] = useState(() => cachedState.filterDays ?? null);
-  const [loadedTabs, setLoadedTabs] = useState(() => cachedStateFresh ? (cachedState.loadedTabs || {}) : {});
-  const [failedTabs, setFailedTabs] = useState(() => cachedStateFresh ? (cachedState.failedTabs || {}) : {});
-  const [allPage, setAllPage] = useState(() => Math.max(1, Number(cachedState.allPage) || 1));
-  const [allLoadingMore, setAllLoadingMore] = useState(false);
-  const [expandedTimelineKey, setExpandedTimelineKey] = useState(() => cachedState.expandedTimelineKey || null);
+  const [store] = useState(() => createSolutionHistoryPages(getMySolutionHistory,
+    cachedState.savedAt > 0 ? Object.fromEntries(Object.entries(cachedState.pages || {})
+      .filter(([, page]) => page.loaded && Date.now() - page.updatedAt < MY_SOLUTIONS_CACHE_STALE_MS)) : {},
+    (error) => handleApiError(error, notify, 'Не удалось загрузить решения')));
+  const pages = useSyncExternalStore(store.subscribe, store.getSnapshot);
+  const page = pages[tab];
+  const items = page?.items || [];
+  const loading = !page || !!page.loading;
+  const hasMore = !!page?.nextCursor;
+  const failed = !!page?.error;
+  const visibleTimeline = tab === 'all' ? items.map(historyTimelineEntry) : [];
+  const displayedSolutions = tab === 'code' ? items : [];
+  const displayedSqlSolutions = tab === 'sql' ? items : [];
+  const displayedAttempts = tab === 'tests' ? items : [];
+  const displayedImageSolutions = tab === 'images' ? items : [];
+  const displayedMathAttempts = tab === 'math' ? items : [];
+
+  const [expandedTimelineKey, setExpandedTimelineKey] = useState(null);
   const [timelineDetailsLoading, setTimelineDetailsLoading] = useState({});
-
-  const [solutions, setSolutions] = useState(() => Array.isArray(cachedState.solutions) ? cachedState.solutions : []);
-  const [listLoading, setListLoading] = useState(false);
-  const [solHasMore, setSolHasMore] = useState(() => cachedState.solHasMore ?? true);
-  const [solSkip, setSolSkip] = useState(() => Number(cachedState.solSkip || 0));
-  const [details, setDetails] = useState(() => cachedState.details || {});
+  const [details, setDetails] = useState({});
   const [codeDetailsLoading, setCodeDetailsLoading] = useState({});
-  const [expandedId, setExpandedId] = useState(() => cachedState.expandedId ?? null);
-
-  const [sqlSolutions, setSqlSolutions] = useState(() => Array.isArray(cachedState.sqlSolutions) ? cachedState.sqlSolutions : []);
-  const [sqlListLoading, setSqlListLoading] = useState(false);
-  const [sqlHasMore, setSqlHasMore] = useState(() => cachedState.sqlHasMore ?? true);
-  const [sqlSkip, setSqlSkip] = useState(() => Number(cachedState.sqlSkip || 0));
-
-  const [testAttempts, setTestAttempts] = useState(() => Array.isArray(cachedState.testAttempts) ? cachedState.testAttempts : []);
-  const [testListLoading, setTestListLoading] = useState(false);
-  const [testHasMore, setTestHasMore] = useState(() => cachedState.testHasMore ?? true);
-  const [testSkip, setTestSkip] = useState(() => Number(cachedState.testSkip || 0));
-  const [testDetails, setTestDetails] = useState(() => cachedState.testDetails || {});
-  const [expandedTestAttemptId, setExpandedTestAttemptId] = useState(() => cachedState.expandedTestAttemptId ?? null);
-
-  const [imageSolutions, setImageSolutions] = useState(() => Array.isArray(cachedState.imageSolutions) ? cachedState.imageSolutions : []);
-  const [imageListLoading, setImageListLoading] = useState(false);
-  const [imageHasMore, setImageHasMore] = useState(() => cachedState.imageHasMore ?? true);
-  const [imageSkip, setImageSkip] = useState(() => Number(cachedState.imageSkip || 0));
-  const [imageDetails, setImageDetails] = useState(() => cachedState.imageDetails || {});
+  const [expandedId, setExpandedId] = useState(null);
+  const [testDetails, setTestDetails] = useState({});
+  const [expandedTestAttemptId, setExpandedTestAttemptId] = useState(null);
+  const [imageDetails, setImageDetails] = useState({});
   const [imageDetailsLoading, setImageDetailsLoading] = useState({});
-  const [expandedImageId, setExpandedImageId] = useState(() => cachedState.expandedImageId ?? null);
-
-  const [mathAttempts, setMathAttempts] = useState(() => Array.isArray(cachedState.mathAttempts) ? cachedState.mathAttempts : []);
-  const [mathListLoading, setMathListLoading] = useState(false);
-  const [mathHasMore, setMathHasMore] = useState(() => cachedState.mathHasMore ?? true);
-  const [mathSkip, setMathSkip] = useState(() => Number(cachedState.mathSkip || 0));
-  const [mathDetails, setMathDetails] = useState(() => cachedState.mathDetails || {});
-  const [expandedMathAttemptId, setExpandedMathAttemptId] = useState(() => cachedState.expandedMathAttemptId ?? null);
+  const [expandedImageId, setExpandedImageId] = useState(null);
+  const [mathDetails, setMathDetails] = useState({});
+  const [expandedMathAttemptId, setExpandedMathAttemptId] = useState(null);
 
   useEffect(() => {
+    // Deliberately independent of pages/loading: a response cannot start another
+    // history request. The store also deduplicates synchronous double clicks.
+    store.load(tab, filterDays);
+  }, [store, tab, filterDays]);
+  useEffect(() => () => store.reset(), [store]);
+  useEffect(() => {
+    const ready = Object.fromEntries(Object.entries(pages).filter(([, value]) => value.loaded)
+      .map(([key, value]) => [key, { ...value, loading: false, error: false }]));
     queryClient.setQueryData(MY_SOLUTIONS_PAGE_STATE_KEY, {
-      savedAt: Date.now(),
-      tab,
-      filterDays,
-      loadedTabs,
-      failedTabs,
-      allPage,
-      expandedTimelineKey,
-      solutions,
-      solHasMore,
-      solSkip,
-      details,
-      expandedId,
-      sqlSolutions,
-      sqlHasMore,
-      sqlSkip,
-      testAttempts,
-      testHasMore,
-      testSkip,
-      testDetails,
-      expandedTestAttemptId,
-      imageSolutions,
-      imageHasMore,
-      imageSkip,
-      imageDetails,
-      expandedImageId,
-      mathAttempts,
-      mathHasMore,
-      mathSkip,
-      mathDetails,
-      expandedMathAttemptId,
+      tab, filterDays, pages: ready,
+      savedAt: Math.max(0, ...Object.values(ready).map((value) => value.updatedAt)),
     });
-  }, [allPage, details, expandedId, expandedImageId, expandedMathAttemptId, expandedTestAttemptId, expandedTimelineKey, failedTabs, filterDays, imageDetails, imageHasMore, imageSkip, imageSolutions, loadedTabs, mathAttempts, mathDetails, mathHasMore, mathSkip, queryClient, solHasMore, solSkip, solutions, sqlHasMore, sqlSkip, sqlSolutions, tab, testAttempts, testDetails, testHasMore, testSkip]);
+  }, [queryClient, pages, tab, filterDays]);
 
-  const loadSolutions = useCallback(async ({ reset = false } = {}) => {
-    setListLoading(true);
-    const requestEpoch = requestEpochRef.current;
-    try {
-      const skip = reset ? 0 : solSkip;
-      const list = await getMySolutions({ kind: 'code', days: filterDays, skip, take: PAGE_SIZE });
-      if (requestEpoch !== requestEpochRef.current) return false;
-      const arr = Array.isArray(list) ? list : [];
-      if (reset) {
-        setSolutions(arr);
-        setSolSkip(arr.length);
-        setExpandedId(null);
-        setDetails({});
-      } else {
-        setSolutions((prev) => [...prev, ...arr]);
-        setSolSkip((prev) => prev + arr.length);
-      }
-      setSolHasMore(arr.length === PAGE_SIZE);
-      setFailedTabs((prev) => ({ ...prev, code: false }));
-      return true;
-    } catch (e) {
-      if (requestEpoch !== requestEpochRef.current) return false;
-      setFailedTabs((prev) => ({ ...prev, code: true }));
-      handleApiError(e, notify, 'Не удалось загрузить решения по коду');
-      return false;
-    } finally {
-      if (requestEpoch === requestEpochRef.current) {
-        setLoadedTabs((prev) => ({ ...prev, code: true }));
-        setListLoading(false);
-      }
-    }
-  }, [filterDays, notify, solSkip]);
-
-  const loadSqlSolutions = useCallback(async ({ reset = false } = {}) => {
-    setSqlListLoading(true);
-    const requestEpoch = requestEpochRef.current;
-    try {
-      const skip = reset ? 0 : sqlSkip;
-      const list = await getMySolutions({ kind: 'sql', days: filterDays, skip, take: PAGE_SIZE });
-      if (requestEpoch !== requestEpochRef.current) return false;
-      const arr = Array.isArray(list) ? list : [];
-      if (reset) {
-        setSqlSolutions(arr);
-        setSqlSkip(arr.length);
-      } else {
-        setSqlSolutions((prev) => [...prev, ...arr]);
-        setSqlSkip((prev) => prev + arr.length);
-      }
-      setSqlHasMore(arr.length === PAGE_SIZE);
-      setFailedTabs((prev) => ({ ...prev, sql: false }));
-      return true;
-    } catch (e) {
-      if (requestEpoch !== requestEpochRef.current) return false;
-      setFailedTabs((prev) => ({ ...prev, sql: true }));
-      handleApiError(e, notify, 'Не удалось загрузить SQL-решения');
-      return false;
-    } finally {
-      if (requestEpoch === requestEpochRef.current) {
-        setLoadedTabs((prev) => ({ ...prev, sql: true }));
-        setSqlListLoading(false);
-      }
-    }
-  }, [filterDays, notify, sqlSkip]);
-
-  const loadTestAttempts = useCallback(async ({ reset = false } = {}) => {
-    setTestListLoading(true);
-    const requestEpoch = requestEpochRef.current;
-    try {
-      const skip = reset ? 0 : testSkip;
-      const list = await getMyTaskTestAttempts({ days: filterDays, skip, take: PAGE_SIZE });
-      if (requestEpoch !== requestEpochRef.current) return false;
-      const arr = Array.isArray(list) ? list : [];
-      if (reset) {
-        setTestAttempts(arr);
-        setTestSkip(arr.length);
-        setExpandedTestAttemptId(null);
-        setTestDetails({});
-      } else {
-        setTestAttempts((prev) => [...prev, ...arr]);
-        setTestSkip((prev) => prev + arr.length);
-      }
-      setTestHasMore(arr.length === PAGE_SIZE);
-      setFailedTabs((prev) => ({ ...prev, tests: false }));
-      return true;
-    } catch (e) {
-      if (requestEpoch !== requestEpochRef.current) return false;
-      setFailedTabs((prev) => ({ ...prev, tests: true }));
-      handleApiError(e, notify, 'Не удалось загрузить попытки тестов');
-      return false;
-    } finally {
-      if (requestEpoch === requestEpochRef.current) {
-        setLoadedTabs((prev) => ({ ...prev, tests: true }));
-        setTestListLoading(false);
-      }
-    }
-  }, [filterDays, notify, testSkip]);
-
-  const loadImageSolutions = useCallback(async ({ reset = false } = {}) => {
-    setImageListLoading(true);
-    const requestEpoch = requestEpochRef.current;
-    try {
-      const skip = reset ? 0 : imageSkip;
-      const list = await getMyImageSolutions({ days: filterDays, skip, take: PAGE_SIZE });
-      if (requestEpoch !== requestEpochRef.current) return false;
-      const arr = Array.isArray(list) ? list : [];
-      if (reset) {
-        setImageSolutions(arr);
-        setImageSkip(arr.length);
-        setExpandedImageId(null);
-        setImageDetails({});
-      } else {
-        setImageSolutions((prev) => [...prev, ...arr]);
-        setImageSkip((prev) => prev + arr.length);
-      }
-      setImageHasMore(arr.length === PAGE_SIZE);
-      setFailedTabs((prev) => ({ ...prev, images: false }));
-      return true;
-    } catch (e) {
-      if (requestEpoch !== requestEpochRef.current) return false;
-      setFailedTabs((prev) => ({ ...prev, images: true }));
-      handleApiError(e, notify, 'Не удалось загрузить решения по картинкам');
-      return false;
-    } finally {
-      if (requestEpoch === requestEpochRef.current) {
-        setLoadedTabs((prev) => ({ ...prev, images: true }));
-        setImageListLoading(false);
-      }
-    }
-  }, [filterDays, imageSkip, notify]);
-
-  const loadMathAttempts = useCallback(async ({ reset = false } = {}) => {
-    setMathListLoading(true);
-    const requestEpoch = requestEpochRef.current;
-    try {
-      const skip = reset ? 0 : mathSkip;
-      const list = await getMyMathAttempts({ days: filterDays, skip, take: PAGE_SIZE });
-      if (requestEpoch !== requestEpochRef.current) return false;
-      const arr = Array.isArray(list) ? list : [];
-      if (reset) {
-        setMathAttempts(arr);
-        setMathSkip(arr.length);
-        setExpandedMathAttemptId(null);
-        setMathDetails({});
-      } else {
-        setMathAttempts((prev) => [...prev, ...arr]);
-        setMathSkip((prev) => prev + arr.length);
-      }
-      setMathHasMore(arr.length === PAGE_SIZE);
-      setFailedTabs((prev) => ({ ...prev, math: false }));
-      return true;
-    } catch (e) {
-      if (requestEpoch !== requestEpochRef.current) return false;
-      setFailedTabs((prev) => ({ ...prev, math: true }));
-      handleApiError(e, notify, 'Не удалось загрузить math-попытки');
-      return false;
-    } finally {
-      if (requestEpoch === requestEpochRef.current) {
-        setLoadedTabs((prev) => ({ ...prev, math: true }));
-        setMathListLoading(false);
-      }
-    }
-  }, [filterDays, mathSkip, notify]);
-
-  useEffect(() => {
-    if (!filterInitializedRef.current) {
-      filterInitializedRef.current = true;
-      return;
-    }
-
-    requestEpochRef.current += 1;
-    setSolSkip(0);
-    setSolHasMore(true);
-    setSolutions([]);
-    setDetails({});
-    setExpandedId(null);
-
-    setSqlSkip(0);
-    setSqlHasMore(true);
-    setSqlSolutions([]);
-    setAllPage(1);
+  const loadMore = () => store.load(tab, filterDays, 'more');
+  const retry = () => store.load(tab, filterDays, 'retry');
+  const changeFilter = (value) => {
+    if (value === filterDays) return;
+    store.reset();
+    setFilterDays(value);
     setExpandedTimelineKey(null);
-    setFailedTabs({});
-
-    setTestSkip(0);
-    setTestHasMore(true);
-    setTestAttempts([]);
-    setTestDetails({});
+    setExpandedId(null);
     setExpandedTestAttemptId(null);
-
-    setImageSkip(0);
-    setImageHasMore(true);
-    setImageSolutions([]);
-    setImageDetails({});
     setExpandedImageId(null);
-
-    setMathSkip(0);
-    setMathHasMore(true);
-    setMathAttempts([]);
-    setMathDetails({});
     setExpandedMathAttemptId(null);
-
-    setLoadedTabs({});
-  }, [filterDays]);
-
-  useEffect(() => {
-    if ((tab === 'code' || tab === 'all') && !loadedTabs.code) loadSolutions({ reset: true });
-    if ((tab === 'sql' || tab === 'all') && !loadedTabs.sql) loadSqlSolutions({ reset: true });
-    if ((tab === 'tests' || tab === 'all') && !loadedTabs.tests) loadTestAttempts({ reset: true });
-    if ((tab === 'images' || tab === 'all') && !loadedTabs.images) loadImageSolutions({ reset: true });
-    if ((tab === 'math' || tab === 'all') && !loadedTabs.math) loadMathAttempts({ reset: true });
-  }, [tab, filterDays, loadedTabs.code, loadedTabs.sql, loadedTabs.tests, loadedTabs.images, loadedTabs.math, loadSolutions, loadSqlSolutions, loadTestAttempts, loadImageSolutions, loadMathAttempts]);
-
-  const withAssignmentMeta = useCallback((item) => item, []);
-
-  const displayedSolutions = useMemo(() => {
-    const list = solutions.map(withAssignmentMeta);
-    list.sort((a, b) => dateMs(getSolutionDate(b)) - dateMs(getSolutionDate(a)));
-    return list;
-  }, [solutions, withAssignmentMeta]);
-
-  const displayedSqlSolutions = useMemo(() => {
-    const list = sqlSolutions.map(withAssignmentMeta);
-    list.sort((a, b) => dateMs(getSolutionDate(b)) - dateMs(getSolutionDate(a)));
-    return list;
-  }, [sqlSolutions, withAssignmentMeta]);
-
-  const displayedAttempts = useMemo(() => {
-    const list = testAttempts.map(withAssignmentMeta);
-    list.sort((a, b) => dateMs(b.submittedAt) - dateMs(a.submittedAt));
-    return list;
-  }, [testAttempts, withAssignmentMeta]);
-
-  const displayedImageSolutions = useMemo(() => {
-    const list = imageSolutions.map(withAssignmentMeta);
-    list.sort((a, b) => dateMs(getSolutionDate(b)) - dateMs(getSolutionDate(a)));
-    return list;
-  }, [imageSolutions, withAssignmentMeta]);
-
-  const displayedMathAttempts = useMemo(() => {
-    const list = mathAttempts.map(withAssignmentMeta);
-    list.sort((a, b) => dateMs(b.submittedAt) - dateMs(a.submittedAt));
-    return list;
-  }, [mathAttempts, withAssignmentMeta]);
-
-  const timelineHistories = useMemo(() => ({
-    code: displayedSolutions,
-    sql: displayedSqlSolutions,
-    tests: displayedAttempts,
-    images: displayedImageSolutions,
-    math: displayedMathAttempts,
-  }), [displayedSolutions, displayedSqlSolutions, displayedAttempts, displayedImageSolutions, displayedMathAttempts]);
-  const timelineEntries = useMemo(() => mergeSolutionTimeline(timelineHistories), [timelineHistories]);
-  const timelineHasMoreByKind = {
-    code: solHasMore, sql: sqlHasMore, tests: testHasMore,
-    images: imageHasMore, math: mathHasMore,
-  };
-  const timelineVisibleCount = allPage * PAGE_SIZE;
-  const visibleTimeline = timelineEntries.slice(0, timelineVisibleCount);
-  const timelineReady = SOLUTION_TIMELINE_KINDS.every((kind) => !!loadedTabs[kind]);
-  const timelineLoading = !timelineReady || listLoading || sqlListLoading || testListLoading || imageListLoading || mathListLoading;
-  const timelineFailed = SOLUTION_TIMELINE_KINDS.some((kind) => !!failedTabs[kind]);
-  const timelineCanLoadMore = timelineHasMore(timelineEntries, timelineVisibleCount, timelineHasMoreByKind);
-
-  const loadMoreTimeline = async () => {
-    if (allLoadingMore || timelineLoading || timelineFailed) return;
-    setAllLoadingMore(true);
-    const nextCount = timelineVisibleCount + PAGE_SIZE;
-    const missing = timelineNextPageRequests(timelineHistories, timelineHasMoreByKind, nextCount);
-    const loaders = {
-      code: loadSolutions,
-      sql: loadSqlSolutions,
-      tests: loadTestAttempts,
-      images: loadImageSolutions,
-      math: loadMathAttempts,
-    };
-    try {
-      const success = await Promise.all(missing.map((kind) => loaders[kind]({ reset: false })));
-      if (success.every(Boolean)) setAllPage((page) => page + 1);
-    } finally {
-      setAllLoadingMore(false);
-    }
-  };
-
-  const retryFailedTimeline = async () => {
-    const loaders = {
-      code: loadSolutions,
-      sql: loadSqlSolutions,
-      tests: loadTestAttempts,
-      images: loadImageSolutions,
-      math: loadMathAttempts,
-    };
-    await Promise.all(SOLUTION_TIMELINE_KINDS.filter((kind) => failedTabs[kind]).map((kind) => loaders[kind]({ reset: true })));
   };
 
   const handleToggleCode = async (id) => {
@@ -719,39 +403,28 @@ export default function MySolutionsPage() {
           <div className="flex flex-wrap gap-2 items-center">
             <span className="label">Период:</span>
             {FILTER_OPTIONS.map((opt) => (
-              <Button key={opt.label} variant={filterDays === opt.value ? 'primary' : 'outline'} onClick={() => setFilterDays(opt.value)}>
+              <Button key={opt.label} variant={filterDays === opt.value ? 'primary' : 'outline'} onClick={() => changeFilter(opt.value)}>
                 {opt.label}
               </Button>
             ))}
           </div>
 
-          {tab === 'code' && listLoading ? <div className="text-neutral-500 dark:text-neutral-400">Загрузка…</div> : null}
-          {tab === 'all' && timelineLoading ? <div className="text-neutral-500 dark:text-neutral-400">Загружаю последние решения всех типов…</div> : null}
-          {tab === 'sql' && sqlListLoading ? <div className="text-neutral-500 dark:text-neutral-400">Загружаю SQL-решения…</div> : null}
-          {tab === 'tests' && testListLoading ? <div className="text-neutral-500 dark:text-neutral-400">Загрузка…</div> : null}
-          {tab === 'images' && imageListLoading ? <div className="text-neutral-500 dark:text-neutral-400">Загрузка…</div> : null}
-          {tab === 'math' && mathListLoading ? <div className="text-neutral-500 dark:text-neutral-400">Загрузка…</div> : null}
-
-          {tab === 'all' && timelineReady && !timelineLoading && !timelineFailed && !timelineEntries.length ? <div className="text-neutral-500 dark:text-neutral-400">За выбранный период решений нет.</div> : null}
-          {tab === 'all' && timelineFailed ? (
+          {loading && !items.length ? <div className="text-neutral-500 dark:text-neutral-400">Загружаю решения…</div> : null}
+          {failed ? (
             <div className="flex flex-wrap items-center gap-2 text-sm text-amber-700 dark:text-amber-300">
-              <span>Не удалось загрузить все типы решений. Общая лента может быть неполной.</span>
-              <Button variant="outline" disabled={timelineLoading} onClick={retryFailedTimeline}>Повторить загрузку</Button>
+              <span>Не удалось загрузить решения.</span>
+              <Button variant="outline" disabled={loading} onClick={retry}>Повторить загрузку</Button>
             </div>
           ) : null}
-          {tab === 'sql' && !sqlListLoading && !displayedSqlSolutions.length && !failedTabs.sql ? <div className="text-neutral-500 dark:text-neutral-400">За выбранный период SQL-решений нет.</div> : null}
-          {tab === 'code' && !listLoading && !displayedSolutions.length && !failedTabs.code ? <div className="text-neutral-500 dark:text-neutral-400">За выбранный период решений нет.</div> : null}
-          {tab === 'tests' && !testListLoading && !displayedAttempts.length ? <div className="text-neutral-500 dark:text-neutral-400">За выбранный период попыток тестов нет.</div> : null}
-          {tab === 'images' && !imageListLoading && !displayedImageSolutions.length ? <div className="text-neutral-500 dark:text-neutral-400">За выбранный период решений по картинкам нет.</div> : null}
-          {tab === 'math' && !mathListLoading && !displayedMathAttempts.length ? <div className="text-neutral-500 dark:text-neutral-400">За выбранный период math-попыток нет.</div> : null}
+          {!loading && !failed && !items.length ? <div className="text-neutral-500 dark:text-neutral-400">За выбранный период решений нет.</div> : null}
         </Card>
 
-        {tab === 'all' && timelineReady && !timelineLoading && visibleTimeline.length > 0 ? (
+        {tab === 'all' && visibleTimeline.length > 0 ? (
           <Card className="p-4 space-y-4" data-taskforge-agent-role="unified-solution-timeline">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-medium">Последние решения</div>
               <span className="text-sm text-neutral-500 dark:text-neutral-400">
-                Показано {visibleTimeline.length} {timelineCanLoadMore ? 'последних попыток' : 'попыток'}
+                Показано {visibleTimeline.length} {hasMore ? 'последних попыток' : 'попыток'}
               </span>
             </div>
             <div className="space-y-3">
@@ -815,13 +488,6 @@ export default function MySolutionsPage() {
                 );
               })}
             </div>
-            {timelineCanLoadMore && !timelineFailed ? (
-              <div className="flex justify-center pt-2">
-                <Button variant="outline" onClick={loadMoreTimeline} disabled={allLoadingMore}>
-                  {allLoadingMore ? 'Загружаю решения…' : 'Загрузить ещё'}
-                </Button>
-              </div>
-            ) : null}
           </Card>
         ) : null}
 
@@ -870,19 +536,10 @@ export default function MySolutionsPage() {
                 );
               })}
             </div>
-            {(tab === 'sql' ? sqlHasMore : solHasMore) ? (
-              <div className="pt-2 flex justify-center">
-                <Button variant="outline"
-                  onClick={() => tab === 'sql' ? loadSqlSolutions({ reset: false }) : loadSolutions({ reset: false })}
-                  disabled={tab === 'sql' ? sqlListLoading : listLoading}>
-                  {(tab === 'sql' ? sqlListLoading : listLoading) ? 'Загрузка…' : 'Загрузить ещё'}
-                </Button>
-              </div>
-            ) : null}
           </Card>
         ) : null}
 
-        {tab === 'tests' && !testListLoading && displayedAttempts.length > 0 ? (
+        {tab === 'tests' && displayedAttempts.length > 0 ? (
           <Card className="p-4 space-y-4">
             <div className="text-sm text-neutral-500 dark:text-neutral-400 mb-2">Всего попыток тестов: {displayedAttempts.length}</div>
             <div className="space-y-6">
@@ -928,13 +585,9 @@ export default function MySolutionsPage() {
             </div>
           </Card>
         ) : null}
-        {tab === 'tests' && testHasMore ? (
-          <div className="pt-2 flex justify-center">
-            <Button variant="outline" onClick={() => loadTestAttempts({ reset: false })} disabled={testListLoading}>{testListLoading ? 'Загрузка…' : 'Загрузить ещё'}</Button>
-          </div>
-        ) : null}
 
-        {tab === 'images' && !imageListLoading && displayedImageSolutions.length > 0 ? (
+
+        {tab === 'images' && displayedImageSolutions.length > 0 ? (
           <Card className="p-4 space-y-4">
             <div className="text-sm text-neutral-500 dark:text-neutral-400 mb-2">Всего решений по картинкам: {displayedImageSolutions.length}</div>
             <div className="space-y-6">
@@ -943,8 +596,7 @@ export default function MySolutionsPage() {
                 const full = imageDetails[id] || null;
                 const expanded = expandedImageId === id;
                 const loadingDetails = expanded && imageDetailsLoading[id];
-                const similarity = getImageSimilarityPercent(item);
-                const threshold = getImageThresholdPercent(item);
+                const similarity = item.similarityPercent;
                 const openResult = () => {
                   if (item.assignmentId) window.open(`/assignment/${item.assignmentId}/image-results?solutionId=${id}`, '_blank', 'noopener,noreferrer');
                 };
@@ -969,7 +621,7 @@ export default function MySolutionsPage() {
                         {item.isTrial ? <Badge intent="secondary">Пробник</Badge> : null}
                         {item.passed === true ? <Badge intent="success">Пройдено</Badge> : null}
                         {item.passed === false ? <Badge intent="danger">Не пройдено</Badge> : null}
-                        {typeof similarity === 'number' ? <Badge intent={item.passed ? 'success' : 'danger'}>{Math.round(similarity * 10) / 10}%{typeof threshold === 'number' ? ` / ${Math.round(threshold)}%` : ''}</Badge> : null}
+                        {typeof similarity === 'number' ? <Badge intent={item.passed ? 'success' : 'danger'}>{similarity}%</Badge> : null}
                         {item.assignmentId ? <Button variant="outline" onClick={openResult}>Открыть</Button> : null}
                         <Button
                           onClick={() => handleToggleImageSolution(id)}
@@ -990,13 +642,9 @@ export default function MySolutionsPage() {
             </div>
           </Card>
         ) : null}
-        {tab === 'images' && imageHasMore ? (
-          <div className="pt-2 flex justify-center">
-            <Button variant="outline" onClick={() => loadImageSolutions({ reset: false })} disabled={imageListLoading}>{imageListLoading ? 'Загрузка…' : 'Загрузить ещё'}</Button>
-          </div>
-        ) : null}
 
-        {tab === 'math' && !mathListLoading && displayedMathAttempts.length > 0 ? (
+
+        {tab === 'math' && displayedMathAttempts.length > 0 ? (
           <Card className="p-4 space-y-4">
             <div className="text-sm text-neutral-500 dark:text-neutral-400 mb-2">Всего math-попыток: {displayedMathAttempts.length}</div>
             <div className="space-y-6">
@@ -1043,9 +691,10 @@ export default function MySolutionsPage() {
             </div>
           </Card>
         ) : null}
-        {tab === 'math' && mathHasMore ? (
+
+        {hasMore && !failed ? (
           <div className="pt-2 flex justify-center">
-            <Button variant="outline" onClick={() => loadMathAttempts({ reset: false })} disabled={mathListLoading}>{mathListLoading ? 'Загрузка…' : 'Загрузить ещё'}</Button>
+            <Button variant="outline" onClick={loadMore} disabled={loading}>{loading ? 'Загрузка…' : 'Загрузить ещё'}</Button>
           </div>
         ) : null}
       </div>

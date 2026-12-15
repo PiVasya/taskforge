@@ -55,4 +55,5 @@ run_ysql_gate identity services/identity/api/tests/TaskForge.Identity.Api.Tests/
 run_ysql_gate ai services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj
 run_ysql_gate education services/education/api/tests/TaskForge.Education.Api.Tests/TaskForge.Education.Api.Tests.csproj
 run_ysql_gate tasks services/tasks/assignment-api/tests/TaskForge.Tasks.Api.Tests/TaskForge.Tasks.Api.Tests.csproj
+run_ysql_gate solutions services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
 echo 'PASS: disposable YugabyteDB schema, persistence, advisory locks and submission admission queries.'
