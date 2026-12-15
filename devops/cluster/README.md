@@ -19,6 +19,62 @@
 уже установленный сайт без нового развёртывания.
 
 
+## Прямой вход на каждый сервер через существующий VPN
+
+Для изолированного тестового кластера с `publicUrl=http://127.0.0.1:PORT`
+после успешного `tf up` (при выключенном maintenance):
+
+```bash
+./devops/cluster/tf vpn-access --port 38180
+./devops/cluster/tf routes
+```
+
+Первая команда использует **уже записанный установленный release**, а не
+скачивает новые образы и не запускает обновление API, базы или миграции.
+Настройка `gatewayVpnPort` сохраняется в `cluster.json`. Каждый full-API
+узел получает один gateway DaemonSet, закреплённый за этим физическим
+узлом; CNI HostPort привязывается к его точному VPN IPv4-адресу, а не
+к `0.0.0.0`. NetworkPolicy допускает вход с VPN IP из inventory. Внешние
+заголовки origin/forwarding не доверяются, обычный HTTP требует точного
+Host выбранного узла. Старый gateway удаляется только после готовности
+новых и прямых HTTP-проверок `/health/gateway` и `/` с устройства оператора.
+При ошибке не запускать новый полный rollout: проверить VPN/CNI/firewall и
+повторить `vpn-access` с тем же портом. Публичный ingress, firewall и
+Cloudflare не настраиваются. Для обычного production HTTPS используется
+другой, явно согласованный ingress; этот HTTP-режим только для VPN-лаборатории.
+
+Для текущего примера входы: `http://10.80.0.1:38180`,
+`http://10.80.0.2:38180`, `http://10.80.0.4:38180`. `tf open` и
+`tf up --serve` в VPN-режиме выводят список прямых адресов и завершаются.
+Не нужен Kubernetes port-forward. Разные IP — разные browser origins,
+поэтому авторизация на каждом выполняется отдельно. HTTP на VPN IP не
+является secure context браузера: функции вроде clipboard и SQL submit с
+`crypto.randomUUID()` требуют отдельного HTTPS для полноценной проверки.
+
+Обычные API/Frontend Services используют `PreferSameNode` +
+`internalTrafficPolicy: Cluster`: для новых соединений kube-proxy
+предпочитает готовые локальные endpoints, при их отсутствии переключается
+на зону/кластер. Это нативная topology-aware политика, а не абсолютная
+гарантия per-request: отсутствующие hints, задержки обновления endpoints и
+старые TCP-соединения могут влиять на выбор. `tf routes` читает актуальные
+EndpointSlice и проверяет ready endpoints и `hints.forNodes`; это не
+доказательство реального маршрута. YSQL и специальные `*-energy` Services
+по-прежнему строго Local без remote fallback (раздельные бюджеты энергии).
+Shared Redis/RabbitMQ/SeaweedFS, follower reads и runner pools не меняются.
+Для конкретного API-запроса смотрим заголовок `X-TaskForge-Gateway-Node`,
+берём `X-TaskForge-Trace-Id` и выполняем:
+
+```bash
+./devops/cluster/tf trace TRACE_ID --since 10m
+```
+
+Команда связывает существующие безопасные metadata-only логи gateway и API,
+показывает фактические физические узлы и отмечает `CROSS-NODE`. Причину
+исторического переключения нельзя вывести из одного trace: исторические
+состояния readiness этим патчем не собираются. Живую проверку отказа и
+возврата локального API выполнять отдельно с сохранением данных.
+
+
 ## Обновление существующего RF3-кластера с удалением таблицы энергии
 
 В текущем релизе `20261215052531_RemoveUserQuotaBuckets` — отдельно
@@ -53,6 +109,19 @@ BACKUP="$HOME/taskforge-backups/$(date -u +%Y%m%dT%H%M%SZ)-before-api"
 ./devops/cluster/tf database-backup "$BACKUP"
 ./devops/cluster/tf database-rehearse "$BACKUP"
 ./devops/cluster/tf up --backup "$BACKUP"
+```
+
+Для изолированного тестового кластера, данные которого оператор готов
+потерять, можно явно отказаться от backup/rehearsal. Не использовать на
+кластере с ценными данными: флаг является подтверждением оператора, а не
+автоматической проверкой назначения кластера. Проверки ownership, схемы,
+остановки писателей, сессий БД и очередей сохраняются. Обычный режим с backup
+не меняется. Если экспорт уже прерван, не использовать его неполные файлы;
+действующий `paused` maintenance подходит для продолжения:
+
+```bash
+./devops/cluster/tf maintenance enter --ack drained
+./devops/cluster/tf up --accept-test-data-loss
 ```
 
 Режим обслуживания сохраняет UID и шаблоны контроллеров, сначала выключает
@@ -92,8 +161,19 @@ BACKUP="$HOME/taskforge-backups/$(date -u +%Y%m%dT%H%M%SZ)-before-drop"
 ./devops/cluster/tf maintenance resume
 ```
 
+На том же тестовом кластере после проверки нового приложения можно
+завершить переход без второго бэкапа:
+
+```bash
+./devops/cluster/tf maintenance enter --ack drained
+./devops/cluster/tf schema-finalize --accept-test-data-loss
+./devops/cluster/tf schema-status
+./devops/cluster/tf maintenance resume
+```
+
 `schema-finalize` проверяет установленный релиз и отсутствие старых Pod,
-проверенный backup именно текущего maintenance window и применяет только
+проверенный backup именно текущего maintenance window (или явный тестовый
+отказ от backup) и применяет только
 Job Solutions API. После этого ожидается `solutions: current`. Обслуживание
 остаётся активным до явного `resume`. Старый бинарный образ после DROP
 несовместим со схемой; не откатывать только контейнеры. Не восстанавливать
@@ -101,7 +181,7 @@ Job Solutions API. После этого ожидается `solutions: current`
 До начала `up`/`schema-finalize`, если backup или rehearsal не удались,
 `tf maintenance resume` может вернуть прежние контроллеры при прежней схеме.
 При прерванном `up`/`schema-finalize` не снимать fence вручную; повтор возможен
-только с тем же backup/релизом и проверенной схемой. Failed migration Job
+только с тем же режимом backup, тем же backup (если требуется), релизом и проверенной схемой. Failed migration Job
 требует отдельного анализа, не удаляется автоматически. Аварийное восстановление
 в отдельный пустой кластер — отдельная операция, с проверкой S3/секретов и
 истории исходного релиза. Живой сценарий и восстановление необходимо проверить

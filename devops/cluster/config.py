@@ -51,6 +51,12 @@ def validate(raw):
     public = urlsplit(c['publicUrl'])
     require((public.scheme == 'https' or public.scheme == 'http' and public.hostname in ('127.0.0.1', 'localhost', '::1')) and public.hostname and not public.username
             and not public.query and not public.fragment and public.path in ('', '/'), 'publicUrl must be an origin')
+    if 'gatewayVpnPort' in c:
+        require(type(c['gatewayVpnPort']) is int and 1024 <= c['gatewayVpnPort'] <= 65535,
+                'Invalid gatewayVpnPort')
+        require('gatewayNodePort' not in c, 'Choose VPN hostPort or external NodePort, not both')
+        require(public.scheme == 'http' and public.hostname in ('127.0.0.1', 'localhost'),
+                'VPN HTTP access is for an isolated loopback-configured lab only')
     require(isinstance(c.get('nodes'), list) and len(c['nodes']) >= 3, 'At least three physical nodes are required for RF3')
     names, addresses = set(), set()
     for node in c['nodes']:
@@ -59,6 +65,8 @@ def validate(raw):
                 and re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', node.get('vpnInterface', c['vpnInterface'])),
                 'Invalid node VPN interface')
         address = ipaddress.ip_address(node['vpnAddress'])
+        if 'gatewayVpnPort' in c:
+            require(any(address in ipaddress.ip_network(net) for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')), 'VPN gateway requires RFC1918 addresses')
         require(address.version == 4 and address.is_private and not address.is_loopback
                 and address not in pod and address not in svc and str(address) not in addresses,
                 'Each node needs its own private VPN IP outside Pod/Service CIDRs')

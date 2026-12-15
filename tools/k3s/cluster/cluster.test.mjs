@@ -268,3 +268,31 @@ test('core DB pool policy changes only the corresponding API Pod templates',()=>
  assert.ok(marked.every(o=>o.kind==='DaemonSet'&&o.spec.template.metadata.annotations['taskforge.io/db-pool-profile']==='core-8-v1'));
  assert.equal(marked.length,core.size);
 });
+
+test('VPN edge has an exact host binding and fixed origin for each full API node without changing API or runner templates',()=>{
+ const c=config();c.publicUrl='http://127.0.0.1:38180';
+ c.nodes.forEach((n,i)=>n.vpnAddress=`10.80.0.${i+1}`);
+ const original=buildClusterManifests(c,images);
+ c.gatewayVpnPort=38180;
+ const m=buildClusterManifests(c,images), edges=m.web.filter(o=>o.kind==='DaemonSet'&&o.metadata.name.startsWith('local-gateway--'));
+ assert.equal(edges.length,2);
+ assert.deepEqual(m.apps,original.apps);
+ assert.deepEqual(m.jobs,original.jobs);
+ for(const n of c.nodes.filter(n=>n.roles.fullApi)){
+  const d=edges.find(o=>o.metadata.name===workloadName('local-gateway',n.name));
+  assert.deepEqual(onlyNode(d),[n.name]);
+  assert.equal(d.spec.selector.matchLabels['taskforge.io/node'],n.name);
+  assert.equal(pod(d).containers[0].ports[0].hostIP,n.vpnAddress);
+  assert.equal(pod(d).containers[0].ports[0].hostPort,38180);
+  assert.equal(pod(d).hostNetwork,undefined);
+  const cm=m.web.find(o=>o.kind==='ConfigMap'&&o.metadata.name===pod(d).volumes[0].configMap.name);
+  assert.ok(cm);assert.notEqual(cm.metadata.name,'local-gateway-config');
+ }
+ assert.ok(!m.web.some(o=>o.kind==='DaemonSet'&&o.metadata.name==='local-gateway'));
+ assert.equal(m.web.find(o=>o.kind==='Service'&&o.metadata.name==='local-gateway').spec.type,undefined);
+ const ingress=m.infra.find(o=>o.metadata.name==='gateway-vpn-ingress');
+ assert.deepEqual(ingress.spec.ingress[0].from,c.nodes.map(n=>({ipBlock:{cidr:n.vpnAddress+'/32'}})));
+ assert.throws(()=>buildClusterManifests({...c,gatewayNodePort:30080},images),/not both/);
+ assert.throws(()=>buildClusterManifests({...c,publicUrl:'https://stage.taskforge.example'},images),/isolated/);
+ assert.throws(()=>buildClusterManifests({...c,nodes:c.nodes.map((n,i)=>i===0?{...n,vpnAddress:'8.8.8.8'}:n)},images),/private IPv4/);
+});

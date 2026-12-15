@@ -21,7 +21,7 @@ import time
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from config import CLUSTER_LABEL, OWNER, OWNER_LABEL, api_access, image_map, load, node_labels, release_id, require
+from config import CLUSTER_LABEL, OWNER, OWNER_LABEL, api_access, image_map, load, node_labels, release_id, require, validate
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -404,7 +404,7 @@ def resources(path):
     return [json.loads(part) for part in path.read_text().strip().split('\n---\n') if part.strip()]
 
 
-def render(c, images_path, out, kube=None):
+def render_application(c, images_path, out, kube=None):
     images = image_map(images_path)
     config = copy.deepcopy(c)
     config['releaseId'] = release_id(images)
@@ -423,6 +423,11 @@ def render(c, images_path, out, kube=None):
             if value['kind'] == 'Namespace':
                 value['metadata'].setdefault('labels', {})[OWNER_LABEL] = OWNER
         (out / filename).write_text('\n---\n'.join(json.dumps(v, indent=2) for v in values) + '\n')
+    return config
+
+
+def render(c, images_path, out, kube=None):
+    config = render_application(c, images_path, out, kube)
     subprocess.run([sys.executable, str(DATABASE), 'render', str(write_render_config(c, out)), str(out / 'database')], check=True, env=environment(c))
     return config
 
@@ -567,7 +572,25 @@ def schema_plan(c, kube, directory, status, *, existing_release):
     return {s+'-api' for s in empty}, pending
 
 
-def up(c, config_path, state, images_path, *, backup_path=None):
+def rollout_backup_identity(c, record, universe, backup_path, accept_test_data_loss):
+    require((backup_path is not None) != accept_test_data_loss,
+            'Choose --backup PATH or explicitly --accept-test-data-loss for a disposable test cluster')
+    if accept_test_data_loss:
+        print('TEST CLUSTER: operator accepted data loss; skipping backup and restore rehearsal.', flush=True)
+        return {'backupMode': 'test-no-backup', 'backupSha256': None}
+    import backup
+    backup.verified(c, backup_path, record, universe)
+    return {'backupMode': 'verified',
+            'backupSha256': backup.transfer.hash_file(Path(backup_path).expanduser()/'manifest.json')}
+
+
+def require_same_backup(record, identity):
+    require(record.get('backupMode', 'verified') == identity['backupMode']
+            and 'backupSha256' in record and record['backupSha256'] == identity['backupSha256'],
+            'Retry must use the same backup policy and verified backup (if required)')
+
+
+def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data_loss=False):
     for name in ('kubectl', 'helm', 'node', 'openssl'):
         require(shutil.which(name), 'Missing operator tool: ' + name)
     images = image_map(images_path)
@@ -597,12 +620,14 @@ def up(c, config_path, state, images_path, *, backup_path=None):
             already_compatible = prior and prior['images'] == images and prior.get('schemaContractsPending') == {
                 service: CONTRACTS[service]['migration'] for service in SERVICES if before[service] == 'deferred'}
             require(not prior or already_compatible or maintenance_record,
-                    'Destructive schema contract pending: enter drained maintenance, export/rehearse backup, then tf up --backup PATH')
+                    'Destructive schema contract pending: enter drained maintenance, then tf up --backup PATH (or --accept-test-data-loss on a disposable test cluster)')
             if not prior:
                 live = kube.get('deployments,daemonsets', namespace=c['namespace'])
                 require(live is not None and all(v['metadata']['name'] in maintenance.infrastructure(c) for v in live['items']),
                         'Unrecorded existing application with pending contract; refuse upgrade')
-        require(bool(backup_path) == bool(maintenance_record), 'Use --backup PATH only for the active maintenance window; do not bypass its fence')
+        require(not (backup_path is not None and accept_test_data_loss), 'Backup and test data loss options are mutually exclusive')
+        require(bool(backup_path is not None or accept_test_data_loss) == bool(maintenance_record),
+                'Active maintenance requires --backup PATH or --accept-test-data-loss; neither option is valid without the maintenance fence')
         if maintenance_record:
             import backup
             require(before is not None and maintenance_record['schema'] == before and not any(
@@ -617,12 +642,13 @@ def up(c, config_path, state, images_path, *, backup_path=None):
                 require(maintenance_record.get('targetRelease') == release_id(images)
                         and (prior == maintenance_record['release'] or prior and prior['images'] == images),
                         'Interrupted rollout may only retry its exact target release')
-            backup.verified(c, backup_path, maintenance_record, db['data']['universeUuid'])
-            backup_hash = backup.transfer.hash_file(Path(backup_path).expanduser()/'manifest.json')
+            if accept_test_data_loss:
+                require(backup.target.verify_cluster(c) == db['data']['universeUuid'], 'Database universe changed during maintenance')
+            identity = rollout_backup_identity(c, maintenance_record, db['data']['universeUuid'], backup_path, accept_test_data_loss)
             if phase == 'updating':
-                require(maintenance_record.get('backupSha256') == backup_hash, 'Retry must use the same verified backup')
+                require_same_backup(maintenance_record, identity)
             else:
-                maintenance_record.update(phase='updating', targetRelease=release_id(images), backupSha256=backup_hash)
+                maintenance_record.update(phase='updating', targetRelease=release_id(images), **identity)
                 maintenance.write(c, kube, maintenance_record, marker)
         guard(c, state, kube, initialize=True)
         reconcile_labels(c, kube)
@@ -654,11 +680,11 @@ def up(c, config_path, state, images_path, *, backup_path=None):
             kube.run('-n', c['namespace'], 'delete', 'configmap/'+maintenance.NAME, '--wait=true')
     print('Application release applied to ONE Kubernetes cluster. Application rollouts and database logins passed.')
     if pending:
-        print('Schema contract remains pending. Do not remove the old table manually. Complete the reviewed maintenance/backup procedure first.')
+        print('Schema contract remains pending. Do not remove the old table manually. Complete the reviewed schema-finalize procedure first.')
     print('Functional user journeys and node-loss recovery remain separate live checks.')
 
 
-def schema_finalize(c, config_path, state, images_path, backup_path):
+def schema_finalize(c, config_path, state, images_path, backup_path=None, *, accept_test_data_loss=False):
     import backup
     images = image_map(images_path)
     kube = Kube(c)
@@ -676,8 +702,7 @@ def schema_finalize(c, config_path, state, images_path, backup_path):
     backup.no_database_sessions(c)
     backup.require_empty_broker(c, kube)
     universe = backup.target.verify_cluster(c)
-    backup.verified(c, backup_path, record, universe)
-    backup_hash = backup.transfer.hash_file(Path(backup_path).expanduser()/'manifest.json')
+    identity = rollout_backup_identity(c, record, universe, backup_path, accept_test_data_loss)
     before = read_schema(c, config_path)
     expected = dict(record['schema'], **{s: 'current' for s in pending})
     require(before == record['schema'] or record['phase'] == 'contracting' and before == expected,
@@ -700,10 +725,10 @@ def schema_finalize(c, config_path, state, images_path, backup_path):
                     value['spec']['template']['metadata'].get('labels', {}).get('taskforge.io/release'),
                     'Old or unexpected controller release: '+name)
         if record['phase'] == 'paused':
-            record.update(phase='contracting', backupSha256=backup_hash)
+            record.update(phase='contracting', **identity)
             maintenance.write(c, kube, record, marker)
         else:
-            require(record.get('backupSha256') == backup_hash, 'Retry must use the same verified backup')
+            require_same_backup(record, identity)
         selected = {s+'-api' for s in pending}
         # Only the already-deployed release's previously deferred migration Job.
         # The fence stays in place even if migration fails or the operator exits.
@@ -806,7 +831,186 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
     print('Standalone deploy bundle: ' + str(destination))
 
 
+def vpn_urls(c):
+    return [(node['name'], f"http://{node['vpnAddress']}:{c['gatewayVpnPort']}")
+            for node in c['nodes'] if node['roles']['fullApi']]
+
+
+def check_vpn_gateway(name, url):
+    # No system proxy, Kubernetes tunnel, redirect or authentication cookie.
+    import http.client
+    endpoint = urlsplit(url)
+    conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=10)
+    try:
+        conn.request('GET', '/health/gateway')
+        response = conn.getresponse()
+        require(response.status == 200 and response.getheader('X-TaskForge-Gateway-Node') == name
+                and response.read(64) == b'ok', 'VPN gateway did not identify expected node: '+name)
+        conn.request('GET', '/')
+        response = conn.getresponse()
+        require(response.status == 200 and response.getheader('X-TaskForge-Gateway-Node') == name,
+                'VPN gateway frontend did not return HTTP 200 on expected node: '+name)
+    except (OSError, http.client.HTTPException):
+        raise ValueError('Direct VPN gateway is unreachable: '+url+'; inspect VPN/CNI/firewall, then retry vpn-access') from None
+    finally:
+        conn.close()
+    print('PASS: direct VPN gateway '+name+' '+url, flush=True)
+
+
+def vpn_access(c, config_path, state, port):
+    """Change only the edge of the recorded release; no DB or API rollout."""
+    private_file(config_path)
+    raw = json.loads(config_path.read_text())
+    require(raw.get('gatewayVpnPort', port) == port, 'VPN port already configured; do not silently change its origin')
+    raw['gatewayVpnPort'] = port
+    desired = validate(raw)
+    kube = Kube(c)
+    guard(c, state, kube, initialize=False)
+    require(not kube.get('configmap', maintenance.NAME, c['namespace']), 'Maintenance is active; finish it before changing ingress')
+    prior = release_record(c, kube)
+    require(prior is not None, 'Deploy an application release before enabling VPN access')
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        images = folder / 'images.json'
+        json_new(images, prior['images'])
+        render_application(desired, images, folder / 'rendered', kube)
+        manifest = folder / 'rendered'
+        selected = [v for v in resources(manifest / STAGES[0]) if v['kind'] == 'NetworkPolicy' and v['metadata']['name'] == 'gateway-vpn-ingress']
+        selected += [v for v in resources(manifest / STAGES[3]) if
+                     (v['kind'] == 'DaemonSet' and v['metadata']['name'].startswith('local-gateway--'))
+                     or (v['kind'] == 'ConfigMap' and v['metadata']['name'].startswith('local-gateway-config--'))]
+        # Apply the existing native local-first preference to ordinary services;
+        # leave strict Local YSQL/energy endpoints, runners and other infra alone.
+        selected += [v for stage in STAGES[2:] for v in resources(manifest / stage)
+                     if v['kind'] == 'Service' and v['spec'].get('trafficDistribution') == 'PreferSameNode'
+                     and (v['metadata']['name'] in {s+'-api' for s in SERVICES} | {'front', 'local-gateway'})]
+        edges = [v for v in selected if v['kind'] == 'DaemonSet']
+        require(len(edges) == len(vpn_urls(desired)), 'VPN gateway inventory differs from full API nodes')
+        old = kube.get('daemonset', 'local-gateway', c['namespace'])
+        require(not old or owned(c, old), 'Foreign legacy gateway; refuse replacement')
+        for v in selected:
+            existing = check_object_owner(c, kube, v)
+            if v['kind'] == 'Service':
+                require(existing and existing['spec'].get('type', 'ClusterIP') == 'ClusterIP',
+                        'VPN access requires the existing private application Services')
+        bundle = {'apiVersion': 'v1', 'kind': 'List', 'items': selected}
+        kube.run('apply', '--dry-run=server', '-f', '-', data=bundle, timeout=120, request_timeout='60s')
+        # Persist desired topology before changing workloads. Interrupted runs
+        # can repeat this exact command; existing gateways are left intact until
+        # all new edges have passed their direct node-specific HTTP check.
+        if 'gatewayVpnPort' not in c:
+            candidate = config_path.with_name('.cluster-'+secrets.token_hex(8))
+            json_new(candidate, raw)
+            try:
+                os.replace(candidate, config_path)
+            finally:
+                candidate.unlink(missing_ok=True)
+        kube.apply(bundle)
+        for edge in edges:
+            name = edge['metadata']['name']
+            kube.run('-n', c['namespace'], 'rollout', 'status', 'daemonset/'+name,
+                     '--timeout=180s', timeout=200, request_timeout='0')
+            active = kube.get('daemonset', name, c['namespace'])
+            require(active.get('status', {}).get('desiredNumberScheduled') == 1,
+                    'VPN gateway must have exactly one eligible node: '+name)
+        for name, url in vpn_urls(desired):
+            check_vpn_gateway(name, url)
+        if old:
+            kube.run('-n', c['namespace'], 'delete', 'daemonset/local-gateway', '--wait=true', timeout=120)
+    print('VPN access enabled. Only gateway resources and ordinary Service routing were applied; no application image or DB changes.')
+    return desired
+
+
+def route_status(c, kube):
+    """Inspect real EndpointSlice hints rather than assuming manifest intent."""
+    services = kube.get('services', namespace=c['namespace'])['items']
+    slices = kube.get('endpointslices', namespace=c['namespace'])['items']
+    names = {s+'-api' for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')} | {'front', 'local-gateway'}
+    by_name = {s['metadata']['name']: s for s in services}
+    full = {n['name'] for n in c['nodes'] if n['roles']['fullApi']}
+    ok = True
+    for name in sorted(names):
+        s = by_name.get(name)
+        endpoints = [e for item in slices if item['metadata'].get('labels', {}).get('kubernetes.io/service-name') == name
+                     for e in item.get('endpoints', []) if e.get('conditions', {}).get('ready', True) is not False
+                     and e.get('conditions', {}).get('terminating') is not True]
+        spec = s['spec'] if s else {}
+        policy = spec.get('trafficDistribution') == 'PreferSameNode' and spec.get('internalTrafficPolicy', 'Cluster') == 'Cluster' and spec.get('sessionAffinity', 'None') == 'None'
+        ready = {e.get('nodeName') for e in endpoints}
+        hints = bool(endpoints) and all(e.get('nodeName') in full and
+                    {h['name'] for h in e.get('hints', {}).get('forNodes', [])} == {e['nodeName']} for e in endpoints)
+        ok = ok and policy and hints
+        missing = full-ready
+        print(f"{name}: ready={','.join(sorted(n for n in ready if n)) or '-'} "
+              f"fallback={','.join(sorted(missing)) or '-'} policy={'OK' if policy else 'BAD'} hints={'OK' if hints else 'MISSING/INVALID'}")
+    require(ok, 'Service locality is not verified: inspect flagged policies/hints before relying on same-node routing')
+    print('Ready endpoint hints verified. This is a snapshot, not proof of every request or existing TCP connection.')
+
+
+def trace_route(c, kube, trace, since='10m'):
+    """Reconstruct actual node hops from metadata-only gateway/API logs."""
+    import re
+    require(re.fullmatch(r'[0-9a-f]{32}', trace), 'Trace must be the 32 hex characters returned by an API')
+    require(re.fullmatch(r'[1-9][0-9]{0,2}[mh]', since), 'Use a bounded log window, e.g. 10m')
+    pods = kube.get('pods', namespace=c['namespace'])['items']
+    nodes = {p['metadata']['name']: p.get('spec', {}).get('nodeName', '?') for p in pods}
+    apps = sorted({s+'-api' for s in SERVICES} | {'local-gateway'})
+    logs = kube.run('-n', c['namespace'], 'logs', '-l', 'app in ('+','.join(apps)+')',
+                    '--prefix=true', '--since='+since, '--tail=-1', timeout=120, request_timeout='90s')
+    summaries, children, gateways = {}, {}, {}
+    for line in logs.splitlines():
+        match = re.match(r'^\[pod/([^/]+)/[^\]]+\]', line)
+        if not match:
+            continue
+        pod = match.group(1)
+        marker = next((v for v in ('TFPERF SUMMARY ', 'TFPERF OP ', 'TFDBG GATEWAY ') if v in line), None)
+        if not marker:
+            continue
+        fields = dict(re.findall(r'(\w+)=([^\s]+)', line.split(marker, 1)[1]))
+        key = fields.get('trace', '')
+        if not re.fullmatch(r'[0-9a-f]{32}', key):
+            continue
+        if marker == 'TFPERF SUMMARY ':
+            summaries[key] = (pod, fields)
+        elif marker == 'TFPERF OP ' and fields.get('kind') == 'http.headers':
+            child = fields.get('child', '')
+            if re.fullmatch(r'[0-9a-f]{32}', child):
+                children.setdefault(key, []).append((child, fields.get('peer', '?')))
+        elif marker == 'TFDBG GATEWAY ':
+            gateways[key] = (pod, fields)
+    require(trace in summaries or trace in gateways, 'Trace not found in current Pod logs; increase --since or reproduce the request')
+    seen = set()
+    def visit(key, parent=None, depth=0, peer='?'):
+        prefix = '  '*depth
+        if key in seen:
+            return
+        seen.add(key)
+        if key not in summaries:
+            print(prefix+f'{peer}: {key} (child summary unavailable)')
+            return
+        pod, fields = summaries[key]
+        node = nodes.get(pod, '?')
+        cross = ' [CROSS-NODE]' if parent and '?' not in (parent, node) and parent != node else ''
+        print(prefix+f"{fields.get('service','?')} {fields.get('method','?')} {fields.get('route','?')} "
+              f"node={node} pod={pod} status={fields.get('status','?')} durationMs={fields.get('durationMs','?')}{cross}")
+        for child, target in children.get(key, []):
+            visit(child, node, depth+1, target)
+    parent = None
+    if trace in gateways:
+        pod, fields = gateways[trace]
+        parent = nodes.get(pod, '?')
+        print(f"gateway node={parent} pod={pod} requestSeconds={fields.get('request_time','?')}")
+    else:
+        print('Gateway log unavailable for this trace')
+    visit(trace, parent, 1)
+    print('CROSS-NODE marks actual remote API hops, not a proof of historical readiness or the cause of fallback.')
+
+
 def open_site(c):
+    if c.get('gatewayVpnPort'):
+        for name, url in vpn_urls(c):
+            print(name+' '+url)
+        return
     public = urlsplit(c['publicUrl'])
     require(public.scheme == 'http' and public.hostname in ('127.0.0.1', 'localhost'),
             'Local serving requires publicUrl=http://127.0.0.1:PORT; external ingress is configured separately')
@@ -830,9 +1034,17 @@ def main(argv=None):
     show.add_argument('out', type=Path)
     commands.add_parser('release', help='resolve compatible CI images in a source checkout')
     start = commands.add_parser('up', help='deploy to the already enrolled one-cluster target')
-    start.add_argument('--serve', action='store_true', help='after rollout, expose the configured loopback site in this terminal')
-    start.add_argument('--backup', type=Path, help='verified backup for the active drained maintenance window')
-    commands.add_parser('open', help='open the already deployed site through the one cluster API')
+    start.add_argument('--serve', action='store_true', help='after rollout, list configured VPN sites or open the legacy loopback lab site')
+    start_backup = start.add_mutually_exclusive_group()
+    start_backup.add_argument('--backup', type=Path, help='verified backup for the active drained maintenance window')
+    start_backup.add_argument('--accept-test-data-loss', action='store_true', help='skip backup only for a disposable test cluster; requires active drained maintenance')
+    commands.add_parser('open', help='list direct VPN sites, or open the legacy loopback lab site')
+    vpn = commands.add_parser('vpn-access', help='enable direct private VPN ingress for the installed release only')
+    vpn.add_argument('--port', type=int, default=38180)
+    commands.add_parser('routes', help='inspect current API endpoint readiness and same-node routing hints')
+    trace = commands.add_parser('trace', help='show actual gateway and API node hops from a request trace')
+    trace.add_argument('trace_id')
+    trace.add_argument('--since', default='10m')
     commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
     commands.add_parser('schema-status', help='read actual EF history and schema compatibility without changing the cluster')
     maintain = commands.add_parser('maintenance', help='explicitly pause or resume owned application writers')
@@ -842,8 +1054,10 @@ def main(argv=None):
     dump.add_argument('output', type=Path)
     rehearse = commands.add_parser('database-rehearse', help='restore and verify a backup in a new local disposable YugabyteDB')
     rehearse.add_argument('backup', type=Path)
-    finalize = commands.add_parser('schema-finalize', help='apply only reviewed deferred contracts after compatible rollout and verified backup')
-    finalize.add_argument('--backup', required=True, type=Path)
+    finalize = commands.add_parser('schema-finalize', help='apply only reviewed deferred contracts after compatible rollout')
+    finalize_backup = finalize.add_mutually_exclusive_group(required=True)
+    finalize_backup.add_argument('--backup', type=Path)
+    finalize_backup.add_argument('--accept-test-data-loss', action='store_true', help='skip backup only for a disposable test cluster; old quota data will be lost')
     commands.add_parser('database-init', help='prepare only the owned RF3 database before an explicit data restore')
     restore = commands.add_parser('database-restore', help='restore an inspected backup into the empty owned RF3 target')
     restore.add_argument('backup', type=Path)
@@ -861,7 +1075,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.config = args.config.expanduser().resolve()
     state = args.config.parent
-    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize'):
+    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'vpn-access'):
         require(not state.is_relative_to(ROOT), 'Keep the active configuration and credentials outside the source/deploy repository')
     require(not state.is_symlink(), 'Refusing a symlinked state directory')
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -924,7 +1138,7 @@ def main(argv=None):
                 guard(prior, state, Kube(prior), allow_unbound=True)
             install(c, state, args.node)
         elif args.command == 'up':
-            up(c, args.config, state, images, backup_path=args.backup)
+            up(c, args.config, state, images, backup_path=args.backup, accept_test_data_loss=args.accept_test_data_loss)
         elif args.command == 'maintenance':
             kube = Kube(c)
             guard(c, state, kube, initialize=False)
@@ -947,7 +1161,7 @@ def main(argv=None):
             import backup
             backup.rehearse(args.backup)
         elif args.command == 'schema-finalize':
-            schema_finalize(c, args.config, state, images, args.backup)
+            schema_finalize(c, args.config, state, images, args.backup, accept_test_data_loss=args.accept_test_data_loss)
         elif args.command == 'schema-status':
             guard(c, state, Kube(c), initialize=False)
             print(json.dumps(read_schema(c, args.config), indent=2))
@@ -958,6 +1172,17 @@ def main(argv=None):
             for ns in (c['namespace'], c['dbNamespace']):
                 print('\n' + ns)
                 print(kube.run('-n', ns, 'get', 'pods', '-o', 'wide') if kube.get('namespace', ns) else 'Not deployed yet')
+        elif args.command == 'vpn-access':
+            c = vpn_access(c, args.config, state, args.port)
+            open_site(c)
+        elif args.command == 'routes':
+            kube = Kube(c)
+            guard(c, state, kube, initialize=False)
+            route_status(c, kube)
+        elif args.command == 'trace':
+            kube = Kube(c)
+            guard(c, state, kube, initialize=False)
+            trace_route(c, kube, args.trace_id, args.since)
         elif args.command == 'open':
             guard(c, state, Kube(c), initialize=False)
         elif args.command in ('database-init', 'database-restore'):

@@ -126,6 +126,24 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIsNone(self.k.get('configmap', maintenance.NAME, self.c['namespace']))
         self.assertEqual(self.k.get('deployment', 'rabbitmq', self.c['namespace']), infra)
 
+    def test_all_vpn_gateways_are_fenced_before_apis_and_restored_last(self):
+        key = ('daemonset','local-gateway',self.c['namespace'])
+        old = self.k.objects.pop(key)
+        names = set()
+        for node in self.c['nodes']:
+            edge = copy.deepcopy(old)
+            name = 'local-gateway--'+node['name']
+            names.add(name)
+            edge['metadata'].update(name=name, uid='uid-'+name)
+            self.k.remember(edge)
+        record = self.pause()
+        self.assertEqual({e[2] for e in self.k.events if e[0] == 'patch'} & names, names)
+        self.assertEqual({e[2] for e in self.k.events if e[0] == 'patch'} , set(record['paused']))
+        self.assertEqual({e[2] for e in [e for e in self.k.events if e[0] == 'patch'][:3]}, names)
+        self.k.events.clear()
+        maintenance.resume(self.c, self.k, self.release, self.schema)
+        self.assertEqual({e[2] for e in [e for e in self.k.events if e[0] == 'patch'][-3:]}, names)
+
     def test_active_job_blocks_before_any_mutations(self):
         self.k.remember({'kind': 'Job', 'metadata': {'name': 'active', 'namespace': self.c['namespace']}, 'status': {'active': 1}})
         with self.assertRaisesRegex(ValueError, 'Active'):
@@ -157,6 +175,21 @@ class RolloutContractTests(unittest.TestCase):
     # The real orchestration, with a memory API and mocked external database/
     # backup I/O. Tests exercise actual decisions and job creation order.
     def test_up_defers_drop_and_finalize_requires_compatible_release(self):
+        self.exercise_rollout(accept_test_data_loss=False)
+
+    def test_test_cluster_rollout_without_backup_keeps_schema_and_writer_fences(self):
+        self.exercise_rollout(accept_test_data_loss=True)
+
+    def test_retry_cannot_switch_backup_policy(self):
+        test_identity = {'backupMode': 'test-no-backup', 'backupSha256': None}
+        verified_identity = {'backupMode': 'verified', 'backupSha256': 'fixture-hash'}
+        tf.require_same_backup(test_identity, test_identity)
+        tf.require_same_backup({'backupSha256': 'fixture-hash'}, verified_identity)
+        for old, new in ((test_identity, verified_identity), (verified_identity, test_identity), ({}, test_identity)):
+            with self.assertRaisesRegex(ValueError, 'same backup policy'):
+                tf.require_same_backup(old, new)
+
+    def exercise_rollout(self, *, accept_test_data_loss):
         c, kube = self.c, self.k
         c['sqlImages'] = {name: name+'@sha256:'+'b'*64 for name in ('postgres','mysql')}
         self.schema['minecraft'] = 'empty'
@@ -188,21 +221,26 @@ class RolloutContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory); cfg=state/'cluster.json'; images=state/'images.json'
             images.write_text(json.dumps(new)); cfg.write_text(json.dumps(c))
-            backup.transfer.save_private(state/'manifest.json',{'fixture':True})
+            if not accept_test_data_loss:
+                backup.transfer.save_private(state/'manifest.json',{'fixture':True})
+            options = {'accept_test_data_loss': True} if accept_test_data_loss else {'backup_path': state}
             with patch.object(tf,'Kube',return_value=kube), patch.object(tf,'render',side_effect=render), \
                  patch.object(tf,'guard'), patch.object(tf,'live_api_access'), patch.object(tf,'check_pull_secret'), \
                  patch.object(tf,'reconcile_labels'), patch.object(tf,'ensure_secrets'), patch.object(tf.subprocess,'run'), \
                  patch.object(tf.shutil,'which',return_value='/fixture'), patch.object(tf,'read_schema',return_value=self.schema), \
-                 patch.object(backup,'verified'), patch.object(backup,'check_fence'), \
+                 patch.object(backup,'verified') as verify_backup, patch.object(backup,'check_fence') as check_fence, \
                  patch.object(backup,'no_database_sessions'), patch.object(backup,'require_empty_broker'), \
                  patch.object(backup.target,'verify_cluster',return_value='fixture'):
                 with self.assertRaisesRegex(ValueError, 'Destructive schema contract pending'):
                     tf.up(c,cfg,state,images)
                 self.assertFalse(kube.events)
                 self.pause()
+                with self.assertRaisesRegex(ValueError, 'Active maintenance requires'):
+                    tf.up(c,cfg,state,images)
                 with self.assertRaisesRegex(ValueError, 'Deploy the compatible application release first'):
-                    tf.schema_finalize(c,cfg,state,images,state)
-                tf.up(c,cfg,state,images,backup_path=state)
+                    tf.schema_finalize(c,cfg,state,images,**options)
+                tf.up(c,cfg,state,images,**options)
+                check_fence.assert_called_once()
                 self.assertFalse(any(e[:2]==('create','Job') for e in kube.events))
                 self.assertIsNone(kube.get('configmap',maintenance.NAME,ns))
                 compatible = tf.release_record(c,kube)
@@ -211,7 +249,8 @@ class RolloutContractTests(unittest.TestCase):
                 maintenance.pause(c,kube,compatible,self.schema,ack='drained')
                 final = dict(self.schema,solutions='current')
                 with patch.object(tf,'read_schema',side_effect=[self.schema,final]):
-                    tf.schema_finalize(c,cfg,state,images,state)
+                    tf.schema_finalize(c,cfg,state,images,**options)
+                self.assertEqual(verify_backup.call_count, 0 if accept_test_data_loss else 2)
                 self.assertEqual([e for e in kube.events if e[:2]==('create','Job')],[('create','Job','solutions-migration')])
                 self.assertEqual(tf.release_record(c,kube)['schemaContractsPending'],{})
                 _, record = maintenance.read(c,kube)

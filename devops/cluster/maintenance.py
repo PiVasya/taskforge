@@ -27,6 +27,10 @@ def list_items(c, kube, kind):
     return value['items']
 
 
+def is_gateway(name):
+    return name == 'local-gateway' or name.startswith('local-gateway--')
+
+
 def infrastructure(c):
     return {'redis', 'rabbitmq', 'seaweedfs', 'sql-postgres', 'sql-mysql', *(
         'energy-redis-'+hashlib.sha256(n['name'].encode()).hexdigest()[:16]
@@ -162,7 +166,7 @@ def pause(c, kube, release, schema, *, ack):
                 if kind == 'Deployment':
                     item['replicas'] = actual['spec'].get('replicas', 1)
                 paused[name] = item
-        require('local-gateway' in paused and 'solutions-api' in paused and {'redis','rabbitmq','seaweedfs'} <= set(infra),
+        require(any(is_gateway(n) for n in paused) and 'solutions-api' in paused and {'redis','rabbitmq','seaweedfs'} <= set(infra),
                 'Unexpected application/infra inventory; refuse maintenance')
         record = {'version': 1, 'clusterId': c['clusterId'], 'nonce': secrets.token_hex(16), 'phase': 'pausing',
                   'release': release, 'schema': schema, 'paused': paused, 'infra': infra}
@@ -173,7 +177,7 @@ def pause(c, kube, release, schema, *, ack):
     require(all(n['metadata'].get('labels', {}).get(SELECTOR) != record['nonce'] for n in kube.get('nodes')['items']),
             'Maintenance scheduling selector unexpectedly matches a node')
     # Close the edge first. The operator has explicitly drained in-flight work.
-    for name in sorted(record['paused'], key=lambda n: (n != 'local-gateway', n)):
+    for name in sorted(record['paused'], key=lambda n: (not is_gateway(n), n)):
         live = live_controllers(c, kube)
         require(set(live) == set(record['paused']) | set(record['infra']), 'Controller inventory changed while pausing')
         actual, item = live[name], record['paused'][name]
@@ -218,7 +222,7 @@ def resume(c, kube, release, schema):
         else:
             require(actual['spec'].get('replicas', 1) in (0, item['replicas']), 'Unexpected replica count')
     # Restore APIs/workers before the edge; no old template is ever recreated.
-    for name in sorted(record['paused'], key=lambda n: (n == 'local-gateway', n)):
+    for name in sorted(record['paused'], key=lambda n: (is_gateway(n), n)):
         actual = live_controllers(c, kube)[name]
         item = record['paused'][name]
         if item['kind'] == 'Deployment':

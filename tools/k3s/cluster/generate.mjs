@@ -38,17 +38,23 @@ export function validateClusterOptions(c,images){
  assert(c.namespace!=='taskforge-k3s-lab' && c.dbNamespace!=='taskforge-k3s-lab-db','The unified cluster must not overwrite the old lab namespaces');
  assert(dns(c.releaseId)&&c.releaseId.length<=24,'releaseId must be a DNS label up to 24 characters');
  assert(c.imagePullSecret===undefined||c.imagePullSecret===''||dns(c.imagePullSecret),'imagePullSecret must be an existing Secret DNS label');
+ if(c.gatewayVpnPort!==undefined){
+  assert(Number.isInteger(c.gatewayVpnPort)&&c.gatewayVpnPort>=1024&&c.gatewayVpnPort<=65535,'Invalid gatewayVpnPort');
+  assert(c.gatewayNodePort===undefined,'Choose VPN hostPort or external NodePort, not both');
+ }
  assert(typeof c.clusterDomain==='string' && /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+$/.test(c.clusterDomain),'Invalid clusterDomain');
  assert(Array.isArray(c.nodes)&&c.nodes.length>=1&&c.nodes.length<=100,'Expected a node inventory');
  const names=new Set();
  for(const n of c.nodes){
   assert(dns(n.name)&&!names.has(n.name),'Node names must be distinct DNS labels');names.add(n.name);
+  if(c.gatewayVpnPort!==undefined)assert(isIP(n.vpnAddress)===4 && /^(?:10\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|192\.168\.)/.test(n.vpnAddress),'VPN access needs a private IPv4 address on every node');
   assert(n.roles && ['server','fullApi','compute','database'].every(k=>typeof n.roles[k]==='boolean'),'Each node needs explicit boolean roles');
   if(n.computeReplicas!==undefined){
    assert(n.roles.compute && n.computeReplicas && !Array.isArray(n.computeReplicas),'computeReplicas requires a compute node');
    for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=1&&count<=16,'Invalid per-node compute replicas');
   }
  }
+ if(c.gatewayVpnPort!==undefined)assert(new Set(c.nodes.map(n=>n.vpnAddress)).size===c.nodes.length,'VPN IPs must be unique');
  assert(c.nodes.some(n=>n.roles.fullApi),'At least one full API node is required');
  assert(c.nodes.some(n=>n.roles.compute),'At least one compute node is required');
  assert(names.has(c.storageNode),'storageNode must exist in the inventory');
@@ -59,6 +65,7 @@ export function validateClusterOptions(c,images){
  let url;try{url=new URL(c.publicUrl);}catch{throw new Error('publicUrl must be an origin');}
  assert(!url.username&&!url.password&&!url.search&&!url.hash&&url.pathname==='/'&&
   (url.protocol==='https:' || (url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))),'publicUrl must be HTTPS (HTTP only for loopback)');
+ if(c.gatewayVpnPort!==undefined)assert(url.protocol==='http:'&&['127.0.0.1','localhost'].includes(url.hostname),'VPN HTTP access is for an isolated loopback-configured lab only');
  for(const name of ['postgres','mysql'])assert(new RegExp(`^(?:docker.io/library/)?${name}@sha256:[a-f0-9]{64}$`).test(c.sqlImages?.[name]||''),'Student SQL images must be immutable digests');
  const expected=localImageNames('all-api');
  assert(images&&typeof images==='object'&&!Array.isArray(images)&&JSON.stringify(Object.keys(images).sort())===JSON.stringify(expected),'Release image inventory must contain the complete application set');
@@ -190,6 +197,28 @@ function configuredGateway(source, publicUrl){
   .replaceAll('proxy_set_header X-Forwarded-Proto $scheme;',`proxy_set_header X-Forwarded-Proto ${https?'https':'http'};`);
 }
 
+// HostPort is bound to the exact VPN address on each physical node, not to
+// a public interface or a cluster-wide Service. Keep the existing gateway
+// routing/security template and give each edge its own fixed browser origin.
+export function vpnGateway(source, node, port){
+ const authority=`${node.vpnAddress}:${port}`;
+ const guard=`map $http_host $tf_vpn_host {
+  default 0;
+  "${authority}" 1;
+}
+map "$tf_vpn_host:$uri" $tf_vpn_reject {
+  default 1;
+  "~^1:" 0;
+  "0:/health/gateway" 0;
+}
+`;
+ return guard+configuredGateway(source,`http://${authority}`)
+  .replace('server {',`server {
+  if ($tf_vpn_reject) { return 403; }
+  add_header X-TaskForge-Gateway-Node "${node.name}" always;`)
+  .replace('TFDBG GATEWAY request_id=', `TFDBG GATEWAY gateway_node=${node.name} request_id=`);
+}
+
 export function buildClusterManifests(config,imageMap){
  validateClusterOptions(config,imageMap);
  // The same builder supplies split RSA secrets, deny-egress student runtimes,
@@ -225,16 +254,44 @@ export function buildClusterManifests(config,imageMap){
   if(service.kind==='Service' && service.spec.clusterIP!=='None' &&
     (apiNames.has(service.metadata.name) || computeNames.has(service.metadata.name) ||
      ['front','local-gateway'].includes(service.metadata.name)))
-   service.spec.trafficDistribution='PreferSameNode';
+   {
+    service.spec.trafficDistribution='PreferSameNode';
+    // Explicit Cluster policy enables native same-node hints with failover.
+    // Energy Services are created separately with hard Local and no fallback.
+    service.spec.internalTrafficPolicy='Cluster';
+   }
  }
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
  addNodeEnergy(files,config);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
- const site=configuredGateway(rebase(renderGatewayConfig(minecraftEnabled,true),config),config.publicUrl);
+ const rawSite=rebase(renderGatewayConfig(minecraftEnabled,true),config);
+ const site=configuredGateway(rawSite,config.publicUrl);
  gatewayConfig.data['site.conf']=site;
  gateway.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256']=createHash('sha256').update(site).digest('hex');
- // Explicit ingress is opt-in. The default is reachable by port-forward only.
+ if(config.gatewayVpnPort!==undefined){
+  // Distinct ConfigMaps leave existing gateways valid until the new ones are
+  // ready. Each new controller has its own node pin and selector.
+  files.web=files.web.filter(o=>o!==gateway&&o!==gatewayConfig);
+  for(const node of config.nodes.filter(n=>n.roles.fullApi)){
+   const edge=clone(gateway),cm=clone(gatewayConfig);
+   edge.metadata.name=workloadName('local-gateway',node.name);
+   edge.metadata.labels={...(edge.metadata.labels||{}),[owner]:node.name,'taskforge.io/component':'local-gateway'};
+   edge.spec.selector.matchLabels[owner]=node.name;
+   edge.spec.template.metadata.labels[owner]=node.name;
+   pin(podOf(edge),node.name);
+   const port=podOf(edge).containers[0].ports.find(p=>p.name==='http');
+   port.hostIP=node.vpnAddress;port.hostPort=config.gatewayVpnPort;
+   cm.metadata.name=workloadName('local-gateway-config',node.name);
+   cm.data['site.conf']=vpnGateway(rawSite,node,config.gatewayVpnPort);
+   podOf(edge).volumes.find(v=>v.name==='gateway-config').configMap.name=cm.metadata.name;
+   edge.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256']=createHash('sha256').update(cm.data['site.conf']).digest('hex');
+   files.web.push(cm,edge);
+  }
+  files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'gateway-vpn-ingress',namespace:config.namespace},
+   spec:{podSelector:{matchLabels:{app:'local-gateway'}},policyTypes:['Ingress'],ingress:[{from:config.nodes.map(n=>({ipBlock:{cidr:n.vpnAddress+'/32'}})),ports:[{protocol:'TCP',port:8080}]}]}});
+ }
+ // Explicit public ingress is opt-in. The default is reachable by port-forward only.
  // If enabled, NodePort sends users only to the local full-API node's gateway.
  if(config.gatewayNodePort!==undefined){
   assert(Number.isInteger(config.gatewayNodePort)&&config.gatewayNodePort>=30000&&config.gatewayNodePort<=32767,'Invalid gatewayNodePort');
