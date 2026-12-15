@@ -189,6 +189,110 @@ function nodeLocalCache(files,c){
  }
 }
 
+
+// Independent complete object stores. The original controller and claim keep
+// their names: the existing data is not moved, deleted, or replaced.
+export const fileStoreLabel='taskforge.io/file-store';
+export const fileControlLabel='taskforge.io/file-control';
+export const fileStoreName=(c,node)=>node===c.storageNode?'seaweedfs':`seaweedfs-${createHash('sha256').update(node).digest('hex').slice(0,16)}`;
+export const filePeerName=node=>`seaweedfs-peer-${createHash('sha256').update(node).digest('hex').slice(0,16)}`;
+export const fileSyncName=(a,b)=>`seaweedfs-sync-${createHash('sha256').update([a,b].sort().join('\n')).digest('hex').slice(0,16)}`;
+export const fileNodes=c=>c.nodes.filter(n=>n.roles.fullApi||n.name===c.storageNode).map(n=>n.name).sort();
+export function fileSyncArgs(a,b,bucket){
+ return ['-logtostderr=true','filer.sync',`-a=${a}:8888.18888`,`-b=${b}:8888.18888`,
+  `-a.path=/buckets/${bucket}`,`-b.path=/buckets/${bucket}`,'-a.filerProxy','-b.filerProxy',
+  '-a.replication=000','-b.replication=000','-concurrency=1','-chunkConcurrency=2','-metricsPort=9327'];
+}
+// Native filer.sync logs can contain object names and even metadata payloads.
+// Retain progress/error categories, but never send those payloads to Pod logs.
+// A FIFO avoids losing the native process exit status in a shell pipeline.
+export const fileSyncCommand=`set -eu
+fifo=/tmp/taskforge-sync-log
+rm -f "$fifo"
+mkfifo "$fifo"
+awk '
+ /start sync / { print "TFSTORE sync_subscription"; fflush(); next }
+ /setOffset from timestamp/ { print "TFSTORE sync_bootstrap_offset"; fflush(); next }
+ /(^E[0-9]|^F[0-9]|sync from .*:|error)/ { if (++errors == 1 || errors % 100 == 0) { print "TFSTORE sync_errors=" errors; fflush() } }
+' < "$fifo" &
+logger=$!
+weed "$@" > "$fifo" 2>&1 &
+worker=$!
+trap 'kill -TERM "$worker" 2>/dev/null || true; wait "$worker" || true; wait "$logger" || true; exit 0' TERM INT
+echo "TFSTORE sync_started"
+rc=0
+wait "$worker" || rc=$?
+wait "$logger" || true
+echo "TFSTORE sync_exit=$rc"
+exit "$rc"`;
+function nodeLocalFiles(files,c){
+ const ns=c.namespace, nodes=fileNodes(c);
+ const base=files.infra.find(o=>o.kind==='Deployment'&&o.metadata.name==='seaweedfs');
+ const claim=files.infra.find(o=>o.kind==='PersistentVolumeClaim'&&o.metadata.name==='seaweedfs-data');
+ const client=files.infra.find(o=>o.kind==='Service'&&o.metadata.name==='seaweedfs');
+ const cfg=files.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config');
+ const bucket=cfg.data.S3__Bucket;
+ assert(base&&claim&&client&&bucket,'Expected original object store inventory');
+ const original=clone(base);
+ const scope={matchLabels:{[fileStoreLabel]:'true'}};
+ const control=value=>({matchLabels:{[fileControlLabel]:value}});
+ const tcp=(...ports)=>ports.map(port=>({protocol:'TCP',port}));
+ const dnsEgress={to:[{namespaceSelector:{matchLabels:{'kubernetes.io/metadata.name':'kube-system'}}}],ports:[{protocol:'UDP',port:53},{protocol:'TCP',port:53}]};
+ for(const n of nodes){
+  const name=fileStoreName(c,n), store=n===c.storageNode?base:clone(original);
+  if(store!==base){
+   store.metadata.name=name;store.spec.selector.matchLabels={app:name};
+   store.spec.template.metadata.labels={app:name};
+   podOf(store).volumes[0].persistentVolumeClaim.claimName=name+'-data';
+   const pvc=clone(claim);pvc.metadata.name=name+'-data';files.infra.push(pvc,store);
+  }
+  store.metadata.labels={...(store.metadata.labels||{}),[owner]:n,[fileStoreLabel]:'true'};
+  Object.assign(store.spec.template.metadata.labels,{[owner]:n,[fileStoreLabel]:'true'});
+  pin(podOf(store),n);
+  const container=podOf(store).containers[0];
+  container.name='seaweedfs';
+  container.args.push('-filer.port=8888','-filer.port.grpc=18888','-s3.port=8333','-master.telemetry=false');
+  container.ports.push({name:'filer-http',containerPort:8888},{name:'filer-grpc',containerPort:18888});
+  files.infra.push({apiVersion:'v1',kind:'Service',metadata:{name:filePeerName(n),namespace:ns,labels:{[fileStoreLabel]:'true',[owner]:n}},
+   spec:{type:'ClusterIP',selector:{[fileStoreLabel]:'true',[owner]:n},ports:[{name:'s3',port:8333,targetPort:8333},{name:'filer-http',port:8888,targetPort:8888},{name:'filer-grpc',port:18888,targetPort:18888}]}});
+ }
+ // This is the ordinary application entry point. Peer endpoints are explicit
+ // and are used only for replication, verification and read-on-miss.
+ client.spec.selector=scope.matchLabels;
+ client.spec.internalTrafficPolicy='Local';
+ delete client.spec.trafficDistribution;
+ cfg.data.S3__NodeLocal='true';
+ nodes.forEach((n,i)=>{
+  cfg.data[`S3__ReplicaEndpoints__${i}__Site`]=n;
+  cfg.data[`S3__ReplicaEndpoints__${i}__Url`]=`http://${filePeerName(n)}.${ns}.svc.${c.clusterDomain}:8333`;
+ });
+ for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){
+  const a=nodes[i],b=nodes[j],name=fileSyncName(a,b);
+  const pod={automountServiceAccountToken:false,terminationGracePeriodSeconds:60,
+   containers:[{name:'sync',image:podOf(base).containers[0].image,
+    command:['/bin/sh','-ec'],args:[fileSyncCommand,'sync',...fileSyncArgs(`${filePeerName(a)}.${ns}.svc.${c.clusterDomain}`,`${filePeerName(b)}.${ns}.svc.${c.clusterDomain}`,bucket)],
+    ports:[{name:'metrics',containerPort:9327}],resources:{requests:{cpu:'25m',memory:'32Mi'},limits:{memory:'256Mi'}},
+    securityContext:{runAsNonRoot:true,runAsUser:65534,runAsGroup:65534,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:['ALL']},seccompProfile:{type:'RuntimeDefault'}},
+    volumeMounts:[{name:'tmp',mountPath:'/tmp'}]}],volumes:[{name:'tmp',emptyDir:{sizeLimit:'32Mi'}}]};
+  pin(pod,a);
+  files.infra.push({apiVersion:'apps/v1',kind:'Deployment',metadata:{name,namespace:ns,labels:{[fileControlLabel]:'sync'}},
+   spec:{replicas:1,strategy:{type:'Recreate'},selector:{matchLabels:{app:name}},template:{metadata:{labels:{app:name,[fileControlLabel]:'sync'}},spec:pod}}});
+ }
+ // Broad application rules must never grant access to native, unauthenticated
+ // filer or volume protocols. Only dedicated replication Pods can use filer.
+ const trusted=clone(files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='seaweedfs-s3-only').spec.ingress[0].from[0].podSelector);
+ for(const name of ['lab-same-namespace-ingress','sandbox-no-external-egress']){
+  const p=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name===name);
+  p.spec.podSelector.matchExpressions.push({key:fileStoreLabel,operator:'DoesNotExist'},{key:fileControlLabel,operator:'DoesNotExist'});
+ }
+ const policy=(name,selector,spec)=>({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name,namespace:ns,labels:{[fileControlLabel]:'policy'}},spec:{podSelector:selector,policyTypes:['Ingress','Egress'],...spec}});
+ files.infra.push(
+  policy('file-store-isolation',scope,{ingress:[{from:[{podSelector:trusted},{podSelector:control('audit')}],ports:tcp(8333)},
+   {from:[{podSelector:control('sync')}],ports:tcp(8888,18888)}],egress:[dnsEgress]}),
+  policy('file-sync-isolation',control('sync'),{ingress:[],egress:[{to:[{podSelector:scope}],ports:tcp(8888,18888)},dnsEgress]}),
+  policy('file-audit-isolation',control('audit'),{ingress:[],egress:[{to:[{podSelector:scope}],ports:tcp(8333)},dnsEgress]}));
+}
+
 function nodeAgent(objects,c){
  const oldAgent=objects.apps.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='taskforge-node-agent');
  assert(oldAgent,'Shared runtime templates must contain the node agent');
@@ -310,6 +414,7 @@ export function buildClusterManifests(config,imageMap){
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
  addNodeEnergy(files,config);
  nodeLocalCache(files,config);
+ nodeLocalFiles(files,config);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
  const rawSite=rebase(renderGatewayConfig(minecraftEnabled,true),config);
@@ -397,7 +502,7 @@ export function writeClusterFiles(config,imageMap,outdir){
  const inventory={schemaVersion:1,profile:files.profile,clusterName:config.clusterName,namespace:config.namespace,dbNamespace:config.dbNamespace,
   releaseId:config.releaseId,databases:files.dbNames,images:[...new Set(all.flatMap(o=>podOf(o)?[...podOf(o).containers,...(podOf(o).initContainers||[])].map(c=>c.image):[]))].sort(),
   resources:all.map(o=>({kind:o.kind,name:o.metadata.name,namespace:o.metadata.namespace||null})),
-  limitations:['RabbitMQ and SeaweedFS each have one persistent member pinned to storageNode. They are not highly available.', 'Energy, sessions and caches are independent and strictly node-local. Site-bound credentials are not transferable; a missed revocation lasts until access expiry. Global recovery and execution coordination use service databases; ephemeral notifications use RabbitMQ.'],
+  limitations:['RabbitMQ is a single persistent member on storageNode and is not highly available. File stores are independent, persistent, and asynchronously replicate; initial transfer is gated and long outages require verification.', 'Energy, sessions and caches are independent and strictly node-local. Site-bound credentials are not transferable; a missed revocation lasts until access expiry. Global recovery and execution coordination use service databases; ephemeral notifications use RabbitMQ.'],
   nodes:config.nodes.map(n=>({name:n.name,roles:n.roles}))};
  fs.writeFileSync(path.join(outdir,'inventory.json'),JSON.stringify(inventory,null,2)+'\n');
  return files;

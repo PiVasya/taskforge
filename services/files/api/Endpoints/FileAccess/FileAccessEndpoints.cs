@@ -5,6 +5,7 @@ using System.Security.Claims;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Files.Api.Data;
 using TaskForge.Files.Api.Domain;
+using TaskForge.Files.Api.Services.Image;
 
 using TaskForge.Files.Api.Contracts;
 using static TaskForge.Files.Api.Services.Access.FilesApiAccessService;
@@ -44,11 +45,11 @@ internal static partial class FilesApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(ToDto));
         });
 
-        app.MapGet("/api/files/{**key}", async (string key, HttpContext http, IAmazonS3 s3, IConfiguration cfg, CancellationToken ct) => await Download(key, http, s3, cfg, publicRoute: true, internalRoute: false, ct));
+        app.MapGet("/api/files/{**key}", async (string key, HttpContext http, S3ReplicaReader reader, IConfiguration cfg, CancellationToken ct) => await Download(key, http, reader, cfg, publicRoute: true, internalRoute: false, ct));
 
-        app.MapGet("/api/internal/files/{**key}", async (string key, HttpContext http, IAmazonS3 s3, IConfiguration cfg, CancellationToken ct) => await Download(key, http, s3, cfg, publicRoute: false, internalRoute: true, ct));
+        app.MapGet("/api/internal/files/{**key}", async (string key, HttpContext http, S3ReplicaReader reader, IConfiguration cfg, CancellationToken ct) => await Download(key, http, reader, cfg, publicRoute: false, internalRoute: true, ct));
 
-        app.MapGet("/api/private-files/{**key}", async (string key, HttpContext http, IAmazonS3 s3, IConfiguration cfg, CancellationToken ct) => await Download(key, http, s3, cfg, publicRoute: false, internalRoute: false, ct));
+        app.MapGet("/api/private-files/{**key}", async (string key, HttpContext http, S3ReplicaReader reader, IConfiguration cfg, CancellationToken ct) => await Download(key, http, reader, cfg, publicRoute: false, internalRoute: false, ct));
 
         return app;
     }

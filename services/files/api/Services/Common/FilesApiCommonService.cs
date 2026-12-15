@@ -16,21 +16,13 @@ namespace TaskForge.Files.Api.Services.Common;
 
 internal static class FilesApiCommonService
 {
-    internal static async Task<(bool Ok, string Code, string Stage, string Message, string? Detail)> TryEnsureBucket(IAmazonS3 s3, IConfiguration cfg, bool createIfMissing, CancellationToken ct)
+    internal static async Task<(bool Ok, string Code, string Stage, string Message, string? Detail)> TryCheckBucket(IAmazonS3 s3, IConfiguration cfg, CancellationToken ct)
     {
         var bucket = Bucket(cfg);
         if (string.IsNullOrWhiteSpace(bucket)) return (false, "S3_BUCKET_NOT_CONFIGURED", "storage.configuration", "Не настроен S3__Bucket для файлового сервиса.", null);
         try
         {
-            if (createIfMissing)
-            {
-                try { await s3.PutBucketAsync(new PutBucketRequest { BucketName = bucket }, ct); }
-                catch (AmazonS3Exception ex) when (ex.ErrorCode is "BucketAlreadyOwnedByYou" or "BucketAlreadyExists" || ex.StatusCode == System.Net.HttpStatusCode.Conflict) { }
-            }
-            else
-            {
-                await s3.ListObjectsV2Async(new ListObjectsV2Request { BucketName = bucket, MaxKeys = 1 }, ct);
-            }
+            await s3.ListObjectsV2Async(new ListObjectsV2Request { BucketName = bucket, MaxKeys = 1 }, ct);
             return (true, "OK", "storage.bucket", "OK", null);
         }
         catch (AmazonS3Exception ex)

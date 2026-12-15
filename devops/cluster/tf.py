@@ -32,6 +32,7 @@ sys.path.insert(0, str(DATABASE.parent.parent))
 from schema_transition import CONTRACTS, CATALOG, catalog, validate_contract_source
 from ysql_security import SERVICES
 import maintenance
+import storage
 STAGES = ('01-infra.json.yaml', '02-migrations.json.yaml', '03-apis.json.yaml', '04-web.json.yaml')
 
 
@@ -521,7 +522,12 @@ def check_object_owner(c, kube, value):
 
 
 def apply_stage(c, kube, path, *, maintenance_record=None):
-    values = resources(path)
+    apply_values(c, kube, resources(path), maintenance_record=maintenance_record)
+
+
+def apply_values(c, kube, values, *, maintenance_record=None):
+    if not values:
+        return
     for value in values:
         check_object_owner(c, kube, value)
     kube.apply({'apiVersion': 'v1', 'kind': 'List', 'items': values})
@@ -650,7 +656,7 @@ def require_same_backup(record, identity):
             'Retry must use the same backup policy and verified backup (if required)')
 
 
-def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data_loss=False, retire_shared_redis=False):
+def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data_loss=False, retire_shared_redis=False, replicate_files=False):
     for name in ('kubectl', 'helm', 'node', 'openssl'):
         require(shutil.which(name), 'Missing operator tool: ' + name)
     images = image_map(images_path)
@@ -668,6 +674,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         marker, maintenance_record = (maintenance.read(c, kube) if kube.get('namespace', c['namespace']) else (None, None))
         if kube.get('namespace', c['namespace']):
             no_active_jobs(c, kube)
+        infra_values = resources(directory / STAGES[0])
+        replication = storage.preflight(c, kube, infra_values, prior, maintenance_record, replicate_files)
         local_cache = any(v['kind']=='Service' and v['metadata']['name']=='node-cache-redis' for v in resources(directory/STAGES[0]))
         legacy_redis = retired_redis(c, kube) if local_cache and prior else []
         if local_cache:
@@ -721,9 +729,11 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
             if phase == 'updating':
                 require_same_backup(maintenance_record, identity)
                 require(bool(maintenance_record.get('retireSharedRedis')) == retire_shared_redis, 'Retry must preserve the Redis cutover decision')
+                require(bool(maintenance_record.get('replicateFiles')) == replicate_files, 'Retry must preserve the file replication cutover decision')
             else:
                 maintenance_record.update(phase='updating', targetRelease=release_id(images), **identity)
                 if retire_shared_redis: maintenance_record['retireSharedRedis'] = True
+                if replicate_files: maintenance_record['replicateFiles'] = True
                 maintenance.write(c, kube, maintenance_record, marker)
         guard(c, state, kube, initialize=True)
         reconcile_labels(c, kube)
@@ -733,7 +743,10 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         actual = read_schema(c, config_path)
         require(before is None or actual == before, 'Database schema changed during release preparation')
         selected, pending = schema_plan(c, kube, directory, actual, existing_release=prior)
-        apply_stage(c, kube, directory / STAGES[0])
+        if replication:
+            apply_stage(c, kube, directory / STAGES[0])
+        else:
+            storage.bootstrap(c, kube, infra_values, lambda values: apply_values(c, kube, values))
         if selected:
             migrate(c, kube, directory / STAGES[1], selected=selected)
         if pending:
@@ -871,7 +884,7 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
     # A misplaced config, kubeconfig, lock, credential file or rendered Secret
     # must not enter a published deploy bundle, even from a dirty source tree.
     paths = ['devops/cluster/' + name for name in
-             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py')]
+             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py', 'storage.py')]
     paths += ['tools/k3s/manifest.mjs', 'tools/k3s/local/generate.mjs', 'tools/k3s/cluster/generate.mjs',
              'infrastructure/sql/postgres-init/10-sandbox-guard.sh', 'infrastructure/sql/mysql-init/10-sandbox-guard.sh',
              'infrastructure/k8s/taskforge-yugabyte/local/rabbitmq-volume-guard.sh',
@@ -1115,6 +1128,7 @@ def main(argv=None):
     commands.add_parser('release', help='resolve compatible CI images in a source checkout')
     start = commands.add_parser('up', help='deploy to the already enrolled one-cluster target')
     start.add_argument('--retire-shared-redis', action='store_true', help='explicitly discard old Redis sessions/tickets and retire the shared cache after verified rollout')
+    start.add_argument('--replicate-files', action='store_true', help='explicitly seed and verify per-node file replicas before switching the existing shared S3 Service; requires drained maintenance')
     start.add_argument('--serve', action='store_true', help='after rollout, list configured VPN sites or open the legacy loopback lab site')
     start_backup = start.add_mutually_exclusive_group()
     start_backup.add_argument('--backup', type=Path, help='verified backup for the active drained maintenance window')
@@ -1126,6 +1140,8 @@ def main(argv=None):
     trace = commands.add_parser('trace', help='show actual gateway and API node hops from a request trace')
     trace.add_argument('trace_id')
     trace.add_argument('--since', default='10m')
+    commands.add_parser('files-status', help='inspect persistent file stores, local endpoints and sync workers')
+    commands.add_parser('files-check', help='explicit full S3 object/byte comparison; no object writes or deletes')
     commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
     commands.add_parser('schema-status', help='read actual EF history and schema compatibility without changing the cluster')
     maintain = commands.add_parser('maintenance', help='explicitly pause or resume owned application writers')
@@ -1156,7 +1172,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.config = args.config.expanduser().resolve()
     state = args.config.parent
-    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'vpn-access'):
+    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'vpn-access', 'files-check'):
         require(not state.is_relative_to(ROOT), 'Keep the active configuration and credentials outside the source/deploy repository')
     require(not state.is_symlink(), 'Refusing a symlinked state directory')
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1188,7 +1204,8 @@ def main(argv=None):
             print(f"Namespaces: {c['namespace']} / {c['dbNamespace']}")
             for node in c['nodes']:
                 print(node['name'] + ' ' + node['vpnAddress'] + ' ' + ','.join(k for k, v in node['roles'].items() if v))
-            print('Persistent RabbitMQ/SeaweedFS node: ' + c['storageNode'])
+            print('Persistent RabbitMQ and original file volume node: ' + c['storageNode'])
+            print('Independent replicated file stores: ' + ', '.join(storage.nodes(c)))
             print('Existing independent clusters are not merged or uninstalled by these commands.')
             print('Geographically separated embedded-etcd servers need a separate latency/failure assessment; K3s recommends servers in one location.')
         elif args.command == 'render':
@@ -1219,7 +1236,7 @@ def main(argv=None):
                 guard(prior, state, Kube(prior), allow_unbound=True)
             install(c, state, args.node)
         elif args.command == 'up':
-            up(c, args.config, state, images, backup_path=args.backup, accept_test_data_loss=args.accept_test_data_loss, retire_shared_redis=args.retire_shared_redis)
+            up(c, args.config, state, images, backup_path=args.backup, accept_test_data_loss=args.accept_test_data_loss, retire_shared_redis=args.retire_shared_redis, replicate_files=args.replicate_files)
         elif args.command == 'maintenance':
             kube = Kube(c)
             guard(c, state, kube, initialize=False)
@@ -1246,6 +1263,17 @@ def main(argv=None):
         elif args.command == 'schema-status':
             guard(c, state, Kube(c), initialize=False)
             print(json.dumps(read_schema(c, args.config), indent=2))
+        elif args.command in ('files-status', 'files-check'):
+            kube = Kube(c)
+            guard(c, state, kube, initialize=False)
+            cfg = kube.get('configmap', 'taskforge-app-config', c['namespace'])
+            require(cfg and owned(c, cfg), 'Application configuration missing or foreign')
+            bucket = cfg['data']['S3__Bucket']
+            storage.status(c, kube, bucket)
+            if args.command == 'files-check':
+                require(not kube.get('configmap', maintenance.NAME, c['namespace']), 'Finish the existing maintenance operation before an independent file check')
+                no_active_jobs(c, kube)
+                storage.audit(c, kube, bucket, 'check')
         elif args.command == 'status':
             kube = Kube(c)
             guard(c, state, kube, initialize=False, allow_unbound=True)

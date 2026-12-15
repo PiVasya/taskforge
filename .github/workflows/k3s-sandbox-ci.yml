@@ -134,7 +134,7 @@ jobs:
     needs: changes
     if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v6
@@ -179,6 +179,8 @@ jobs:
           python3 -m unittest discover -s tools/minecraft-mob-renderer -p 'test_*.py' -v
       - name: Real isolated SeaweedFS S3 integration test
         run: bash scripts/ci/seaweedfs-smoke.sh
+      - name: Verify native three-store replication and catch-up
+        run: bash scripts/ci/seaweedfs-replication-smoke.sh
       - name: Publish validation report
         if: success()
         shell: bash

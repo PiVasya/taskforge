@@ -70,6 +70,8 @@ builder.Services.AddSingleton<IAmazonS3>(sp =>
     });
 });
 
+builder.Services.AddSingleton<TaskForge.Files.Api.Services.Image.S3ReplicaReader>();
+
 var app = builder.Build();
 
 // Explicit, opt-in protection for the new K3s environment: never silently send

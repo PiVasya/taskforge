@@ -10,6 +10,7 @@ import secrets
 import time
 
 from config import CLUSTER_LABEL, require
+from storage import infrastructure as file_infrastructure
 
 NAME = 'taskforge-maintenance'
 SELECTOR = 'taskforge.io/maintenance-lock'
@@ -32,7 +33,7 @@ def is_gateway(name):
 
 
 def infrastructure(c):
-    return {'redis', 'rabbitmq', 'seaweedfs', 'sql-postgres', 'sql-mysql', *('cache-redis-'+hashlib.sha256(n['name'].encode()).hexdigest()[:16] for n in c['nodes'] if n['roles']['fullApi'] or n['roles']['compute'] or n['name']==c['storageNode']), *(
+    return {'redis', 'rabbitmq', 'sql-postgres', 'sql-mysql', *file_infrastructure(c), *('cache-redis-'+hashlib.sha256(n['name'].encode()).hexdigest()[:16] for n in c['nodes'] if n['roles']['fullApi'] or n['roles']['compute'] or n['name']==c['storageNode']), *(
         'energy-redis-'+hashlib.sha256(n['name'].encode()).hexdigest()[:16]
         for n in c['nodes'] if n['roles']['fullApi'])}
 

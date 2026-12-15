@@ -135,7 +135,7 @@ class K3sImageImpactTests(unittest.TestCase):
             with self.subTest(path=path):
                 rows = dotnet_rows(path)
                 self.assertEqual(len(rows), 16)
-                self.assertEqual(len([row for row in rows if row['test_project']]), 9)
+                self.assertEqual(len([row for row in rows if row['test_project']]), 10)
                 self.assertIn('observability-api', {row['service'] for row in rows})
                 self.assertIn('execution-worker', {row['service'] for row in rows})
                 self.assertEqual(affected(path), set())

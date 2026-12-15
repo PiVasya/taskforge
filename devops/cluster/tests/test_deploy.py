@@ -65,10 +65,13 @@ class RolloutKube(MemoryKube):
                               if k in ('deployment', 'daemonset') and ns == namespace]}
         if kind == 'jobs':
             return {'items': [copy.deepcopy(v) for (k, n, ns), v in self.objects.items() if k == 'job' and ns == namespace]}
-        return super().get(kind.lower(), name, namespace)
+        return super().get('persistentvolumeclaim' if kind.lower()=='pvc' else kind.lower(), name, namespace)
 
     def remember(self, value):
         stored = copy.deepcopy(value)
+        if stored['kind'] == 'PersistentVolumeClaim':
+            stored['status'] = {'phase': 'Bound'}
+            stored['metadata']['uid'] = 'uid-' + stored['metadata']['name']
         if stored['kind'] == 'DaemonSet':
             stored['status'] = {'desiredNumberScheduled': 1}
         self.objects[(stored['kind'].lower(), stored['metadata']['name'], stored['metadata'].get('namespace'))] = stored
@@ -84,6 +87,8 @@ class RolloutKube(MemoryKube):
             self.events.append(('apply', item['kind'], item['metadata']['name']))
 
     def run(self, *args, **kwargs):
+        if 'exec' in args and args[-2:] == ('date', '+%s'):
+            return '1797336000'
         if 'wait' in args:
             name = next(arg.split('/', 1)[1] for arg in args if arg.startswith('job/'))
             self.objects[('job', name, self.c['namespace'])]['status'] = {'succeeded': 1, 'conditions': [{'type': 'Complete', 'status': 'True'}]}
@@ -616,7 +621,7 @@ class DeployTests(unittest.TestCase):
                 return real_run(args, **kw)
             with patch.object(tf, 'Kube', return_value=kube), patch.object(tf.subprocess, 'run', side_effect=execute), \
                     patch.object(tf.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name), \
-                    patch('schema_transition.validate_redis_migrations'):
+                    patch('schema_transition.validate_redis_migrations'), patch.object(tf.storage, 'audit'):
                 if database_failure:
                     with self.assertRaisesRegex(ValueError, 'Database verification'):
                         tf.up(c, cfg, state, images)

@@ -50,9 +50,6 @@ internal static class FilesApiImageService
             return Problem(403, "PRIVATE_FILE_FOLDER_FORBIDDEN", "request.authorization", "Загрузка в приватные judge/storage префиксы доступна только редактору или внутреннему сервису.", folder);
         var key = MakeKey(folder, validation.Extension ?? ".bin");
 
-        var ensure = await TryEnsureBucket(s3, cfg, createIfMissing: true, ct);
-        if (!ensure.Ok) return Problem(503, ensure.Code, ensure.Stage, ensure.Message, ensure.Detail);
-
         try
         {
             await using var input = file.OpenReadStream();
@@ -64,7 +61,7 @@ internal static class FilesApiImageService
                 ContentType = validation.ContentType ?? "application/octet-stream",
                 AutoCloseStream = false
             }, ct);
-            log.LogInformation("Uploaded {Key} to S3 bucket {Bucket}: {Size} bytes", key, bucket, file.Length);
+            log.LogInformation("TFSTORE upload outcome=ok bytes={Size}", file.Length);
         }
         catch (AmazonS3Exception ex)
         {
@@ -139,34 +136,34 @@ internal static class FilesApiImageService
             : null;
     }
 
-    internal static async Task<IResult> Download(string key, HttpContext http, IAmazonS3 s3, IConfiguration cfg, bool publicRoute, bool internalRoute, CancellationToken ct)
+    internal static async Task<IResult> Download(string key, HttpContext http, S3ReplicaReader reader, IConfiguration cfg, bool publicRoute, bool internalRoute, CancellationToken ct)
     {
         var decoded = NormalizeKey(Uri.UnescapeDataString(key ?? string.Empty));
         if (string.IsNullOrWhiteSpace(decoded)) return Problem(400, "FILE_KEY_REQUIRED", "request.validation", "Не указан ключ файла.");
         if (publicRoute && !IsPublicFileKey(decoded)) return Problem(404, "FILE_NOT_FOUND", "storage.public_policy", "Файл не найден или не является публичным.");
         if (!publicRoute && !internalRoute && !CanReadPrivateKey(http, decoded)) return Problem(403, "PRIVATE_FILE_FORBIDDEN", "request.authorization", "У вас нет доступа к этому файлу.");
-        var ensure = await TryEnsureBucket(s3, cfg, createIfMissing: true, ct);
-        if (!ensure.Ok) return Problem(503, ensure.Code, ensure.Stage, ensure.Message, ensure.Detail);
         try
         {
-            var resp = await s3.GetObjectAsync(new GetObjectRequest { BucketName = Bucket(cfg), Key = decoded }, ct);
+            var resp = await reader.ReadAsync(Bucket(cfg), decoded, ct);
+            http.Response.RegisterForDispose(resp);
             var fileName = Path.GetFileName(decoded);
             http.Response.Headers.CacheControl = publicRoute
                 ? "public,max-age=31536000,immutable"
                 : "private,max-age=0,no-store";
             return Microsoft.AspNetCore.Http.Results.File(resp.ResponseStream, string.IsNullOrWhiteSpace(resp.Headers.ContentType) ? "application/octet-stream" : resp.Headers.ContentType, fileName, enableRangeProcessing: true);
         }
-        catch (AmazonS3Exception ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        catch (AmazonS3Exception ex) when (S3ReplicaReader.IsMissing(ex))
         {
-            return Problem(404, "FILE_NOT_FOUND", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Файл не найден в S3. Возможно, объект был удалён или ссылка устарела.", decoded);
+            return Problem(404, "FILE_NOT_FOUND", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Файл не найден в S3. Возможно, объект был удалён или ссылка устарела.");
         }
-        catch (AmazonS3Exception ex)
+        catch (AmazonS3Exception)
         {
-            return Problem(503, "S3_GET_OBJECT_FAILED", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Не удалось получить файл из S3. Проверьте bucket, права доступа и состояние S3.", ex.Message);
+            return Problem(503, "S3_GET_OBJECT_FAILED", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Не удалось получить файл из S3. Проверьте bucket, права доступа и состояние S3.");
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception)
         {
-            return Problem(503, "FILE_DOWNLOAD_FAILED", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Не удалось скачать файл из хранилища.", ex.Message);
+            return Problem(503, "FILE_DOWNLOAD_FAILED", publicRoute ? "storage.get_public_object" : "storage.get_private_object", "Не удалось скачать файл из хранилища.");
         }
     }
 

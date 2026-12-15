@@ -204,6 +204,14 @@ class RolloutContractTests(unittest.TestCase):
                            'annotations':{config.CLUSTER_LABEL:c['clusterId']}},'data':data})
         configmap('taskforge-yugabyte-state',c['dbNamespace'],{'phase':'ready','universeUuid':'fixture'})
         configmap('taskforge-release',ns,{'release.json':json.dumps(self.release)})
+        # This fixture starts after file storage cutover; schema rollout is independent.
+        file_config = {'kind':'ConfigMap','metadata':{'name':'taskforge-app-config','namespace':ns},
+                       'data':{'S3__Bucket':'taskforge-v2-files'}}
+        for n in tf.storage.nodes(c):
+            kube.remember({'kind':'PersistentVolumeClaim','metadata':{'name':tf.storage.store_name(c,n)+'-data',
+                          'namespace':ns,'annotations':{config.CLUSTER_LABEL:c['clusterId']}}})
+        configmap(tf.storage.MARKER,ns,{'layout.json':json.dumps({'version':1,'bucket':'taskforge-v2-files',
+                     'stores':tf.storage.pvc_ids(c,kube)})})
         desired = copy.deepcopy(maintenance.live_controllers(c,kube))
         for name, value in desired.items():
             if name not in maintenance.infrastructure(c):
@@ -213,7 +221,7 @@ class RolloutContractTests(unittest.TestCase):
                          'labels':{'app':service+'-api'},'annotations':{config.CLUSTER_LABEL:c['clusterId']}}}
                 for service in tf.SERVICES if service != 'minecraft']
         def render(_, __, folder):
-            stages = ([v for name,v in desired.items() if name in maintenance.infrastructure(c)], jobs,
+            stages = ([file_config]+[v for name,v in desired.items() if name in maintenance.infrastructure(c)], jobs,
                       [v for name,v in desired.items() if name not in maintenance.infrastructure(c) and name != 'local-gateway'],
                       [desired['local-gateway']])
             for name, rows in zip(tf.STAGES,stages):

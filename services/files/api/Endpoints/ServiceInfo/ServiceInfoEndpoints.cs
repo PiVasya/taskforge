@@ -24,7 +24,7 @@ internal static partial class FilesApiEndpoints
         app.MapGet("/health/ready", async (FilesDbContext db, IAmazonS3 s3, IConfiguration cfg) =>
         {
             if (!await db.Database.CanConnectAsync()) return Microsoft.AspNetCore.Http.Results.Json(new { status = 503, service = "taskforge-files-api", stage = "database.connect", code = "DB_NOT_READY", message = "files-api не может подключиться к PostgreSQL." }, statusCode: 503);
-            var bucketCheck = await TryEnsureBucket(s3, cfg, createIfMissing: true, default);
+            var bucketCheck = await TryCheckBucket(s3, cfg, default);
             return bucketCheck.Ok ? Microsoft.AspNetCore.Http.Results.Ok(new { status = "ready", service = "taskforge-files-api", storage = "s3" }) : Microsoft.AspNetCore.Http.Results.Json(new { status = 503, service = "taskforge-files-api", storage = "s3", bucketCheck.Stage, bucketCheck.Code, bucketCheck.Message, bucketCheck.Detail }, statusCode: 503);
         });
 

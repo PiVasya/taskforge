@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
-import {buildClusterManifests,writeClusterFiles,workloadName,energyRedisName} from './generate.mjs';
+import {buildClusterManifests,writeClusterFiles,workloadName,energyRedisName,fileStoreName,filePeerName,fileSyncName,fileStoreLabel,fileControlLabel} from './generate.mjs';
 import {DATABASE_SERVICES} from '../manifest.mjs';
 import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX} from '../local/generate.mjs';
 
@@ -339,4 +339,45 @@ test('VPN edge has an exact host binding and fixed origin for each full API node
  assert.throws(()=>buildClusterManifests({...c,gatewayNodePort:30080},images),/not both/);
  assert.throws(()=>buildClusterManifests({...c,publicUrl:'https://stage.taskforge.example'},images),/isolated/);
  assert.throws(()=>buildClusterManifests({...c,nodes:c.nodes.map((n,i)=>i===0?{...n,vpnAddress:'8.8.8.8'}:n)},images),/private IPv4/);
+});
+
+test('three independent file stores retain source disk, isolate filer and use a complete native replication mesh',()=>{
+ const c=config();c.nodes[2].roles.fullApi=true;
+ const {infra}=buildClusterManifests(c,images);
+ const get=(kind,name)=>infra.find(o=>o.kind===kind&&o.metadata.name===name);
+ const service=get('Service','seaweedfs');
+ assert.equal(service.spec.internalTrafficPolicy,'Local');
+ assert.deepEqual(service.spec.selector,{[fileStoreLabel]:'true'});
+ const names=c.nodes.map(n=>n.name);
+ const claims=new Set();
+ for(const n of names){
+  const name=fileStoreName(c,n),d=get('Deployment',name);
+  assert.deepEqual(onlyNode(d),[n]);
+  assert.equal(d.spec.strategy.type,'Recreate');
+  const claim=pod(d).volumes.find(v=>v.persistentVolumeClaim).persistentVolumeClaim.claimName;
+  assert.equal(claim,name+'-data');assert.ok(get('PersistentVolumeClaim',claim));
+  claims.add(claim);
+  const peer=get('Service',filePeerName(n));
+  const selected=infra.filter(o=>o.kind==='Deployment'&&Object.entries(peer.spec.selector).every(([k,v])=>o.spec.template.metadata.labels[k]===v));
+  assert.deepEqual(selected.map(o=>o.metadata.name),[name]);
+ }
+ assert.equal(claims.size,3);assert.ok(claims.has('seaweedfs-data'));
+ const pairs=infra.filter(o=>o.kind==='Deployment'&&o.metadata.labels?.[fileControlLabel]==='sync');
+ assert.equal(pairs.length,3);
+ for(let i=0;i<names.length;i++)for(let j=i+1;j<names.length;j++){
+  const p=get('Deployment',fileSyncName(names[i],names[j]));
+  assert.ok(p);
+  assert.equal(pod(p).automountServiceAccountToken,false);
+  const args=pod(p).containers[0].args;
+  assert.ok(args.some(a=>a.startsWith('-a='+filePeerName(names[i])+'.')));
+  assert.ok(args.some(a=>a.startsWith('-b='+filePeerName(names[j])+'.')));
+  assert.ok(!args.some(a=>a.includes('.fromTsMs=')));
+ }
+ const policy=get('NetworkPolicy','file-store-isolation');
+ const native=policy.spec.ingress.find(x=>x.ports.some(p=>p.port===18888));
+ assert.deepEqual(native.from,[{podSelector:{matchLabels:{[fileControlLabel]:'sync'}}}]);
+ for(const name of ['lab-same-namespace-ingress','sandbox-no-external-egress']){
+  const selector=get('NetworkPolicy',name).spec.podSelector;
+  assert.ok(selector.matchExpressions.some(x=>x.key===fileStoreLabel&&x.operator==='DoesNotExist'));
+ }
 });
