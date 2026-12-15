@@ -1,4 +1,6 @@
 using StackExchange.Redis;
+using Microsoft.EntityFrameworkCore;
+using TaskForge.Identity.Api.Data;
 
 namespace TaskForge.Identity.Api.Services.Security;
 
@@ -45,34 +47,57 @@ internal sealed class PasswordRecoveryState(IServiceProvider services)
         return 1
         """;
 
+    private IdentityDbContext? Sql => services.GetService<IConfiguration>()?.GetValue("Cluster:NodeLocalRedis", false) == true
+        ? services.GetRequiredService<IdentityDbContext>() : null;
+
+    private static async Task<T> GuardSql<T>(Func<Task<T>> operation)
+    {
+        try { return await operation(); }
+        catch (Exception ex) when (ex is Npgsql.NpgsqlException or DbUpdateException or TimeoutException)
+        { throw new PasswordRecoveryUnavailableException(); }
+    }
+    private static IQueryable<Domain.IdentityRecoveryRecord> Current(IdentityDbContext db, string key, string userKey, string raw) =>
+        db.RecoveryRecords.Where(x => x.Key == key && x.UserKey == userKey && x.Payload == raw && x.ExpiresAt > DateTimeOffset.UtcNow);
+
     private IDatabase Database => (services.GetService<IConnectionMultiplexer>()
         ?? throw new PasswordRecoveryUnavailableException()).GetDatabase();
 
     internal async Task<string?> ReadAsync(string key, CancellationToken ct)
     {
+        if (Sql is { } db) return await GuardSql(() => db.RecoveryRecords.AsNoTracking()
+            .Where(x => x.Key == key && x.ExpiresAt > DateTimeOffset.UtcNow).Select(x => x.Payload).SingleOrDefaultAsync(ct));
         var value = await TaskForgeLatency.MeasureAsync("redis", "auth.recovery", () => Database.StringGetAsync(key).WaitAsync(ct));
         return value.IsNull ? null : value.ToString();
     }
 
-    internal async Task RemoveAsync(string key, CancellationToken ct) =>
-        _ = await TaskForgeLatency.MeasureAsync("redis", "auth.recovery", () => Database.KeyDeleteAsync(key).WaitAsync(ct));
+    internal async Task RemoveAsync(string key, CancellationToken ct)
+    {
+        if (Sql is { } db) _ = await GuardSql(() => db.RecoveryRecords.Where(x => x.Key == key || x.UserKey == key).ExecuteDeleteAsync(ct));
+        else _ = await TaskForgeLatency.MeasureAsync("redis", "auth.recovery", () => Database.KeyDeleteAsync(key).WaitAsync(ct));
+    }
 
     internal Task<bool> IsCurrentAsync(string key, string userKey, string raw, CancellationToken ct) =>
-        EvaluateAsync(CurrentScript, [key, userKey], [raw], ct);
+        Sql is { } db ? GuardSql(() => Current(db, key, userKey, raw).AnyAsync(ct)) : EvaluateAsync(CurrentScript, [key, userKey], [raw], ct);
 
     internal Task<bool> IssueAsync(string key, string userKey, string raw, TimeSpan lifetime, CancellationToken ct) =>
-        EvaluateAsync(IssueScript, [key, userKey], [raw, Milliseconds(lifetime)], ct);
+        Sql is { } db ? GuardSql(async () => await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO "IdentityRecoveryRecords" ("UserKey", "Key", "Payload", "ExpiresAt")
+            VALUES ({userKey}, {key}, {raw}, CURRENT_TIMESTAMP + {Milliseconds(lifetime)} * INTERVAL '1 millisecond')
+            ON CONFLICT ("UserKey") DO UPDATE SET "Key"=EXCLUDED."Key", "Payload"=EXCLUDED."Payload", "ExpiresAt"=EXCLUDED."ExpiresAt"
+            """, ct) == 1) : EvaluateAsync(IssueScript, [key, userKey], [raw, Milliseconds(lifetime)], ct);
 
     internal Task<bool> PromoteAsync(string challengeKey, string userKey, string challengeRaw,
         string grantKey, string grantRaw, TimeSpan lifetime, CancellationToken ct) =>
+        Sql is { } db ? GuardSql(async () => await Current(db, challengeKey, userKey, challengeRaw).ExecuteUpdateAsync(s => s
+            .SetProperty(x => x.Key, grantKey).SetProperty(x => x.Payload, grantRaw).SetProperty(x => x.ExpiresAt, DateTimeOffset.UtcNow + lifetime), ct) == 1) :
         EvaluateAsync(PromoteScript, [challengeKey, userKey, grantKey],
             [challengeRaw, grantRaw, Milliseconds(lifetime)], ct);
 
     internal Task<bool> ConsumeAsync(string grantKey, string userKey, string grantRaw, CancellationToken ct) =>
-        EvaluateAsync(ConsumeScript, [grantKey, userKey], [grantRaw], ct);
+        Sql is { } db ? GuardSql(async () => await Current(db, grantKey, userKey, grantRaw).ExecuteDeleteAsync(ct) == 1) : EvaluateAsync(ConsumeScript, [grantKey, userKey], [grantRaw], ct);
 
     internal Task<bool> CancelAsync(string key, string userKey, CancellationToken ct) =>
-        EvaluateAsync(CancelScript, [key, userKey], [], ct);
+        Sql is { } db ? GuardSql(async () => { await db.RecoveryRecords.Where(x => x.Key == key && x.UserKey == userKey).ExecuteDeleteAsync(ct); return true; }) : EvaluateAsync(CancelScript, [key, userKey], [], ct);
 
     private async Task<bool> EvaluateAsync(string script, RedisKey[] keys, RedisValue[] values, CancellationToken ct) =>
         (long)await TaskForgeLatency.MeasureAsync("redis", "auth.recovery", () => Database.ScriptEvaluateAsync(script, keys, values).WaitAsync(ct)) == 1;

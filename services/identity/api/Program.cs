@@ -12,7 +12,6 @@ using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.IdentityModel.Tokens;
 using TaskForge.Identity.Api.Data;
 using TaskForge.Identity.Api.Domain;
-using TaskForge.Identity.Api.Services.AccountLifecycle;
 using TaskForge.Identity.Api.Services.Security;
 using TaskForge.Identity.Api.Services.Telemetry;
 
@@ -54,9 +53,8 @@ builder.Services.AddHttpClient("support-bot", (sp, client) =>
 builder.Services.AddSingleton<AiAccessTelemetryClient>();
 builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<AiAccessTelemetryClient>());
 builder.Services.AddSingleton<IdentityAuthRateLimiter>();
-builder.Services.AddSingleton<PasswordRecoveryState>();
+builder.Services.AddScoped<PasswordRecoveryState>();
 builder.Services.AddHttpClient("password-recovery-delivery", client => client.Timeout = TimeSpan.FromSeconds(12));
-builder.Services.AddHostedService<BlockedAccountCacheSynchronizer>();
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));
 builder.Services.AddDbContext<IdentityDbContext>((sp, options) =>
 {

@@ -6,7 +6,7 @@ namespace TaskForge.Identity.Api.Services.Security;
 
 // A session belongs to one account generation. Replacing that generation
 // revokes every access/refresh credential without scanning Redis. The account
-// generation has no expiry: if it is lost, old sessions fail closed and the
+// generation outlives each live session: if it is lost, old sessions fail closed and the
 // next login initializes a new random generation, never a reusable default.
 internal static class IdentityAuthSessions
 {
@@ -14,11 +14,12 @@ internal static class IdentityAuthSessions
         local generation = redis.call('GET', KEYS[2])
         if not generation then
           generation = ARGV[3]
-          redis.call('SET', KEYS[2], generation)
+          redis.call('SET', KEYS[2], generation, 'PX', ARGV[2])
         end
         if string.len(generation) ~= 32 then return 0 end
         if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
         redis.call('SET', KEYS[1], generation .. '|' .. ARGV[1], 'PX', ARGV[2])
+        if redis.call('PTTL', KEYS[2]) < tonumber(ARGV[2]) then redis.call('PEXPIRE', KEYS[2], ARGV[2]) end
         return 1
         """;
 
@@ -27,6 +28,7 @@ internal static class IdentityAuthSessions
         if not generation or string.len(generation) ~= 32 then return 0 end
         if redis.call('GET', KEYS[1]) ~= generation .. '|' .. ARGV[1] then return 0 end
         redis.call('SET', KEYS[1], generation .. '|' .. ARGV[2], 'PX', ARGV[3])
+        if redis.call('PTTL', KEYS[2]) < tonumber(ARGV[3]) then redis.call('PEXPIRE', KEYS[2], ARGV[3]) end
         return 1
         """;
 
@@ -36,6 +38,7 @@ internal static class IdentityAuthSessions
         if not generation or string.len(generation) ~= 32 or not session then return 0 end
         if string.sub(session, 1, 33) ~= generation .. '|' then return 0 end
         redis.call('SET', KEYS[1], generation .. '|' .. ARGV[1], 'PX', ARGV[2])
+        if redis.call('PTTL', KEYS[2]) < tonumber(ARGV[2]) then redis.call('PEXPIRE', KEYS[2], ARGV[2]) end
         return 1
         """;
 
@@ -99,11 +102,24 @@ internal static class IdentityAuthSessions
 
     internal static async Task RevokeAllAsync(IDatabase db, Guid userId)
     {
-        if (!await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.StringSetAsync(GenerationKey(userId), Guid.NewGuid().ToString("N"))))
+        if (!await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.StringSetAsync(GenerationKey(userId), Guid.NewGuid().ToString("N"), TimeSpan.FromDays(8))))
             throw new InvalidOperationException("Session revocation was not confirmed.");
     }
 
     internal static async Task RevokeAsync(IDatabase db, string key) => _ = await TaskForgeLatency.MeasureAsync("redis", "auth.session", () => db.KeyDeleteAsync(key));
+
+    internal static Task<bool> CreateAsync(HttpContext h, string key, string? refresh, TimeSpan life) => CreateAsync(Database(h), key, refresh, life);
+    internal static Task<bool> ChangeRememberAsync(HttpContext h, string key, string? refresh, TimeSpan life) => ChangeRememberAsync(Database(h), key, refresh, life);
+    internal static Task<bool> RotateAsync(HttpContext h, string key, string oldRefresh, string newRefresh, TimeSpan life) => RotateAsync(Database(h), key, oldRefresh, newRefresh, life);
+    internal static Task<bool> MatchesRefreshAsync(HttpContext h, string key, string refresh) => MatchesRefreshAsync(Database(h), key, refresh);
+    internal static Task<bool> IsActiveAsync(HttpContext h, string key) => IsActiveAsync(Database(h), key);
+    internal static async Task RevokeAllAsync(HttpContext h, Guid uid)
+    {
+        // A password change retains its mandatory local generation fence.
+        await RevokeAllAsync(Database(h), uid);
+        await AccountSessionRevocation.TryRemoteAsync(h.RequestServices, uid, "password-change");
+    }
+    internal static Task RevokeAsync(HttpContext h, string key) => RevokeAsync(Database(h), key);
 
     internal static IResult Unavailable() => Microsoft.AspNetCore.Http.Results.Json(new
     {

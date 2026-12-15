@@ -4,6 +4,8 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using StackExchange.Redis;
+using Npgsql;
+using System.Buffers.Binary;
 
 namespace TaskForge.Execution.Api.Services.Interactive;
 
@@ -71,9 +73,89 @@ internal sealed class InteractiveSessionRegistry
     private readonly ConcurrentDictionary<Guid, Entry> _sessions = new();
     private readonly object _gate = new();
     private readonly IDatabase? _redis;
+    private readonly NpgsqlDataSource? _sql;
+    private long _nextCleanup;
 
-    public InteractiveSessionRegistry(IConfiguration configuration, IConnectionMultiplexer? redis = null)
+    private static long UserLock(Guid userId) => BinaryPrimitives.ReadInt64LittleEndian(
+        SHA256.HashData(Encoding.UTF8.GetBytes("interactive:" + userId.ToString("N"))));
+
+    private bool ReserveSql(Entry entry, int limit)
     {
+        using var conn = _sql!.OpenConnection();
+        // Cleanup is traffic-driven and bounded. No background scan of an empty DB.
+        var now = Environment.TickCount64;
+        var previous = Interlocked.Read(ref _nextCleanup);
+        if (now >= previous && Interlocked.CompareExchange(ref _nextCleanup, now + 60_000, previous) == previous)
+        {
+            using var cleanup = conn.CreateCommand();
+            cleanup.CommandText = """DELETE FROM "ExecutionInteractiveReservations" WHERE "Id" IN (SELECT "Id" FROM "ExecutionInteractiveReservations" WHERE "ExpiresAt" <= clock_timestamp() LIMIT 500) AND "ExpiresAt" <= clock_timestamp()""";
+            cleanup.ExecuteNonQuery();
+        }
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT pg_advisory_xact_lock(@lock)";
+        cmd.Parameters.AddWithValue("lock", UserLock(entry.Payload.UserId));
+        cmd.ExecuteNonQuery();
+        cmd.CommandText = """
+            INSERT INTO "ExecutionInteractiveReservations" ("Id", "UserId", "Payload", "TicketHash", "Active", "ExpiresAt")
+            SELECT @id, @uid, @payload, @hash, false, clock_timestamp() + INTERVAL '75 seconds'
+            WHERE (SELECT count(*) FROM "ExecutionInteractiveReservations" WHERE "UserId"=@uid AND "ExpiresAt">clock_timestamp()) < @limit
+            """;
+        cmd.Parameters.Clear();
+        cmd.Parameters.AddWithValue("id", entry.Payload.Id);
+        cmd.Parameters.AddWithValue("uid", entry.Payload.UserId);
+        cmd.Parameters.AddWithValue("payload", JsonSerializer.Serialize(entry.Payload));
+        cmd.Parameters.AddWithValue("hash", entry.TicketHash);
+        cmd.Parameters.AddWithValue("limit", limit);
+        var reserved = cmd.ExecuteNonQuery() == 1;
+        tx.Commit();
+        return reserved;
+    }
+
+    private bool ActivateSql(Guid id, string hash, Guid? expectedUser, out InteractiveSessionPayload payload)
+    {
+        payload = default!;
+        using var conn = _sql!.OpenConnection();
+        using var tx = conn.BeginTransaction();
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """SELECT "UserId", "Payload" FROM "ExecutionInteractiveReservations" WHERE "Id"=@id AND "TicketHash"=@hash AND NOT "Active" AND "ExpiresAt">clock_timestamp()""";
+        cmd.Parameters.AddWithValue("id", id);
+        cmd.Parameters.AddWithValue("hash", hash);
+        Guid uid;
+        string raw;
+        using (var reader = cmd.ExecuteReader())
+        {
+            if (!reader.Read()) return false;
+            uid = reader.GetGuid(0); raw = reader.GetString(1);
+        }
+        if (expectedUser.HasValue && expectedUser.Value != uid) return false;
+        cmd.CommandText = "SELECT pg_advisory_xact_lock(@lock)";
+        cmd.Parameters.Clear(); cmd.Parameters.AddWithValue("lock", UserLock(uid));
+        cmd.ExecuteNonQuery();
+        cmd.CommandText = """
+            UPDATE "ExecutionInteractiveReservations" SET "Active"=true, "Payload"='', "ExpiresAt"=clock_timestamp() + INTERVAL '180 seconds'
+            WHERE "Id"=@id AND "UserId"=@uid AND "TicketHash"=@hash AND NOT "Active" AND "ExpiresAt">clock_timestamp()
+            RETURNING "ExpiresAt"
+            """;
+        cmd.Parameters.Clear(); cmd.Parameters.AddWithValue("id", id); cmd.Parameters.AddWithValue("uid", uid); cmd.Parameters.AddWithValue("hash", hash);
+        if (cmd.ExecuteScalar() is not DateTime expiry) return false;
+        var parsed = JsonSerializer.Deserialize<InteractiveSessionPayload>(raw);
+        if (parsed is null || parsed.Id != id || parsed.UserId != uid) return false;
+        tx.Commit();
+        payload = parsed with { ExpiresAt = new DateTimeOffset(expiry, TimeSpan.Zero) };
+        return true;
+    }
+
+
+    public InteractiveSessionRegistry(IConfiguration configuration, IConnectionMultiplexer? redis = null, NpgsqlDataSource? sql = null)
+    {
+        if (configuration.GetValue("Cluster:NodeLocalRedis", false))
+        {
+            _sql = sql ?? throw new InvalidOperationException("Interactive reservations require the Execution database.");
+            return;
+        }
         var multiNode = configuration.GetValue("Cluster:MultiNode", false);
         var store = (configuration["InteractiveSessions:Store"] ?? (multiNode ? "redis" : "memory")).Trim();
         if (multiNode && !string.Equals(store, "redis", StringComparison.OrdinalIgnoreCase))
@@ -110,6 +192,7 @@ internal sealed class InteractiveSessionRegistry
         var entry = new Entry(payload, HashTicket(ticket), Active: false);
         var limit = isAdmin ? 3 : 1;
 
+        if (_sql is not null) return ReserveSql(entry, limit) ? (payload, ticket) : null;
         if (_redis is not null)
         {
             var expiryMs = payload.ExpiresAt.ToUnixTimeMilliseconds();
@@ -138,6 +221,7 @@ internal sealed class InteractiveSessionRegistry
         payload = default!;
         if (string.IsNullOrWhiteSpace(ticket) || ticket.Length > 256) return false;
         var hashedTicket = HashTicket(ticket);
+        if (_sql is not null) return ActivateSql(sessionId, hashedTicket, expectedUserId, out payload);
 
         if (_redis is not null)
         {
@@ -179,6 +263,13 @@ internal sealed class InteractiveSessionRegistry
 
     internal void Release(Guid sessionId)
     {
+        if (_sql is not null)
+        {
+            using var cmd = _sql.CreateCommand("""DELETE FROM "ExecutionInteractiveReservations" WHERE "Id"=@id AND "Active" = true""");
+            cmd.Parameters.AddWithValue("id", sessionId);
+            cmd.ExecuteNonQuery();
+            return;
+        }
         if (_redis is not null)
         {
             var activeUser = _redis.StringGet(ActiveKey(sessionId));

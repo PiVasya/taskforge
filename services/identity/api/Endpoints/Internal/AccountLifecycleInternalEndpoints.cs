@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Identity.Api.Data;
 using TaskForge.Identity.Api.Domain;
-using TaskForge.Identity.Api.Services.AccountLifecycle;
+using TaskForge.Identity.Api.Services.Security;
 using static TaskForge.Identity.Api.Services.Access.IdentityApiAccessService;
 
 namespace TaskForge.Identity.Api.Endpoints;
@@ -83,7 +83,8 @@ internal static partial class IdentityApiEndpoints
             if (request.UserId == request.ActorUserId)
                 return Results.BadRequest(new { message = "Нельзя заблокировать собственный аккаунт.", code = "CANNOT_BLOCK_SELF" });
 
-            var user = await db.Users.FirstOrDefaultAsync(x => x.Id == request.UserId, ct);
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var user = await db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\"={request.UserId} FOR UPDATE").SingleOrDefaultAsync(ct);
             if (user == null) return Results.NotFound(new { message = "Пользователь не найден.", code = "USER_NOT_FOUND" });
             if (!string.Equals(user.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
                 return Results.Conflict(new { message = "Аккаунт уже удалён или объединён.", code = "ACCOUNT_NOT_ACTIVE" });
@@ -111,7 +112,8 @@ internal static partial class IdentityApiEndpoints
             block.UpdatedAtUtc = now;
             block.ExpiresAtUtc = request.ExpiresAtUtc;
             await db.SaveChangesAsync(ct);
-            await BlockedAccountCacheSynchronizer.SetBlockedAsync(services, request.UserId, "blocked", ct);
+            await transaction.CommitAsync(ct);
+            await AccountSessionRevocation.TryAllAsync(services, request.UserId, "blocked", ct);
             return Results.Ok(ToLifecycleUserDto(user, block));
         });
 
@@ -135,7 +137,6 @@ internal static partial class IdentityApiEndpoints
                 db.BlockedAccounts.Remove(block);
                 await db.SaveChangesAsync(ct);
             }
-            await BlockedAccountCacheSynchronizer.RemoveBlockedAsync(services, request.UserId, ct);
             return Results.Ok(new { userId = request.UserId, blocked = false });
         });
 
@@ -160,7 +161,7 @@ internal static partial class IdentityApiEndpoints
                 return Results.BadRequest(new { message = "Администраторские аккаунты защищены от объединения.", code = "ADMIN_ACCOUNT_PROTECTED" });
 
             await UpsertLifecycleBlockAsync(db, source.Id, request.ActorUserId, "merge-in-progress", request.Reason, ct);
-            await BlockedAccountCacheSynchronizer.SetBlockedAsync(services, source.Id, "merge-in-progress", ct);
+            await AccountSessionRevocation.TryAllAsync(services, source.Id, "merge-in-progress", ct);
             return Results.Ok(new { source = ToLifecycleUserDto(source, await db.BlockedAccounts.AsNoTracking().FirstAsync(x => x.UserId == source.Id, ct)), target = ToLifecycleUserDto(target, null) });
         });
 
@@ -180,7 +181,7 @@ internal static partial class IdentityApiEndpoints
                 return Results.BadRequest(new { message = "Администраторский аккаунт защищён от удаления.", code = "ADMIN_ACCOUNT_PROTECTED" });
 
             await UpsertLifecycleBlockAsync(db, source.Id, request.ActorUserId, "deletion-in-progress", request.Reason, ct);
-            await BlockedAccountCacheSynchronizer.SetBlockedAsync(services, source.Id, "deletion-in-progress", ct);
+            await AccountSessionRevocation.TryAllAsync(services, source.Id, "deletion-in-progress", ct);
             return Results.Ok(ToLifecycleUserDto(source, await db.BlockedAccounts.AsNoTracking().FirstAsync(x => x.UserId == source.Id, ct)));
         });
 
@@ -289,7 +290,7 @@ internal static partial class IdentityApiEndpoints
 
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
-            await BlockedAccountCacheSynchronizer.SetBlockedAsync(services, source.Id, "merged", ct);
+            await AccountSessionRevocation.TryAllAsync(services, source.Id, "merged", ct);
             return Results.Ok(new { sourceUserId = source.Id, targetUserId = target.Id, status = "merged", warnings });
         });
 
@@ -331,7 +332,7 @@ internal static partial class IdentityApiEndpoints
 
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
-            await BlockedAccountCacheSynchronizer.SetBlockedAsync(services, request.SourceUserId, request.HardDelete ? "purged" : "deleted", ct);
+            await AccountSessionRevocation.TryAllAsync(services, request.SourceUserId, request.HardDelete ? "purged" : "deleted", ct);
             return Results.Ok(new { sourceUserId = request.SourceUserId, status = request.HardDelete ? "purged" : "deleted" });
         });
 
@@ -346,6 +347,8 @@ internal static partial class IdentityApiEndpoints
         string? note,
         CancellationToken ct)
     {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        _ = await db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\"={userId} FOR UPDATE").AsNoTracking().SingleAsync(ct);
         var block = await db.BlockedAccounts.FirstOrDefaultAsync(x => x.UserId == userId, ct);
         var now = DateTimeOffset.UtcNow;
         if (block == null)
@@ -359,6 +362,7 @@ internal static partial class IdentityApiEndpoints
         block.UpdatedAtUtc = now;
         block.ExpiresAtUtc = null;
         await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
     }
 
     private static object ToLifecycleUserDto(IdentityUser user, BlockedAccount? block) => new

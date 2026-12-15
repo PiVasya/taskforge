@@ -18,7 +18,7 @@ internal static partial class IdentityApiEndpoints
             return user == null ? Unauthorized("Сессия истекла. Войдите заново.") : Results.Ok(DiscordStatus(user, cfg));
         });
 
-        app.MapPost("/api/integrations/discord/code", async (HttpContext http, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, CancellationToken ct) =>
+        app.MapPost("/api/integrations/discord/code", async (HttpContext http, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, TaskForge.Identity.Api.Services.Security.IdentityAuthRateLimiter limiter, CancellationToken ct) =>
         {
             var user = await FindCurrentUserAsync(http, db, cfg);
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
@@ -26,7 +26,7 @@ internal static partial class IdentityApiEndpoints
             if (!ValidDiscordSnowflake(cfg["Discord:BotUserId"]))
                 return Results.Json(new { message = "Discord-бот пока не настроен администратором." }, statusCode: 503);
             var now = DateTimeOffset.UtcNow;
-            var throttle = await TryConsumeTelegramThrottleAsync(cache, $"discord-code:{user.Id}",
+            var throttle = await TryConsumeTelegramThrottleAsync(limiter, cfg, cache, $"discord-code:{user.Id}",
                 Math.Clamp(cfg.GetValue("Discord:CodeIssueLimit", 5), 1, 100),
                 TimeSpan.FromMinutes(Math.Clamp(cfg.GetValue("Discord:CodeIssueWindowMinutes", 60), 1, 1440)), now, ct);
             if (!throttle.Allowed)
@@ -83,14 +83,14 @@ internal static partial class IdentityApiEndpoints
             return Results.Ok(MessengerStatus(user));
         });
 
-        app.MapPost("/api/internal/integrations/discord/confirm", async (DiscordConfirmRequest req, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, CancellationToken ct) =>
+        app.MapPost("/api/internal/integrations/discord/confirm", async (DiscordConfirmRequest req, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, TaskForge.Identity.Api.Services.Security.IdentityAuthRateLimiter limiter, CancellationToken ct) =>
         {
             var code = NormalizeTelegramCode(req.Code);
             var discordUserId = (req.DiscordUserId ?? "").Trim();
             if (code.Length != 8 || !ValidDiscordSnowflake(discordUserId))
                 return Results.BadRequest(new { ok = false, message = "Некорректный код или пользователь Discord." });
             var now = DateTimeOffset.UtcNow;
-            var throttle = await TryConsumeTelegramThrottleAsync(cache, $"discord-confirm:{HashTelegramCode(discordUserId)}",
+            var throttle = await TryConsumeTelegramThrottleAsync(limiter, cfg, cache, $"discord-confirm:{HashTelegramCode(discordUserId)}",
                 Math.Clamp(cfg.GetValue("Discord:ConfirmAttemptLimit", 8), 1, 100),
                 TimeSpan.FromMinutes(Math.Clamp(cfg.GetValue("Discord:ConfirmAttemptWindowMinutes", 5), 1, 1440)), now, ct);
             if (!throttle.Allowed)

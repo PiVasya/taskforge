@@ -26,6 +26,7 @@ builder.Services.AddTaskForgeDebugDiagnostics("notifications-api");
 builder.Services.AddTaskForgeRedisCache(builder.Configuration, "notifications-api");
 
 builder.Services.AddHealthChecks();
+builder.Services.AddHttpClient();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));

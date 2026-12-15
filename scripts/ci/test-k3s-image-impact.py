@@ -73,12 +73,18 @@ class K3sImageImpactTests(unittest.TestCase):
         self.assertEqual(affected('services/shared/Import/Foo.cs'),
                          {'tasks-api', 'education-api', 'ai-api'})
         self.assertEqual(affected('services/shared/Cluster/Foo.cs'),
-                         {'tasks-api', 'education-api', 'support-api', 'minecraft-api'})
+                         {'tasks-api', 'education-api', 'support-api', 'minecraft-api', 'solutions-api'})
 
     def test_latency_shared_source_rebuilds_every_active_api(self):
         self.assertEqual(affected('services/shared/Diagnostics/TaskForgeLatency.cs'), {
             'ai-api', 'education-api', 'execution-api', 'files-api', 'identity-api',
-            'notifications-api', 'observability-api', 'solutions-api', 'support-api', 'tasks-api',
+            'notifications-api', 'observability-api', 'solutions-api', 'support-api', 'tasks-api', 'minecraft-api',
+        })
+
+    def test_site_security_rebuilds_every_api_consumer(self):
+        self.assertEqual(affected('services/shared/Security/NodeSessionValidation.cs'), {
+            'ai-api', 'education-api', 'execution-api', 'files-api', 'identity-api',
+            'minecraft-api', 'notifications-api', 'observability-api', 'solutions-api', 'support-api', 'tasks-api',
         })
 
     def test_database_pool_rebuilds_every_consumer(self):

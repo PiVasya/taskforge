@@ -45,7 +45,7 @@ internal static partial class IdentityApiEndpoints
             try
             {
                 var key = TaskForgeRequestSecurity.SessionKey(principal!);
-                if (key is null || !await IdentityAuthSessions.IsActiveAsync(IdentityAuthSessions.Database(http), key))
+                if (key is null || !await IdentityAuthSessions.IsActiveAsync(http, key))
                     return Unauthorized("Сессия истекла. Войдите заново.");
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException)
@@ -54,7 +54,7 @@ internal static partial class IdentityApiEndpoints
                 return Results.BadRequest(new { message = "Неверный текущий пароль" });
             var salt = NewSalt();
             var passwordHash = HashPassword(request.NewPassword ?? string.Empty, salt);
-            try { await IdentityAuthSessions.RevokeAllAsync(IdentityAuthSessions.Database(http), user.Id); }
+            try { await IdentityAuthSessions.RevokeAllAsync(http, user.Id); }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException)
             { return IdentityAuthSessions.Unavailable(); }
             var changed = await db.Users.Where(x => x.Id == user.Id &&

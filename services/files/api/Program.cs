@@ -32,6 +32,7 @@ if (builder.Configuration.GetValue("Cluster:MultiNode", false) &&
 builder.Services.AddTaskForgeDebugDiagnostics("files-api");
 builder.Services.AddTaskForgeRedisCache(builder.Configuration, "files-api");
 builder.Services.AddHealthChecks();
+builder.Services.AddHttpClient();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 var maxUploadBytes = builder.Configuration.GetValue<long?>("Files:MaxUploadBytes")

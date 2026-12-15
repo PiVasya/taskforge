@@ -391,7 +391,7 @@ internal static partial class IdentityApiEndpoints
             // Revoke before changing SQL. If revocation cannot be confirmed,
             // do not change the password; if the SQL write fails afterwards,
             // keep sessions revoked. A new login can use the current DB password.
-            try { await IdentityAuthSessions.RevokeAllAsync(IdentityAuthSessions.Database(http), user.Id); }
+            try { await IdentityAuthSessions.RevokeAllAsync(http, user.Id); }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException)
             { return IdentityAuthSessions.Unavailable(); }
 

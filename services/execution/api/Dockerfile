@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/execution/api/TaskForge.Execution.Api.csproj services/execution/api/
 RUN dotnet restore services/execution/api/TaskForge.Execution.Api.csproj
 COPY services/execution/api services/execution/api
+COPY services/shared/Security services/shared/Security
 COPY services/shared/Sql services/shared/Sql
 COPY services/shared/Diagnostics services/shared/Diagnostics
 COPY services/shared/Database services/shared/Database

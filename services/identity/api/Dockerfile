@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/identity/api/TaskForge.Identity.Api.csproj services/identity/api/
 RUN dotnet restore services/identity/api/TaskForge.Identity.Api.csproj
 COPY services/identity/api services/identity/api
+COPY services/shared/Security services/shared/Security
 COPY services/shared/Diagnostics services/shared/Diagnostics
 COPY services/shared/Database services/shared/Database
 RUN dotnet publish services/identity/api/TaskForge.Identity.Api.csproj -c Release -o /app/publish /p:UseAppHost=false

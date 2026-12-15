@@ -44,8 +44,7 @@ public static class TaskForgeRequestSecurity
                     {
                         try
                         {
-                            if (await HasActiveSessionAsync(context, optional) && UserIdFromPrincipal(optional) is Guid uid
-                                && !await IsAccountBlockedAsync(context, uid))
+                            if (await HasActiveSessionAsync(context, optional) && UserIdFromPrincipal(optional) is Guid)
                                 SetVerifiedUser(context, optional);
                         }
                         catch (Exception ex) when (ex is StackExchange.Redis.RedisException or InvalidOperationException)
@@ -89,7 +88,6 @@ public static class TaskForgeRequestSecurity
                 return;
             }
 
-            bool accountBlocked;
             try
             {
                 if (!await HasActiveSessionAsync(context, principal))
@@ -97,8 +95,6 @@ public static class TaskForgeRequestSecurity
                     await WriteProblem(context, StatusCodes.Status401Unauthorized, "Сессия отозвана или истекла. Войдите заново.", "AUTH_REQUIRED");
                     return;
                 }
-                var accountId = UserIdFromPrincipal(principal);
-                accountBlocked = accountId.HasValue && await IsAccountBlockedAsync(context, accountId.Value);
             }
             catch (Exception ex) when (ex is StackExchange.Redis.RedisException or InvalidOperationException)
             {
@@ -130,13 +126,6 @@ public static class TaskForgeRequestSecurity
                 return;
             }
 
-            if (accountBlocked)
-            {
-                await WriteProblem(context, StatusCodes.Status423Locked,
-                    "Аккаунт заблокирован или больше недоступен.",
-                    "ACCOUNT_BLOCKED");
-                return;
-            }
 
             SetVerifiedUser(context, principal);
             await next();
@@ -268,6 +257,8 @@ public static class TaskForgeRequestSecurity
 
     private static async Task<bool> HasActiveSessionAsync(HttpContext context, ClaimsPrincipal principal)
     {
+        if (TaskForge.Cluster.NodeSessionValidation.Enabled(context))
+            return await TaskForge.Cluster.NodeSessionValidation.IsActiveAsync(context, principal);
         var key = SessionKey(principal);
         if (key is null) return false; // Old stateless JWTs must be replaced by login.
         var redis = context.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>()
@@ -295,15 +286,16 @@ public static class TaskForgeRequestSecurity
         {
             var keyText = config["Jwt:Key"] ?? config["Jwt:SigningKey"] ?? "dev_change_me_please_change_me_please_32_chars";
             if (IsProduction() && IsUnsafeSecret(keyText, minLength: 48)) return null;
-            var key = Encoding.UTF8.GetBytes(keyText);
+            var site = TaskForge.Cluster.NodeSessionValidation.RequestSite(context, config);
+            var key = TaskForge.Cluster.NodeSessionValidation.SigningKey(keyText, site);
             var principal = new JwtSecurityTokenHandler().ValidateToken(token, new TokenValidationParameters
             {
                 ValidateIssuer = true,
                 ValidateAudience = true,
                 ValidateIssuerSigningKey = true,
                 ValidateLifetime = true,
-                ValidIssuer = config["Jwt:Issuer"] ?? "TaskForge",
-                ValidAudience = config["Jwt:Audience"] ?? "TaskForge",
+                ValidIssuer = TaskForge.Cluster.NodeSessionValidation.Issuer(config, site),
+                ValidAudience = TaskForge.Cluster.NodeSessionValidation.Audience(config, site),
                 IssuerSigningKey = new SymmetricSecurityKey(key),
                 ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
                 ClockSkew = TimeSpan.FromSeconds(30)
@@ -338,15 +330,6 @@ public static class TaskForgeRequestSecurity
     {
         var raw = principal.FindFirstValue(ClaimTypes.NameIdentifier) ?? principal.FindFirstValue("sub");
         return Guid.TryParse(raw, out var id) ? id : null;
-    }
-
-    private static Task<bool> IsAccountBlockedAsync(HttpContext context, Guid userId)
-    {
-        // Account status is part of authentication, just like the positive session
-        // registry. An unavailable store must never authorize an existing token.
-        var redis = context.RequestServices.GetService<StackExchange.Redis.IConnectionMultiplexer>()
-            ?? throw new InvalidOperationException("Account status requires Redis.");
-        return redis.GetDatabase().KeyExistsAsync($"tf:auth:blocked:{userId:N}");
     }
 
     private static bool IsInternalRequest(HttpContext context, IConfiguration config)

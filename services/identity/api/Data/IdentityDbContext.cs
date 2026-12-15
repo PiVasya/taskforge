@@ -15,8 +15,27 @@ public sealed class IdentityDbContext(DbContextOptions<IdentityDbContext> option
     public DbSet<DiscordLinkCode> DiscordLinkCodes => Set<DiscordLinkCode>();
     public DbSet<BlockedAccount> BlockedAccounts => Set<BlockedAccount>();
 
+    public DbSet<IdentityRateWindow> RateWindows => Set<IdentityRateWindow>();
+    public DbSet<IdentityRecoveryRecord> RecoveryRecords => Set<IdentityRecoveryRecord>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<IdentityRateWindow>(entity =>
+        {
+            entity.ToTable("IdentityRateWindows");
+            entity.HasKey(x => x.Key);
+            entity.Property(x => x.Key).HasMaxLength(256);
+            entity.HasIndex(x => x.ExpiresAt);
+        });
+        modelBuilder.Entity<IdentityRecoveryRecord>(entity =>
+        {
+            entity.ToTable("IdentityRecoveryRecords");
+            entity.HasKey(x => x.UserKey);
+            entity.Property(x => x.UserKey).HasMaxLength(256);
+            entity.Property(x => x.Key).HasMaxLength(256).IsRequired();
+            entity.HasIndex(x => x.Key).IsUnique();
+            entity.HasIndex(x => x.ExpiresAt);
+        });
         modelBuilder.Entity<ServiceSchemaMarker>(entity =>
         {
             entity.ToTable("ServiceSchemaMarkers");

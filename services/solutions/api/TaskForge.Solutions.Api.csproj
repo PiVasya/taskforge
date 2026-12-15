@@ -10,6 +10,7 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="RabbitMQ.Client" Version="7.2.1" />
     <EmbeddedResource Include="Services/Energy/TopEnergy.lua" LogicalName="TaskForge.Solutions.TopEnergy.lua" />
     <EmbeddedResource Include="Services/Energy/TaskEnergy.lua" LogicalName="TaskForge.Solutions.TaskEnergy.lua" />
     <EmbeddedResource Include="Services/Energy/TaskEnergyDue.lua" LogicalName="TaskForge.Solutions.TaskEnergyDue.lua" />
@@ -40,5 +41,11 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../shared/Database/PersistentDatabasePool.cs" Link="Shared/Database/PersistentDatabasePool.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Security/NodeSessionValidation.cs" Link="Shared/Security/NodeSessionValidation.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Cluster/NodeEventFanout.cs" Link="Shared/Cluster/NodeEventFanout.cs" />
   </ItemGroup>
 </Project>

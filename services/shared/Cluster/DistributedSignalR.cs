@@ -28,6 +28,13 @@ public static class DistributedSignalR
             throw new InvalidOperationException(
                 "Multi-node SignalR requires Cluster__Namespace (1-64 ASCII letters, digits, '-' or '_') to isolate traffic between environments.");
 
+        if (configuration.GetValue("Cluster:NodeLocalRedis", false))
+        {
+            NodeEventFanout.Add(services, serviceName);
+            services.AddSingleton(typeof(HubLifetimeManager<>), typeof(NodeHubLifetimeManager<>));
+            return builder;
+        }
+
         var redis = configuration.GetConnectionString("Redis")
             ?? configuration["Redis:ConnectionString"]
             ?? configuration["Cache:RedisConnection"]

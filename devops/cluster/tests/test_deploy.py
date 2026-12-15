@@ -531,7 +531,8 @@ class DeployTests(unittest.TestCase):
             images = root / 'images.json'
             images.write_text(json.dumps({name: f'ghcr.io/pivasya/taskforge-k3s-lab/{name}:' + 'a' * 40 for name in names}))
             bundle = root / 'k3s'
-            tf.export_bundle(c, cfg, images, bundle)
+            with patch('schema_transition.validate_redis_migrations'):
+                tf.export_bundle(c, cfg, images, bundle)
             self.assertFalse((bundle / 'services').exists())
             self.assertFalse((bundle / 'web').exists())
             self.assertTrue((bundle / 'infrastructure/k8s/taskforge-yugabyte/ysql_security.py').exists())
@@ -551,14 +552,15 @@ class DeployTests(unittest.TestCase):
             cfg = root / 'selected-cluster.json'
             cfg.write_text(json.dumps(c))
             source = root / 'source-tree'
-            tf.export_bundle(c, cfg, root / 'unused-images.json', source, code_only=True)
+            with patch('schema_transition.validate_redis_migrations'):
+                tf.export_bundle(c, cfg, root / 'unused-images.json', source, code_only=True)
             operator = source / 'devops/cluster'
             # Reproduce the actual trigger: --config inside the source runtime
             # folder makes main create .operator.lock there during export.
             selected = operator / 'active-cluster.json'
             selected.write_text(json.dumps(c))
             contaminants = ('cluster.json', 'images.json', 'application-credentials.json',
-                            'db-credentials.json', 'energy-redis-credentials.json', 'code-analyzer-private.pem', 'server-token',
+                            'db-credentials.json', 'energy-redis-credentials.json', 'node-cache-redis-credentials.json', 'code-analyzer-private.pem', 'server-token',
                             'kubeconfig', 'cluster-binding.json', 'rendered/secrets.json',
                             'state/anything.json', '__pycache__/tf.pyc')
             for relative in contaminants:
@@ -613,7 +615,8 @@ class DeployTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, stdout=json.dumps(current).encode())
                 return real_run(args, **kw)
             with patch.object(tf, 'Kube', return_value=kube), patch.object(tf.subprocess, 'run', side_effect=execute), \
-                    patch.object(tf.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name):
+                    patch.object(tf.shutil, 'which', side_effect=lambda name: '/usr/bin/' + name), \
+                    patch('schema_transition.validate_redis_migrations'):
                 if database_failure:
                     with self.assertRaisesRegex(ValueError, 'Database verification'):
                         tf.up(c, cfg, state, images)

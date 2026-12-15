@@ -156,8 +156,9 @@ internal static partial class IdentityApiEndpoints
                         .SetProperty(x => x.PasswordHash, freshHash), http.RequestAborted);
                 if (rehashed != 1)
                     return Unauthorized("Пароль уже изменён. Повторите вход с актуальным паролем.", "INVALID_CREDENTIALS");
-                // This is a format upgrade under the same row lock, not a
-                // password change. Keep other account sessions valid.
+                // Mint the refresh marker from the newly persisted credential.
+                user.PasswordSalt = freshSalt;
+                user.PasswordHash = freshHash;
             }
 
             user.LastLoginAt = DateTimeOffset.UtcNow;
@@ -173,10 +174,10 @@ internal static partial class IdentityApiEndpoints
             var snapshot = await BrowserSessionSnapshot.LoadAsync(db, user.Id, http.RequestAborted)
                 ?? throw new InvalidOperationException("Account disappeared during login.");
             var roles = snapshot.Roles;
-            var credentials = CreateLoginCredentials(user, cfg, roles, request.RememberMe);
+            var credentials = CreateLoginCredentials(snapshot.User, cfg, roles, request.RememberMe);
             try
             {
-                if (!await IdentityAuthSessions.CreateAsync(IdentityAuthSessions.Database(http), IdentityAuthSessions.Key(user.Id, credentials.SessionId), credentials.Refresh,
+                if (!await IdentityAuthSessions.CreateAsync(http, IdentityAuthSessions.Key(user.Id, credentials.SessionId), credentials.Refresh,
                     credentials.Refresh is null ? credentials.AccessLifetime : credentials.RefreshLifetime))
                     return IdentityAuthSessions.Unavailable();
             }
@@ -204,7 +205,7 @@ internal static partial class IdentityApiEndpoints
             var uid = TryGetUserId(principal);
             var snapshot = uid is null ? null : await BrowserSessionSnapshot.LoadAsync(db, uid.Value, http.RequestAborted);
             if (snapshot is null || !string.Equals(snapshot.User.AccountStatus, "active", StringComparison.OrdinalIgnoreCase)
-                || snapshot.IsBlocked(DateTimeOffset.UtcNow))
+                || snapshot.IsBlocked(DateTimeOffset.UtcNow) || !MatchesCredential(principal, snapshot.User, cfg))
                 return Unauthorized("Сессия истекла. Войдите заново.");
 
             var refreshToken = ReadCookie(http, "tf_rt");
@@ -215,8 +216,9 @@ internal static partial class IdentityApiEndpoints
             try
             {
                 remembered = refreshPrincipal != null && refreshPrincipal.FindFirstValue("token_type") == "refresh"
+                    && MatchesCredential(refreshPrincipal, snapshot.User, cfg)
                     && TaskForgeRequestSecurity.SessionKey(refreshPrincipal) == key
-                    && await IdentityAuthSessions.MatchesRefreshAsync(IdentityAuthSessions.Database(http), key, refreshToken!);
+                    && await IdentityAuthSessions.MatchesRefreshAsync(http, key, refreshToken!);
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
             return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(access!, ToProfile(snapshot.User, snapshot.Roles), remembered, snapshot.UiSettingsJson));
@@ -234,8 +236,9 @@ internal static partial class IdentityApiEndpoints
             var uid = TryGetUserId(principal);
             if (uid == null)
                 return Unauthorized("Сессия истекла. Войдите заново.");
-            var user = await db.Users.FindAsync(uid.Value);
-            if (user == null || !string.Equals(user.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
+            await using var rememberTransaction = await db.Database.BeginTransactionAsync(http.RequestAborted);
+            var user = await db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\"={uid.Value} FOR UPDATE").AsNoTracking().SingleOrDefaultAsync(http.RequestAborted);
+            if (user == null || !MatchesCredential(principal, user, cfg) || !string.Equals(user.AccountStatus, "active", StringComparison.OrdinalIgnoreCase))
                 return Unauthorized("Сессия истекла. Войдите заново.");
             var block = await db.BlockedAccounts.AsNoTracking().FirstOrDefaultAsync(x => x.UserId == user.Id);
             if (block != null && (!block.ExpiresAtUtc.HasValue || block.ExpiresAtUtc > DateTimeOffset.UtcNow))
@@ -249,11 +252,12 @@ internal static partial class IdentityApiEndpoints
             var refresh = request.RememberMe ? CreateJwt(user, cfg, refreshLifetime, "refresh", await RolesForUser(db, user), sessionId) : null;
             try
             {
-                if (!await IdentityAuthSessions.ChangeRememberAsync(IdentityAuthSessions.Database(http), key, refresh,
+                if (!await IdentityAuthSessions.ChangeRememberAsync(http, key, refresh,
                     request.RememberMe ? refreshLifetime : accessLifetime))
                     return Unauthorized("Сессия истекла. Войдите заново.");
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
+            await rememberTransaction.CommitAsync(http.RequestAborted);
             if (refresh is not null) SetRefreshCookie(http, refresh, refreshLifetime);
             else ClearRefreshCookie(http);
             return Microsoft.AspNetCore.Http.Results.Ok(new { rememberMe = request.RememberMe });
@@ -271,6 +275,12 @@ internal static partial class IdentityApiEndpoints
 
             if (RateLimitResult(http, await CheckAuthAccountAsync(http, "refresh", uid.Value)) is { } limited) return limited;
 
+            // Serialize refresh with password writers and new blocks, so a
+            // pre-change refresh cannot mint a fresh token after the change.
+            await using var refreshTransaction = await db.Database.BeginTransactionAsync(http.RequestAborted);
+            var locked = await db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\"={uid.Value} FOR UPDATE")
+                .AsNoTracking().SingleOrDefaultAsync(http.RequestAborted);
+            if (locked is null || !MatchesCredential(principal, locked, cfg)) return Unauthorized("Сессия истекла. Войдите заново.");
             var snapshot = await BrowserSessionSnapshot.LoadAsync(db, uid.Value, http.RequestAborted);
             var user = snapshot?.User;
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
@@ -303,10 +313,11 @@ internal static partial class IdentityApiEndpoints
             var credentials = CreateLoginCredentials(user, cfg, roles, true, sid);
             try
             {
-                if (!await IdentityAuthSessions.RotateAsync(IdentityAuthSessions.Database(http), key, oldRefresh!, credentials.Refresh!, credentials.RefreshLifetime))
+                if (!await IdentityAuthSessions.RotateAsync(http, key, oldRefresh!, credentials.Refresh!, credentials.RefreshLifetime))
                     return Unauthorized("Сессия истекла или refresh-токен уже использован. Войдите заново.");
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
+            await refreshTransaction.CommitAsync(http.RequestAborted);
             SetAuthCookies(http, credentials.Access, credentials.Refresh, credentials.AccessLifetime, credentials.RefreshLifetime);
             return Microsoft.AspNetCore.Http.Results.Ok(BrowserSessionInfo(credentials.Access, ToProfile(user, roles), true, snapshot!.UiSettingsJson));
         });
@@ -329,7 +340,7 @@ internal static partial class IdentityApiEndpoints
             }
             try
             {
-                foreach (var key in keys) await IdentityAuthSessions.RevokeAsync(IdentityAuthSessions.Database(http), key);
+                foreach (var key in keys) await IdentityAuthSessions.RevokeAsync(http, key);
             }
             catch (Exception ex) when (ex is RedisException or InvalidOperationException) { return IdentityAuthSessions.Unavailable(); }
             ClearAuthCookies(http);

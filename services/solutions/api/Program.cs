@@ -41,6 +41,8 @@ builder.Services.AddSingleton<NodeTopEnergy>();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
+if (builder.Configuration.GetValue("Cluster:NodeLocalRedis", false) && !builder.Configuration.GetValue("Database:MigrationJobOnly", false))
+    TaskForge.Cluster.NodeEventFanout.Add(builder.Services, "solutions-api");
 builder.Services.AddSingleton<TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal>());
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));

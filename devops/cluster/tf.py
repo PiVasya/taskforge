@@ -323,16 +323,14 @@ def live_api_access(c, kube):
 
 
 def secret_values(c, raw):
-    require(set(raw) == {'jwt', 'internal', 'redis', 'rabbit', 's3Access', 's3Secret', 's3Admin', 'sqlPostgres', 'sqlMysql', 'sqlMarker'},
+    require(set(raw) - {'redis'} == {'jwt', 'internal', 'rabbit', 's3Access', 's3Secret', 's3Admin', 'sqlPostgres', 'sqlMysql', 'sqlMarker'},
             'Application credentials file has missing or extra fields')
     require(all(isinstance(value, str) and len(value) >= 48 and all(ch in '0123456789abcdef' for ch in value) for value in raw.values()),
             'Invalid private credential format')
-    redis = 'redis:6379,password=' + raw['redis'] + ',abortConnect=false'
     return {
         'taskforge-app-secrets': {'Jwt__Key': raw['jwt'], 'Jwt__SigningKey': raw['jwt'],
             'InternalApi__Key': raw['internal'], 'TaskForgeInternalApi__ApiKey': raw['internal'], 'TaskForge__InternalKey': raw['internal'],
-            'ConnectionStrings__Redis': redis, 'Redis__ConnectionString': redis, 'RabbitMq__Password': raw['rabbit'],
-            'REDIS_PASSWORD': raw['redis'], 'RABBITMQ_PASSWORD': raw['rabbit'], 'S3__AccessKey': raw['s3Access'], 'S3__SecretKey': raw['s3Secret']},
+            'RabbitMq__Password': raw['rabbit'], 'RABBITMQ_PASSWORD': raw['rabbit'], 'S3__AccessKey': raw['s3Access'], 'S3__SecretKey': raw['s3Secret']},
         'taskforge-s3-secrets': {'S3_ACCESS_KEY': raw['s3Access'], 'S3_SECRET_KEY': raw['s3Secret'], 'S3_ADMIN_PASSWORD': raw['s3Admin']},
         'taskforge-sql-secrets': {'SQL_POSTGRES_PASSWORD': raw['sqlPostgres'], 'SQL_MYSQL_PASSWORD': raw['sqlMysql'],
             'SQL_SANDBOX_MARKER': raw['sqlMarker'], 'SQL_POSTGRES_RUNTIME_DIGEST': c['sqlImages']['postgres'].split('@')[1],
@@ -367,17 +365,79 @@ def ensure_energy_secret(c, state, kube):
     ensure_secret(c, kube, name, values)
 
 
+def ensure_node_cache_secret(c, state, kube):
+    name = 'taskforge-node-cache-redis'
+    path = state / 'node-cache-redis-credentials.json'
+    if not path.exists():
+        require(not kube.get('secret', name, c['namespace']), 'Restore original node-cache-redis-credentials.json; no automatic rotation')
+        json_new(path, {'password': secrets.token_hex(32)})
+    private_file(path)
+    raw = json.loads(path.read_text())
+    require(isinstance(raw, dict) and set(raw) == {'password'} and isinstance(raw['password'], str)
+            and len(raw['password']) == 64 and all(ch in '0123456789abcdef' for ch in raw['password']), 'Invalid node-cache Redis credential')
+    password = raw['password']
+    connection = 'node-cache-redis:6379,password=' + password + ',abortConnect=false'
+    ensure_secret(c, kube, name, {'password': password, 'REDIS_PASSWORD': password,
+                  'ConnectionStrings__Redis': connection, 'Redis__ConnectionString': connection})
+
+
+def retired_redis(c, kube):
+    result = []
+    for kind, name in (('deployment','redis'), ('service','redis'), ('persistentvolumeclaim','redis-data')):
+        obj = kube.get(kind, name, c['namespace'])
+        if obj:
+            require(owned(c, obj), 'Foreign Redis resource; refuse removal: '+kind+'/'+name)
+            result.append((kind, name))
+    return result
+
+
+def retire_redis(c, state, kube):
+    # Called only after reviewed migrations, rollout, and DB verification.
+    # The explicit operator flag acknowledges loss of old sessions and tickets.
+    for kind, name in retired_redis(c, kube):
+        kube.run('-n', c['namespace'], 'delete', kind+'/'+name, '--wait=true', timeout=120)
+    path = state/'application-credentials.json'
+    private_file(path)
+    raw = json.loads(path.read_text())
+    clean = secret_values(c, raw)['taskforge-app-secrets']
+    old = kube.get('secret','taskforge-app-secrets',c['namespace'])
+    require(old and owned(c, old), 'Missing owned application secret')
+    data = {k: base64.b64encode(v.encode()).decode() for k,v in clean.items()}
+    if old.get('data') != data:
+        require('redis' in raw, 'Unexpected application secret difference')
+        conn = 'redis:6379,password='+raw['redis']+',abortConnect=false'
+        legacy = dict(clean, ConnectionStrings__Redis=conn, Redis__ConnectionString=conn, REDIS_PASSWORD=raw['redis'])
+        require(old.get('data') == {k:base64.b64encode(v.encode()).decode() for k,v in legacy.items()}, 'Unexpected legacy application secret difference')
+        old['data'] = data
+        kube.run('replace','-f','-', data=old)
+    if 'redis' in raw:
+        del raw['redis']
+        candidate = path.with_name('.application-credentials-'+secrets.token_hex(8))
+        json_new(candidate, raw)
+        os.replace(candidate, path)
+    print('Retired shared Redis deployment, Service, PVC and credential removed.', flush=True)
+
+
 def ensure_secrets(c, state, kube):
     path = state / 'application-credentials.json'
     if not path.exists():
         existing = [kube.get('secret', name, c['namespace']) for name in ('taskforge-app-secrets', 'taskforge-s3-secrets', 'taskforge-sql-secrets')]
         require(not any(existing), 'Existing credentials require the original private application-credentials.json; no regeneration')
         json_new(path, {key: secrets.token_hex(48 if key == 'jwt' else 32) for key in
-                       ('jwt', 'internal', 'redis', 'rabbit', 's3Access', 's3Secret', 's3Admin', 'sqlPostgres', 'sqlMysql', 'sqlMarker')})
+                       ('jwt', 'internal', 'rabbit', 's3Access', 's3Secret', 's3Admin', 'sqlPostgres', 'sqlMysql', 'sqlMarker')})
     private_file(path)
-    for name, values in secret_values(c, json.loads(path.read_text())).items():
+    raw = json.loads(path.read_text())
+    for name, values in secret_values(c, raw).items():
+        if name == 'taskforge-app-secrets' and 'redis' in raw:
+            old = kube.get('secret', name, c['namespace'])
+            connection = 'redis:6379,password=' + raw['redis'] + ',abortConnect=false'
+            legacy = dict(values, ConnectionStrings__Redis=connection, Redis__ConnectionString=connection, REDIS_PASSWORD=raw['redis'])
+            encoded = {k: base64.b64encode(v.encode()).decode() for k,v in legacy.items()}
+            if old and owned(c, old) and old.get('data') == encoded:
+                continue # keep legacy credential until all new APIs are ready
         ensure_secret(c, kube, name, values)
     ensure_energy_secret(c, state, kube)
+    ensure_node_cache_secret(c, state, kube)
     key = state / 'code-analyzer-private.pem'
     if not key.exists():
         require(not kube.get('secret', 'taskforge-code-analyzer-private', c['namespace'])
@@ -505,7 +565,7 @@ def prune_workloads(c, kube, directory):
     current = kube.get('deployments,daemonsets', namespace=c['namespace'])
     for value in current['items']:
         identity = value['kind'], value['metadata']['name']
-        if identity not in desired and owned(c, value):
+        if identity not in desired and owned(c, value) and identity != ('Deployment','redis'):
             print('Removing retired owned workload: ' + '/'.join(identity), flush=True)
             kube.run('-n', c['namespace'], 'delete', '/'.join(identity), '--wait=true', timeout=120)
 
@@ -514,7 +574,7 @@ def read_schema(c, config_path):
     raw = subprocess.check_output([sys.executable, str(DATABASE), 'schema-status', str(config_path)], env=environment(c))
     status = json.loads(raw)
     require(isinstance(status, dict) and set(status) == set(SERVICES)
-            and all(value in ('empty', 'current', 'deferred') for value in status.values()),
+            and all(value in ('empty', 'current', 'deferred', 'additive') for value in status.values()),
             'Unexpected database schema status')
     return status
 
@@ -569,7 +629,7 @@ def schema_plan(c, kube, directory, status, *, existing_release):
         live = kube.get('deployments,daemonsets', namespace=c['namespace'])
         require(live is not None and all(v['metadata']['name'] in infra for v in live['items']),
                 'Existing application controllers with empty databases; stop and inspect before initialization')
-    return {s+'-api' for s in empty}, pending
+    return {s+'-api' for s in empty | {s for s in active if status[s]=='additive'}}, pending
 
 
 def rollout_backup_identity(c, record, universe, backup_path, accept_test_data_loss):
@@ -590,7 +650,7 @@ def require_same_backup(record, identity):
             'Retry must use the same backup policy and verified backup (if required)')
 
 
-def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data_loss=False):
+def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data_loss=False, retire_shared_redis=False):
     for name in ('kubectl', 'helm', 'node', 'openssl'):
         require(shutil.which(name), 'Missing operator tool: ' + name)
     images = image_map(images_path)
@@ -608,6 +668,17 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         marker, maintenance_record = (maintenance.read(c, kube) if kube.get('namespace', c['namespace']) else (None, None))
         if kube.get('namespace', c['namespace']):
             no_active_jobs(c, kube)
+        local_cache = any(v['kind']=='Service' and v['metadata']['name']=='node-cache-redis' for v in resources(directory/STAGES[0]))
+        legacy_redis = retired_redis(c, kube) if local_cache and prior else []
+        if local_cache:
+            require(not retire_shared_redis or maintenance_record, '--retire-shared-redis requires active drained maintenance')
+            from schema_transition import validate_redis_migrations
+            validate_redis_migrations(ROOT)
+        if legacy_redis:
+            require(retire_shared_redis and maintenance_record, 'Shared Redis replacement requires drained maintenance and --retire-shared-redis (old sessions/tickets are discarded)')
+            if maintenance_record['phase'] == 'paused':
+                require(all(images.get(s+'-api') != prior['images'].get(s+'-api') for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')),
+                        'Every active API must use a new compatible image before retiring shared Redis')
         db = kube.get('configmap', 'taskforge-yugabyte-state', c['dbNamespace']) if kube.get('namespace', c['dbNamespace']) else None
         before = None
         if db:
@@ -616,6 +687,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
                 before = read_schema(c, config_path)
                 schema_plan(c, kube, directory, before, existing_release=prior)
         require(not prior or before is not None, 'Existing release has no verified ready database state')
+        if before and 'additive' in before.values():
+            require(prior and maintenance_record and retire_shared_redis, 'Reviewed Redis replacement migrations require drained maintenance and --retire-shared-redis')
         if before and 'deferred' in before.values():
             already_compatible = prior and prior['images'] == images and prior.get('schemaContractsPending') == {
                 service: CONTRACTS[service]['migration'] for service in SERVICES if before[service] == 'deferred'}
@@ -630,7 +703,7 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
                 'Active maintenance requires --backup PATH or --accept-test-data-loss; neither option is valid without the maintenance fence')
         if maintenance_record:
             import backup
-            require(before is not None and maintenance_record['schema'] == before and not any(
+            require(before is not None and all(before[s] == old or maintenance_record['phase']=='updating' and old=='additive' and before[s]=='current' for s,old in maintenance_record['schema'].items()) and not any(
                 before[s] == 'empty' for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')),
                 'Maintenance release must retain the existing compatible schema')
             phase = maintenance_record['phase']
@@ -647,8 +720,10 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
             identity = rollout_backup_identity(c, maintenance_record, db['data']['universeUuid'], backup_path, accept_test_data_loss)
             if phase == 'updating':
                 require_same_backup(maintenance_record, identity)
+                require(bool(maintenance_record.get('retireSharedRedis')) == retire_shared_redis, 'Retry must preserve the Redis cutover decision')
             else:
                 maintenance_record.update(phase='updating', targetRelease=release_id(images), **identity)
+                if retire_shared_redis: maintenance_record['retireSharedRedis'] = True
                 maintenance.write(c, kube, maintenance_record, marker)
         guard(c, state, kube, initialize=True)
         reconcile_labels(c, kube)
@@ -675,6 +750,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
             if s+'-api' in selected:
                 expected[s] = 'current'
         require(final == expected, 'Unexpected schema state after release; do not mark release complete')
+        if local_cache and retire_shared_redis:
+            retire_redis(c, state, kube)
         save_release(c, kube, images, pending)
         if maintenance_record:
             kube.run('-n', c['namespace'], 'delete', 'configmap/'+maintenance.NAME, '--wait=true')
@@ -692,6 +769,7 @@ def schema_finalize(c, config_path, state, images_path, backup_path=None, *, acc
     marker, record = maintenance.read(c, kube)
     require(record and record['phase'] in ('paused', 'contracting'), 'Enter drained maintenance before finalizing a schema contract')
     prior = release_record(c, kube)
+    require('additive' not in record['schema'].values(), 'Deploy the additive Redis replacement before finalizing a destructive contract')
     pending = {service: CONTRACTS[service]['migration'] for service in SERVICES if record['schema'][service] == 'deferred'}
     require(pending and record['release']['images'] == images and record['release'].get('schemaContractsPending') == pending,
             'Deploy the compatible application release first; cannot finalize against old images')
@@ -811,6 +889,8 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
         shutil.copy2(source, target)
     if (ROOT / 'services').exists():
         validate_contract_source(ROOT)
+        from schema_transition import validate_redis_migrations
+        validate_redis_migrations(ROOT)
     catalog_path = destination / CATALOG
     catalog_path.parent.mkdir(parents=True, exist_ok=True)
     catalog_path.write_text(json.dumps(catalog(ROOT), indent=2) + '\n')
@@ -1034,6 +1114,7 @@ def main(argv=None):
     show.add_argument('out', type=Path)
     commands.add_parser('release', help='resolve compatible CI images in a source checkout')
     start = commands.add_parser('up', help='deploy to the already enrolled one-cluster target')
+    start.add_argument('--retire-shared-redis', action='store_true', help='explicitly discard old Redis sessions/tickets and retire the shared cache after verified rollout')
     start.add_argument('--serve', action='store_true', help='after rollout, list configured VPN sites or open the legacy loopback lab site')
     start_backup = start.add_mutually_exclusive_group()
     start_backup.add_argument('--backup', type=Path, help='verified backup for the active drained maintenance window')
@@ -1107,7 +1188,7 @@ def main(argv=None):
             print(f"Namespaces: {c['namespace']} / {c['dbNamespace']}")
             for node in c['nodes']:
                 print(node['name'] + ' ' + node['vpnAddress'] + ' ' + ','.join(k for k, v in node['roles'].items() if v))
-            print('Persistent Redis/RabbitMQ/SeaweedFS node: ' + c['storageNode'])
+            print('Persistent RabbitMQ/SeaweedFS node: ' + c['storageNode'])
             print('Existing independent clusters are not merged or uninstalled by these commands.')
             print('Geographically separated embedded-etcd servers need a separate latency/failure assessment; K3s recommends servers in one location.')
         elif args.command == 'render':
@@ -1138,7 +1219,7 @@ def main(argv=None):
                 guard(prior, state, Kube(prior), allow_unbound=True)
             install(c, state, args.node)
         elif args.command == 'up':
-            up(c, args.config, state, images, backup_path=args.backup, accept_test_data_loss=args.accept_test_data_loss)
+            up(c, args.config, state, images, backup_path=args.backup, accept_test_data_loss=args.accept_test_data_loss, retire_shared_redis=args.retire_shared_redis)
         elif args.command == 'maintenance':
             kube = Kube(c)
             guard(c, state, kube, initialize=False)

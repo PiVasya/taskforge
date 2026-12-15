@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using StackExchange.Redis;
+using Npgsql;
 
 namespace TaskForge.Identity.Api.Services.Security;
 
@@ -28,7 +29,8 @@ public sealed class IdentityAuthRateLimiter(IServiceProvider services, ILogger<I
         return { count, ttl }
         """;
 
-    private readonly IConnectionMultiplexer? _redis = services.GetService<IConnectionMultiplexer>();
+    private readonly IConnectionMultiplexer? _redis = services.GetService<IConfiguration>()?.GetValue("Cluster:NodeLocalRedis", false) == true
+        ? null : services.GetService<IConnectionMultiplexer>();
 
     // Called before database lookup, token validation, or expensive password
     // hashing. The gateway replaces X-TaskForge-Client-IP; Identity is private
@@ -74,6 +76,8 @@ public sealed class IdentityAuthRateLimiter(IServiceProvider services, ILogger<I
     private async Task<IdentityRateLimitDecision> IncrementAsync(string key, int limit, TimeSpan window, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (services.GetService<IConfiguration>()?.GetValue("Cluster:NodeLocalRedis", false) == true)
+            return await IncrementSqlAsync(key, limit, window, ct);
         if (_redis is null) return new(false, limit, 0, 5, true);
         try
         {
@@ -88,6 +92,56 @@ public sealed class IdentityAuthRateLimiter(IServiceProvider services, ILogger<I
             if (count < 1 || count > limit + 1L || ttl < 0)
                 throw new InvalidOperationException("Invalid rate limiter counter.");
             return new(count <= limit, limit, (int)System.Math.Max(0, limit - count), count <= limit ? 0 : (int)System.Math.Max(1, ttl));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning("Auth rate limiter unavailable: {ErrorType}", ex.GetType().Name);
+            return new(false, limit, 0, 5, true);
+        }
+    }
+
+    private long nextCleanup;
+    private async Task<IdentityRateLimitDecision> IncrementSqlAsync(string key, int limit, TimeSpan window, CancellationToken ct)
+    {
+        try
+        {
+            var seconds = System.Math.Max(1, (int)System.Math.Ceiling(window.TotalSeconds));
+            var source = services.GetRequiredService<NpgsqlDataSource>();
+            await using var cmd = source.CreateCommand("""
+                INSERT INTO "IdentityRateWindows" AS w ("Key", "Count", "ExpiresAt")
+                VALUES (@key, 1, CURRENT_TIMESTAMP + @seconds * INTERVAL '1 second')
+                ON CONFLICT ("Key") DO UPDATE SET
+                  "Count" = CASE WHEN w."ExpiresAt" <= CURRENT_TIMESTAMP THEN 1 ELSE LEAST(w."Count" + 1, @limit + 1) END,
+                  "ExpiresAt" = CASE WHEN w."ExpiresAt" <= CURRENT_TIMESTAMP THEN CURRENT_TIMESTAMP + @seconds * INTERVAL '1 second' ELSE w."ExpiresAt" END
+                RETURNING "Count", GREATEST(1, CEIL(EXTRACT(EPOCH FROM ("ExpiresAt" - CURRENT_TIMESTAMP))))::int
+                """);
+            cmd.Parameters.AddWithValue("key", key);
+            cmd.Parameters.AddWithValue("seconds", seconds);
+            cmd.Parameters.AddWithValue("limit", limit);
+            int count, ttl;
+            await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            {
+                if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Missing counter result.");
+                count = reader.GetInt32(0); ttl = reader.GetInt32(1);
+            }
+            // Traffic-triggered, bounded expiration cleanup, not idle polling.
+            var now = Environment.TickCount64;
+            var next = Interlocked.Read(ref nextCleanup);
+            if (now >= next && Interlocked.CompareExchange(ref nextCleanup, now + 60_000, next) == next)
+            {
+                try
+                {
+                    await using var cleanup = source.CreateCommand("""
+                        DELETE FROM "IdentityRateWindows" WHERE "Key" IN
+                        (SELECT "Key" FROM "IdentityRateWindows" WHERE "ExpiresAt" <= CURRENT_TIMESTAMP ORDER BY "ExpiresAt" LIMIT 500)
+                        AND "ExpiresAt" <= CURRENT_TIMESTAMP
+                        """);
+                    await cleanup.ExecuteNonQueryAsync(ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                { logger.LogWarning("Rate window cleanup deferred: {ErrorType}", ex.GetType().Name); }
+            }
+            return new(count <= limit, limit, System.Math.Max(0, limit - count), count <= limit ? 0 : ttl);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

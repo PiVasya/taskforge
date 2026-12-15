@@ -9,6 +9,7 @@
     <AssemblyName>TaskForge.Support.Api</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="RabbitMQ.Client" Version="7.2.1" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.8">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
@@ -28,5 +29,12 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../shared/Database/PersistentDatabasePool.cs" Link="Shared/Database/PersistentDatabasePool.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Security/NodeSessionValidation.cs" Link="Shared/Security/NodeSessionValidation.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../shared/Cluster/NodeEventFanout.cs" Link="Shared/Cluster/NodeEventFanout.cs" />
+    <Compile Include="../../shared/Cluster/NodeHubLifetimeManager.cs" Link="Shared/Cluster/NodeHubLifetimeManager.cs" />
   </ItemGroup>
 </Project>

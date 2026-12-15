@@ -32,7 +32,7 @@ def is_gateway(name):
 
 
 def infrastructure(c):
-    return {'redis', 'rabbitmq', 'seaweedfs', 'sql-postgres', 'sql-mysql', *(
+    return {'redis', 'rabbitmq', 'seaweedfs', 'sql-postgres', 'sql-mysql', *('cache-redis-'+hashlib.sha256(n['name'].encode()).hexdigest()[:16] for n in c['nodes'] if n['roles']['fullApi'] or n['roles']['compute'] or n['name']==c['storageNode']), *(
         'energy-redis-'+hashlib.sha256(n['name'].encode()).hexdigest()[:16]
         for n in c['nodes'] if n['roles']['fullApi'])}
 
@@ -166,7 +166,7 @@ def pause(c, kube, release, schema, *, ack):
                 if kind == 'Deployment':
                     item['replicas'] = actual['spec'].get('replicas', 1)
                 paused[name] = item
-        require(any(is_gateway(n) for n in paused) and 'solutions-api' in paused and {'redis','rabbitmq','seaweedfs'} <= set(infra),
+        require(any(is_gateway(n) for n in paused) and 'solutions-api' in paused and {'rabbitmq','seaweedfs'} <= set(infra) and ('redis' in infra or any(n.startswith('cache-redis-') for n in infra)),
                 'Unexpected application/infra inventory; refuse maintenance')
         record = {'version': 1, 'clusterId': c['clusterId'], 'nonce': secrets.token_hex(16), 'phase': 'pausing',
                   'release': release, 'schema': schema, 'paused': paused, 'infra': infra}

@@ -25,6 +25,24 @@ internal static partial class IdentityApiEndpoints
 {
     private static WebApplication MapInternalEndpoints(WebApplication app)
     {
+        app.MapPost("/api/internal/auth/session-state", async (TaskForge.Cluster.NodeSessionRequest request, HttpContext http, IConfiguration cfg) =>
+        {
+            if (!TaskForge.Cluster.NodeSessionValidation.Enabled(cfg)) return Results.NotFound();
+            var site = TaskForge.Cluster.NodeSessionValidation.LocalSite(cfg);
+            if (request.Site != site) return Results.NotFound();
+            if (request.UserId == Guid.Empty || request.SessionId == Guid.Empty) return Results.BadRequest();
+            try { return Results.Ok(new TaskForge.Cluster.NodeSessionState(site, await TaskForge.Cluster.NodeSessionValidation.LocalActiveAsync(http.RequestServices, request.UserId, request.SessionId))); }
+            catch (Exception) { return Results.StatusCode(503); }
+        });
+        app.MapPost("/api/internal/auth/revoke-site", async (TaskForge.Cluster.NodeRevokeRequest request, HttpContext http, IConfiguration cfg) =>
+        {
+            if (!TaskForge.Cluster.NodeSessionValidation.Enabled(cfg)) return Results.NotFound();
+            var site = TaskForge.Cluster.NodeSessionValidation.LocalSite(cfg);
+            if (site == request.ExcludeSite) return Results.NotFound();
+            if (request.UserId == Guid.Empty) return Results.BadRequest();
+            var revoked = await TaskForge.Identity.Api.Services.Security.AccountSessionRevocation.TryLocalAsync(http.RequestServices, request.UserId, "peer-revoke");
+            return Results.Ok(new TaskForge.Cluster.NodeRevokeResult(site, revoked));
+        });
         app.MapPost("/api/internal/users/summaries", async (UserIdsRequest request, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, ILogger<Program> logger, CancellationToken ct) =>
         {
             var ids = (request.UserIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(1000).OrderBy(x => x).ToArray();

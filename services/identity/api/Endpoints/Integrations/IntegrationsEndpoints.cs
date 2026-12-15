@@ -32,7 +32,7 @@ internal static partial class IdentityApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(TelegramStatus(user, cfg));
         });
 
-        app.MapPost("/api/integrations/telegram/code", async (HttpContext http, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, CancellationToken ct) =>
+        app.MapPost("/api/integrations/telegram/code", async (HttpContext http, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, TaskForge.Identity.Api.Services.Security.IdentityAuthRateLimiter limiter, CancellationToken ct) =>
         {
             var user = await FindCurrentUserAsync(http, db, cfg);
             if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
@@ -42,7 +42,7 @@ internal static partial class IdentityApiEndpoints
             }
             var now = DateTimeOffset.UtcNow;
             var issueThrottle = await TryConsumeTelegramThrottleAsync(
-                cache,
+                limiter, cfg, cache,
                 $"tg-code:{user.Id}",
                 TelegramCodeIssueLimit(cfg),
                 TimeSpan.FromMinutes(TelegramCodeIssueWindowMinutes(cfg)),
@@ -109,7 +109,7 @@ internal static partial class IdentityApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(TelegramStatus(user, cfg));
         });
 
-        app.MapPost("/api/internal/integrations/telegram/confirm", async (TelegramConfirmRequest req, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, CancellationToken ct) =>
+        app.MapPost("/api/internal/integrations/telegram/confirm", async (TelegramConfirmRequest req, IdentityDbContext db, IDistributedCache cache, IConfiguration cfg, TaskForge.Identity.Api.Services.Security.IdentityAuthRateLimiter limiter, CancellationToken ct) =>
         {
             var normalized = NormalizeTelegramCode(req.Code);
             if (string.IsNullOrWhiteSpace(normalized) || req.ChatId == 0)
@@ -119,7 +119,7 @@ internal static partial class IdentityApiEndpoints
 
             var now = DateTimeOffset.UtcNow;
             var confirmThrottle = await TryConsumeTelegramThrottleAsync(
-                cache,
+                limiter, cfg, cache,
                 $"tg-confirm:{req.ChatId}",
                 TelegramConfirmAttemptLimit(cfg),
                 TimeSpan.FromMinutes(TelegramConfirmAttemptWindowMinutes(cfg)),
@@ -221,13 +221,18 @@ internal static partial class IdentityApiEndpoints
     private static int TelegramConfirmAttemptWindowMinutes(IConfiguration cfg) => Math.Clamp(cfg.GetValue("Telegram:ConfirmAttemptWindowMinutes", 5), 1, 1440);
 
     private static async Task<(bool Allowed, int RetryAfterSeconds)> TryConsumeTelegramThrottleAsync(
-        IDistributedCache cache,
+        TaskForge.Identity.Api.Services.Security.IdentityAuthRateLimiter limiter, IConfiguration cfg, IDistributedCache cache,
         string key,
         int limit,
         TimeSpan window,
         DateTimeOffset now,
         CancellationToken ct)
     {
+        if (cfg.GetValue("Cluster:NodeLocalRedis", false))
+        {
+            var decision = await limiter.CheckChallengeAsync("messenger-link", key, limit, window, ct);
+            return (decision.Allowed, decision.RetryAfterSeconds);
+        }
         var cacheKey = $"identity:telegram-link-throttle:{key}";
         var nowMs = now.ToUnixTimeMilliseconds();
         var windowMs = Math.Max(1, (long)Math.Ceiling(window.TotalMilliseconds));

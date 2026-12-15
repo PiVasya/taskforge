@@ -60,7 +60,7 @@ Cloudflare не настраиваются. Для обычного production H
 EndpointSlice и проверяет ready endpoints и `hints.forNodes`; это не
 доказательство реального маршрута. YSQL и специальные `*-energy` Services
 по-прежнему строго Local без remote fallback (раздельные бюджеты энергии).
-Shared Redis/RabbitMQ/SeaweedFS, follower reads и runner pools не меняются.
+RabbitMQ/SeaweedFS, follower reads и runner pools этим шагом не меняются.
 Для конкретного API-запроса смотрим заголовок `X-TaskForge-Gateway-Node`,
 берём `X-TaskForge-Trace-Id` и выполняем:
 
@@ -379,9 +379,17 @@ Deployment/DaemonSet, которых больше нет в конфигурац
   это общий пул одного namespace и общей сети Service.
 - Yugabyte использует один RF3 universe внутри одного кластера. Проверки SQL
   включают корректные и некорректные пароли и запрет доступа к чужой сервисной базе.
-- Общий Redis, RabbitMQ и SeaweedFS имеют по одному постоянному экземпляру
-  на `storageNode`. Общий Redis пока сохраняет сессии, ограничения, доставку
-  событий и остальные существующие функции; его нельзя отключать.
+- RabbitMQ и SeaweedFS имеют по одному постоянному экземпляру на `storageNode`.
+  Общего Redis в целевом unified-кластере нет. На каждой ноде с API/compute
+  (и storageNode) независимый `cache-redis-<hash>` с `emptyDir`, без AOF/RDB,
+  128 MiB maxmemory, `allkeys-lru`. `node-cache-redis` — только Service с
+  `internalTrafficPolicy: Local`, без перенаправления на чужой Redis.
+  Отсутствие кэша не является разрешением на пропуск авторизации.
+  Сессии, лимиты входа, восстановление пароля и блокировки принадлежат Identity DB;
+  билеты интерактивных запусков и leases результатов — Execution DB.
+  Межузловые эфемерные уведомления используют существующий RabbitMQ fanout;
+  долгоживущие соединения и группы хабов остаются локальными.
+  Ключи JWT и DB credentials не меняются. Старые Redis-сессии/билеты не переносятся.
 - Для энергии заданий (`tasks`) и рейтинга (`top`) на каждой full-API ноде есть отдельный
   `energy-redis-<hash>` Deployment и локальный Service с единственным
   селектором. Redis независимы, без репликации, AOF/RDB и PVC; `noeviction`,
@@ -400,7 +408,7 @@ Deployment/DaemonSet, которых больше нет в конфигурац
   Не применять сгенерированную EF-миграцию удаления `UserQuotaBuckets`, пока
   все API и фоновые обработчики старых версий не заменены Redis-версией и
   не проверены. Удаление прежних остатков энергии сознательное, перенос не нужен.
-  Общий Redis пока обслуживает другие функции; не удалять его.
+  Общий Redis не используется после завершённого cutover ниже.
 - YSQL TCP endpoint локальный; fullApi и storageNode требуют database-роль.
   Это не гарантирует локальные tablet reads. Follower reads не включены.
   Целевая классификация и условия включения: `docs/architecture/YSQL_READ_POLICY.md`.
@@ -421,3 +429,43 @@ Deployment/DaemonSet, которых больше нет в конфигурац
 [embedded etcd](https://docs.k3s.io/installation/ha-embedded),
 [географически распределённые ноды](https://docs.k3s.io/networking/distributed-multicloud),
 [сетевые требования](https://docs.k3s.io/installation/requirements).
+
+
+### Однократная замена общего Redis в существующем unified-кластере
+
+Сгенерировать штатные EF-миграции (без ручного редактирования snapshots):
+
+```bash
+./scripts/generate-migrations.sh MoveGlobalRedisState identity,execution
+python3 scripts/ci/refresh-database-table-ownership.py identity
+python3 scripts/ci/refresh-database-table-ownership.py execution
+python3 scripts/ci/check-database-table-ownership.py
+```
+
+Проверить Up обеих миграций: только создание новых таблиц и их индексов.
+Выполнить .NET build и реальные stateful tests; дождаться совместимых CI images.
+Не применять патч к работающему кластеру без этих проверок.
+Затем `tf release`, закончить активные операции, `tf maintenance enter --ack drained`.
+Для одноразового disposable test-кластера `tf up --accept-test-data-loss --retire-shared-redis`;
+для остальных — обязательный проверенный backup и `--backup PATH --retire-shared-redis`.
+Старые сессии, одноразовые билеты и окна лимитов сбрасываются. Удаление прежнего
+`redis` Deployment, Service, PVC и его пароля выполняется только после новых
+API и проверки DB. Повторный запуск требует того же release и режима backup.
+Сохраните приватный `node-cache-redis-credentials.json`.
+Сессии и токены принадлежат конкретному физическому узлу. Подпись, issuer и audience
+различаются по узлам; токен другого входного сайта не принимается. Gateway заменяет
+X-TaskForge-Site на собственный nodeName. Штатный запрос проверяет только локальное
+поколение сессии одним Redis Lua-скриптом, без Identity HTTP/SQL и без проверки
+blocked-ключа. При аварийном удалённом вызове API возможна проверка через Identity
+исходного сайта; Redis не реплицируется и сессия не переносится. Если Identity
+самого сайта недоступен, его браузерные auth-запросы возвращают 503, не 401;
+внутренние API продолжают обычный fallback. Блокировка сохраняется в SQL, вход,
+refresh и remember проверяют её в SQL. После блокировки выполняются ограниченные
+по времени попытки отзыва на всех готовых Identity, без фонового опроса.
+Пропущенный отзыв оставляет уже выданный access-токен действительным до его срока
+(по умолчанию 120 минут); открытые WebSocket/SSE могут жить дольше. Refresh после
+смены пароля не принимается благодаря подписанному credential marker. Локальный
+Redis непостоянный, при его потере нужно войти заново. Политика noeviction не
+вытесняет сессии из-за кэша; при заполнении новые сессии не создаются.
+Проверять время и фактическую маршрутизацию повторно. Старый общий Redis отсутствует
+в unified-целевой конфигурации; RF1 использует единственный локальный Redis.

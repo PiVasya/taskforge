@@ -172,6 +172,7 @@ internal static partial class IdentityApiEndpoints
             Guid userId,
             IdentityDbContext db,
             IDistributedCache cache,
+            TaskForge.Identity.Api.Services.Security.PasswordRecoveryState recovery, IConfiguration cfg,
             CancellationToken ct) =>
         {
             var user = await db.Users.FirstOrDefaultAsync(x => x.Id == userId, ct);
@@ -186,7 +187,8 @@ internal static partial class IdentityApiEndpoints
                 user.PrimaryMessenger = user.DiscordUserId == null ? null : "discord";
             await db.TelegramLinkCodes.Where(x => x.UserId == userId).ExecuteDeleteAsync(ct);
             await db.SaveChangesAsync(ct);
-            await TaskForgeLatency.MeasureAsync("cache", "remove", () => cache.RemoveAsync(PasswordRecoveryUserChallengeKey(userId), ct));
+            if (cfg.GetValue("Cluster:NodeLocalRedis", false)) await recovery.RemoveAsync(PasswordRecoveryUserChallengeKey(userId), ct);
+            else await TaskForgeLatency.MeasureAsync("cache", "remove", () => cache.RemoveAsync(PasswordRecoveryUserChallengeKey(userId), ct));
 
             var roles = await db.UserFeatureRoles.AsNoTracking().Where(x => x.UserId == userId).Select(x => x.Code).ToListAsync(ct);
             var block = await db.BlockedAccounts.AsNoTracking().FirstOrDefaultAsync(x => x.UserId == userId, ct);

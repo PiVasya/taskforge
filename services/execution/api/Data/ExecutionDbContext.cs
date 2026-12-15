@@ -12,6 +12,19 @@ public sealed class ExecutionDbContext(DbContextOptions<ExecutionDbContext> opti
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
+        modelBuilder.Entity<ExecutionInteractiveReservation>(entity =>
+        {
+            entity.ToTable("ExecutionInteractiveReservations");
+            entity.HasKey(x => x.Id);
+            entity.HasIndex(x => new { x.UserId, x.ExpiresAt });
+            entity.HasIndex(x => x.ExpiresAt);
+        });
+        modelBuilder.Entity<ExecutionVerdictLease>(entity =>
+        {
+            entity.ToTable("ExecutionVerdictLeases");
+            entity.HasKey(x => x.JobId);
+            entity.HasIndex(x => x.ExpiresAt);
+        });
         modelBuilder.Entity<ServiceSchemaMarker>(entity =>
         {
             entity.ToTable("ServiceSchemaMarkers");

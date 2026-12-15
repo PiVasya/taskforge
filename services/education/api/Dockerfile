@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/education/api/TaskForge.Education.Api.csproj services/education/api/
 RUN dotnet restore services/education/api/TaskForge.Education.Api.csproj
 COPY services/education/api services/education/api
+COPY services/shared/Security services/shared/Security
 COPY services/shared/Import services/shared/Import
 COPY services/shared/Cluster services/shared/Cluster
 COPY services/shared/Diagnostics services/shared/Diagnostics

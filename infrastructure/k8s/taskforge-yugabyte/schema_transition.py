@@ -15,6 +15,10 @@ CATALOG = 'tools/database-splitter/migration-catalog.json'
 QUOTA_MIGRATION = '20261215052531_RemoveUserQuotaBuckets'
 QUOTA_TABLE = 'UserQuotaBuckets'
 CONTRACTS = {'solutions': {'migration': QUOTA_MIGRATION, 'retiredTables': [QUOTA_TABLE]}}
+# Only these additive tables may be introduced during the drained Redis cutover.
+REDIS_MIGRATION_SUFFIX = '_MoveGlobalRedisState'
+REDIS_ADDITIONS = {'identity': {'IdentityRateWindows', 'IdentityRecoveryRecords'},
+                   'execution': {'ExecutionInteractiveReservations', 'ExecutionVerdictLeases'}}
 HISTORY = '__EFMigrationsHistory'
 MIGRATION_NAME = re.compile(r'\d{14}_[A-Za-z0-9_]+\Z')
 HISTORY_SQL = 'SELECT coalesce(json_agg("MigrationId" ORDER BY "MigrationId"),\'[]\'::json) FROM public."__EFMigrationsHistory";'
@@ -73,6 +77,12 @@ def classify(service, rows, history, expected, tables):
         ownership_plan(service, rows, target)
         require(names == target | {HISTORY}, 'Target schema missing relations in '+service)
         return 'current'
+    additions = REDIS_ADDITIONS.get(service)
+    if additions and expected[-1].endswith(REDIS_MIGRATION_SUFFIX) and history == expected[:-1]:
+        require(additions <= target and names == (target - additions) | {HISTORY},
+                'Unexpected pre-Redis-replacement schema in '+service)
+        ownership_plan(service, rows, target - additions)
+        return 'additive'
     contract = CONTRACTS.get(service)
     if contract and expected[-1] == contract['migration'] and history == expected[:-1]:
         retired = set(contract['retiredTables'])
@@ -109,3 +119,26 @@ def validate_contract_source(root=ROOT):
         require(match is not None, 'Cannot inspect approved contract Up')
         expected = ''.join('migrationBuilder.DropTable(name:"'+t+'");' for t in contract['retiredTables'])
         require(re.sub(r'\s+', '', match.group(1)) == expected, 'Approved contract Up changed; review before deployment')
+
+
+def validate_redis_migrations(root=ROOT):
+    """Never fabricate EF history or accept an arbitrary pending migration."""
+    root = Path(root)
+    expected, tables = catalog(root), target_tables(root)
+    for service, additions in REDIS_ADDITIONS.items():
+        matches = [i for i in expected[service] if i.endswith(REDIS_MIGRATION_SUFFIX)]
+        require(len(matches)==1 and additions <= set(tables[service]),
+                'Generate and review MoveGlobalRedisState EF migrations for identity/execution and refresh ownership inventory before up')
+        if not (root/'services').exists():
+            continue  # source already reviewed during bundle export
+        path = root/'services'/service/'api'/'Migrations'/(matches[0]+'.cs')
+        text = path.read_text(encoding='utf-8-sig')
+        match = re.search(r'protected override void Up\(MigrationBuilder migrationBuilder\)\s*\{(.*?)\}\s*///', text, re.S)
+        require(match is not None, 'Cannot inspect Redis migration Up for '+service)
+        body = match.group(1)
+        operations = re.findall(r'migrationBuilder\.(\w+)\(', body)
+        created = re.findall(r'migrationBuilder\.CreateTable\(\s*name:\s*"([^"]+)"', body)
+        indexed = re.findall(r'migrationBuilder\.CreateIndex\(.*?table:\s*"([^"]+)"', body, re.S)
+        require(len(created)==len(additions) and set(created)==additions and set(operations)<={'CreateTable','CreateIndex'}
+                and len(indexed)==operations.count('CreateIndex') and set(indexed)<=additions,
+                'Unexpected operations in reviewed additive Redis migration for '+service)

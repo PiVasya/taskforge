@@ -158,4 +158,71 @@ public sealed class AuthSessionRegistryTests
         finally { await db.KeyDeleteAsync(new RedisKey[] { oldKey, freshKey, IdentityAuthSessions.GenerationKey(user.Id) }); }
     }
 
+    private static IConfiguration SiteConfig(string site)
+    {
+        var cfg = Config();
+        cfg["Cluster:NodeLocalRedis"] = "true";
+        cfg["Cluster:SessionSite"] = site;
+        cfg["Cluster:SessionSites"] = "node-a,node-b";
+        return cfg;
+    }
+
+    [Fact]
+    public void NodeCredentialsAreDistinctAndOldRefreshCannotSurvivePasswordChange()
+    {
+        var user = new IdentityUser { Id = Guid.NewGuid(), Login = "test", PasswordHash = "old", PasswordSalt = "salt" };
+        var a = SiteConfig("node-a"); var b = SiteConfig("node-b");
+        var creds = IdentityApiCommonService.CreateLoginCredentials(user, a, ["User"], true);
+        Assert.NotNull(IdentityApiAccessService.ValidateToken(creds.Access, a, true));
+        Assert.Null(IdentityApiAccessService.ValidateToken(creds.Access, b, true));
+        Assert.Null(IdentityApiAccessService.ValidateToken(creds.Refresh, b, true));
+        var refresh = IdentityApiAccessService.ValidateToken(creds.Refresh, a, true)!;
+        Assert.True(IdentityApiAccessService.MatchesCredential(refresh, user, a));
+        user.PasswordHash = "new";
+        Assert.False(IdentityApiAccessService.MatchesCredential(refresh, user, a));
+    }
+
+    [RedisFact]
+    [Trait("Category", "Redis")]
+    public async Task SiteSessionsStayInTheirOwnRedisKeyspaceAndRevocationIsExplicit()
+    {
+        // Two separate Redis logical databases are isolated state boundaries in
+        // the disposable Redis fixture. Deployment tests additionally enforce
+        // distinct physical instances and Local-only Services.
+        var optsA = ConfigurationOptions.Parse(RedisFactAttribute.ConnectionString());
+        var optsB = ConfigurationOptions.Parse(RedisFactAttribute.ConnectionString());
+        optsA.DefaultDatabase = 0; optsB.DefaultDatabase = 1;
+        using var redisA = await ConnectionMultiplexer.ConnectAsync(optsA);
+        using var redisB = await ConnectionMultiplexer.ConnectAsync(optsB);
+        var dbA = redisA.GetDatabase(); var dbB = redisB.GetDatabase();
+        var cfgA = SiteConfig("node-a"); var cfgB = SiteConfig("node-b");
+        var user = new IdentityUser { Id = Guid.NewGuid(), Login = "test", Role = "User" };
+        var first = IdentityApiCommonService.CreateLoginCredentials(user, cfgA, ["User"], true);
+        var second = IdentityApiCommonService.CreateLoginCredentials(user, cfgB, ["User"], true);
+        var keyA = IdentityAuthSessions.Key(user.Id, first.SessionId);
+        var keyB = IdentityAuthSessions.Key(user.Id, second.SessionId);
+        using var a = new ServiceCollection().AddSingleton(cfgA).AddSingleton<IConnectionMultiplexer>(redisA).BuildServiceProvider();
+        using var b = new ServiceCollection().AddSingleton(cfgB).AddSingleton<IConnectionMultiplexer>(redisB).BuildServiceProvider();
+        try
+        {
+            Assert.True(await IdentityAuthSessions.CreateAsync(dbA, keyA, first.Refresh, first.RefreshLifetime));
+            Assert.False(await dbB.KeyExistsAsync(keyA));
+            Assert.True(await IdentityAuthSessions.CreateAsync(dbB, keyB, second.Refresh, second.RefreshLifetime));
+            Assert.Equal(204, await AccessAsync(a, first.Access));
+            Assert.Equal(204, await AccessAsync(b, second.Access));
+            Assert.Equal(401, await AccessAsync(b, first.Access));
+            Assert.Equal(401, await AccessAsync(a, second.Access));
+            await IdentityAuthSessions.RevokeAllAsync(dbA, user.Id);
+            Assert.Equal(401, await AccessAsync(a, first.Access));
+            Assert.Equal(204, await AccessAsync(b, second.Access));
+            await IdentityAuthSessions.RevokeAllAsync(dbB, user.Id);
+            Assert.Equal(401, await AccessAsync(b, second.Access));
+        }
+        finally
+        {
+            await dbA.KeyDeleteAsync(new RedisKey[] { keyA, IdentityAuthSessions.GenerationKey(user.Id) });
+            await dbB.KeyDeleteAsync(new RedisKey[] { keyB, IdentityAuthSessions.GenerationKey(user.Id) });
+        }
+    }
+
 }

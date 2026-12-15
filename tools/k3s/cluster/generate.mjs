@@ -75,8 +75,7 @@ export function validateClusterOptions(c,images){
 export {energyRedisName};
 
 function addNodeEnergy(files,config){
- // The old shared Redis still carries security and cross-node events. It must
- // not be removed or repointed until those consumers have a replacement.
+ // Energy remains isolated from ordinary node-local caches.
  const namespace=config.namespace;
  const secret=(name,key)=>({name,valueFrom:{secretKeyRef:{name:'taskforge-energy-redis',key}}});
  for(const n of config.nodes.filter(n=>n.roles.fullApi)){
@@ -144,6 +143,52 @@ function namedCompute(deployment,node){
  return d;
 }
 
+// Each eligible node owns a disposable cache. The single Service is only
+// a DNS/routing abstraction: Local forbids any remote Redis endpoint.
+function nodeLocalCache(files,c){
+ const namespace=c.namespace, label='taskforge.io/node-cache-redis', app='node-cache-redis';
+ files.infra=files.infra.filter(o=>!((o.kind==='Deployment'||o.kind==='Service')&&o.metadata.name==='redis')&&!(o.kind==='PersistentVolumeClaim'&&o.metadata.name==='redis-data'));
+ const config=files.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config');
+ Object.assign(config.data,{Cluster__NodeLocalRedis:'true',Redis__Host:app,
+  Cluster__SessionSites:c.nodes.filter(n=>n.roles.fullApi).map(n=>n.name).join(','),
+  Cluster__SessionIdentityPeers:`identity-api-nodes.${namespace}.svc.${c.clusterDomain}`});
+ // DNS discovery of ready Identity peers. This is used only by rare
+ // revocations and remote API fallback, not by normal authentication.
+ files.infra.push({apiVersion:'v1',kind:'Service',metadata:{name:'identity-api-nodes',namespace},spec:{
+  clusterIP:'None',publishNotReadyAddresses:false,selector:{app:'identity-api'},ports:[{name:'http',port:8080,targetPort:8080}]}});
+ for(const api of files.apps.filter(o=>o.kind==='DaemonSet'&&apiNames.has(o.metadata.name)))
+  podOf(api).containers[0].env.push({name:'Cluster__SessionSite',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}});
+ for(const n of c.nodes.filter(n=>n.roles.fullApi||n.roles.compute||n.name===c.storageNode)){
+  const [d]=energyRedisResources(namespace,n.name,'taskforge-node-cache-redis','password');
+  const name='cache-redis-'+createHash('sha256').update(n.name).digest('hex').slice(0,16);
+  d.metadata.name=name;d.spec.selector.matchLabels={app,[owner]:n.name};
+  d.spec.template.metadata.labels={app,[owner]:n.name,[label]:'true'};
+  // Session generation is security state. Never evict it to make room for cache entries.
+  // Ordinary cache writes may fail and fall back to their source.
+  pin(podOf(d),n.name);files.infra.push(d);
+ }
+ files.infra.push({apiVersion:'v1',kind:'Service',metadata:{name:app,namespace},spec:{type:'ClusterIP',internalTrafficPolicy:'Local',selector:{app,[label]:'true'},ports:[{name:'redis',port:6379,targetPort:'redis'}]}});
+ for(const name of ['lab-same-namespace-ingress','sandbox-no-external-egress']){
+  const p=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name===name);
+  p.spec.podSelector.matchExpressions.push({key:label,operator:'DoesNotExist'});
+ }
+ const trusted=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='sandbox-no-external-egress').spec.podSelector;
+ files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'node-cache-redis-isolation',namespace},spec:{podSelector:{matchLabels:{[label]:'true'}},policyTypes:['Ingress','Egress'],egress:[],ingress:[{from:[{podSelector:{matchExpressions:[...trusted.matchExpressions,{key:'app',operator:'In',values:[...apiNames,'rating-worker','execution-worker']}]}}],ports:[{protocol:'TCP',port:6379}]}]}});
+ // Replace only Redis credentials. Keep broker/storage/JWT keys unchanged;
+ // their controllers must not roll because of a cache replacement.
+ for(const obj of [...files.infra,...files.jobs,...files.apps,...files.web]){
+  const pod=podOf(obj);if(!pod)continue;
+  for(const container of [...pod.containers,...(pod.initContainers||[])]){
+   if(container.envFrom?.some(e=>e.secretRef?.name==='taskforge-app-secrets'))
+    container.envFrom.push({secretRef:{name:'taskforge-node-cache-redis'}});
+   for(const e of container.env||[]){
+    const ref=e.valueFrom?.secretKeyRef;
+    if(ref?.name==='taskforge-app-secrets'&&['ConnectionStrings__Redis','Redis__ConnectionString','REDIS_PASSWORD'].includes(ref.key))ref.name='taskforge-node-cache-redis';
+   }
+  }
+ }
+}
+
 function nodeAgent(objects,c){
  const oldAgent=objects.apps.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='taskforge-node-agent');
  assert(oldAgent,'Shared runtime templates must contain the node agent');
@@ -194,7 +239,8 @@ function configuredGateway(source, publicUrl){
   .replace(/map \$scheme \$tf_default_port \{[\s\S]*?\n\}/,map('$tf_default_port',port))
   .replace(/map \$http_host \$tf_public_port \{[\s\S]*?\n\}/,map('$tf_public_port',port))
   .replace(/map \$scheme \$tf_forwarded_ssl \{[\s\S]*?\n\}/,map('$tf_forwarded_ssl',https?'on':'off'))
-  .replaceAll('proxy_set_header X-Forwarded-Proto $scheme;',`proxy_set_header X-Forwarded-Proto ${https?'https':'http'};`);
+  .replaceAll('proxy_set_header X-Forwarded-Proto $scheme;',`proxy_set_header X-Forwarded-Proto ${https?'https':'http'};`)
+  .replaceAll('proxy_set_header X-TaskForge-Site "";', 'proxy_set_header X-TaskForge-Site "__TF_SESSION_SITE__";');
 }
 
 // HostPort is bound to the exact VPN address on each physical node, not to
@@ -212,7 +258,7 @@ map "$tf_vpn_host:$uri" $tf_vpn_reject {
   "0:/health/gateway" 0;
 }
 `;
- return guard+configuredGateway(source,`http://${authority}`)
+ return guard+configuredGateway(source,`http://${authority}`).replaceAll('__TF_SESSION_SITE__',node.name)
   .replace('server {',`server {
   if ($tf_vpn_reject) { return 403; }
   add_header X-TaskForge-Gateway-Node "${node.name}" always;`)
@@ -263,10 +309,17 @@ export function buildClusterManifests(config,imageMap){
  }
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
  addNodeEnergy(files,config);
+ nodeLocalCache(files,config);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
  const rawSite=rebase(renderGatewayConfig(minecraftEnabled,true),config);
  const site=configuredGateway(rawSite,config.publicUrl);
+ // The ordinary gateway DaemonSet uses its own node identity from the
+ // Downward API. VPN gateways render the same header as a fixed literal.
+ const gatewayContainer=podOf(gateway).containers[0];
+ gatewayContainer.env=[...(gatewayContainer.env||[]),{name:'TASKFORGE_SESSION_SITE',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}}];
+ gatewayContainer.args[0]=gatewayContainer.args[0].replace('sed "s/__DNS__/$DNS/g"',
+  'case "$TASKFORGE_SESSION_SITE" in \'\'|*[!a-z0-9-]*) exit 1 ;; esac; sed "s/__DNS__/$DNS/g; s/__TF_SESSION_SITE__/$TASKFORGE_SESSION_SITE/g"');
  gatewayConfig.data['site.conf']=site;
  gateway.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256']=createHash('sha256').update(site).digest('hex');
  if(config.gatewayVpnPort!==undefined){
@@ -344,7 +397,7 @@ export function writeClusterFiles(config,imageMap,outdir){
  const inventory={schemaVersion:1,profile:files.profile,clusterName:config.clusterName,namespace:config.namespace,dbNamespace:config.dbNamespace,
   releaseId:config.releaseId,databases:files.dbNames,images:[...new Set(all.flatMap(o=>podOf(o)?[...podOf(o).containers,...(podOf(o).initContainers||[])].map(c=>c.image):[]))].sort(),
   resources:all.map(o=>({kind:o.kind,name:o.metadata.name,namespace:o.metadata.namespace||null})),
-  limitations:['Shared Redis, RabbitMQ and SeaweedFS each have one persistent member pinned to storageNode. They are not highly available.', 'Tasks/top energy uses independent ephemeral Redis per full-API node. Other shared Redis consumers are not migrated yet.'],
+  limitations:['RabbitMQ and SeaweedFS each have one persistent member pinned to storageNode. They are not highly available.', 'Energy, sessions and caches are independent and strictly node-local. Site-bound credentials are not transferable; a missed revocation lasts until access expiry. Global recovery and execution coordination use service databases; ephemeral notifications use RabbitMQ.'],
   nodes:config.nodes.map(n=>({name:n.name,roles:n.roles}))};
  fs.writeFileSync(path.join(outdir,'inventory.json'),JSON.stringify(inventory,null,2)+'\n');
  return files;

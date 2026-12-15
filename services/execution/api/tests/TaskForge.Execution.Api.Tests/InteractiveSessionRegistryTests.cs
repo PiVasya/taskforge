@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using TaskForge.Execution.Api.Services.Interactive;
@@ -163,5 +164,43 @@ public sealed class InteractiveSessionRedisIntegrationTests
         {
             api2.Release(replacement.Value.Payload.Id);
         }
+    }
+}
+
+public sealed class InteractiveSessionSqlIntegrationTests
+{
+    [PostgresFact]
+    [Trait("Category", "BrokerRecovery")]
+    public async Task IndependentReplicasShareAtomicReservationsWithoutRedis()
+    {
+        var cfg = new Npgsql.NpgsqlConnectionStringBuilder(PostgresFactAttribute.ConnectionString());
+        if (cfg.Host is not ("127.0.0.1" or "localhost" or "::1") || cfg.Database != "taskforge_broker_recovery_test")
+            throw new InvalidOperationException("Dedicated loopback Execution test database required.");
+        cfg.Database = "taskforge_reservation_test_" + Guid.NewGuid().ToString("N"); cfg.Pooling = false;
+        var options = new Microsoft.EntityFrameworkCore.DbContextOptionsBuilder<TaskForge.Execution.Api.Data.ExecutionDbContext>().UseNpgsql(cfg.ConnectionString).Options;
+        await using var db = new TaskForge.Execution.Api.Data.ExecutionDbContext(options);
+        try
+        {
+            await db.Database.EnsureCreatedAsync();
+            await using var a = Npgsql.NpgsqlDataSource.Create(cfg.ConnectionString);
+            await using var b = Npgsql.NpgsqlDataSource.Create(cfg.ConnectionString);
+            var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                { ["Cluster:MultiNode"] = "true", ["Cluster:NodeLocalRedis"] = "true" }).Build();
+            var one = new InteractiveSessionRegistry(config, sql: a);
+            var two = new InteractiveSessionRegistry(config, sql: b);
+            var user = Guid.NewGuid();
+            using var doc = JsonDocument.Parse("{}");
+            (InteractiveSessionPayload Payload, string Ticket)? Reserve(InteractiveSessionRegistry r) =>
+                r.TryCreate(user, false, "csharp", "csharp-runner", "Console.WriteLine(1);", 80, 24, 1000, 256, doc.RootElement);
+            var reserved = await Task.WhenAll(Task.Run(() => Reserve(one)), Task.Run(() => Reserve(two)));
+            var winner = Assert.Single(reserved.Where(x => x.HasValue)).Value;
+            var claimed = await Task.WhenAll(Task.Run(() => one.TryActivate(winner.Payload.Id, winner.Ticket, out _, user)),
+                Task.Run(() => two.TryActivate(winner.Payload.Id, winner.Ticket, out _, user)));
+            Assert.Single(claimed.Where(x => x));
+            Assert.False(two.TryActivate(winner.Payload.Id, winner.Ticket, out _, user));
+            two.Release(winner.Payload.Id);
+            Assert.NotNull(Reserve(one));
+        }
+        finally { await db.Database.EnsureDeletedAsync(); }
     }
 }

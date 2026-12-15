@@ -195,7 +195,8 @@ internal static class IdentityApiAccessService
         if (string.IsNullOrWhiteSpace(token)) return null;
         try
         {
-            var key = Encoding.UTF8.GetBytes(cfg["Jwt:Key"] ?? cfg["Jwt:SigningKey"] ?? "dev_change_me_please_change_me_please_32_chars");
+            var site = TaskForge.Cluster.NodeSessionValidation.Enabled(cfg) ? TaskForge.Cluster.NodeSessionValidation.LocalSite(cfg) : null;
+            var key = TaskForge.Cluster.NodeSessionValidation.SigningKey(cfg["Jwt:Key"] ?? cfg["Jwt:SigningKey"] ?? "dev_change_me_please_change_me_please_32_chars", site);
             return new JwtSecurityTokenHandler().ValidateToken(token, new TokenValidationParameters
             {
                 ValidateIssuer = true,
@@ -203,8 +204,8 @@ internal static class IdentityApiAccessService
                 ValidateIssuerSigningKey = true,
                 ValidateLifetime = validateLifetime,
                 ValidAlgorithms = new[] { SecurityAlgorithms.HmacSha256 },
-                ValidIssuer = cfg["Jwt:Issuer"] ?? "TaskForge",
-                ValidAudience = cfg["Jwt:Audience"] ?? "TaskForge",
+                ValidIssuer = TaskForge.Cluster.NodeSessionValidation.Issuer(cfg, site),
+                ValidAudience = TaskForge.Cluster.NodeSessionValidation.Audience(cfg, site),
                 IssuerSigningKey = new SymmetricSecurityKey(key),
                 ClockSkew = TimeSpan.FromSeconds(30)
             }, out _);
@@ -225,9 +226,21 @@ internal static class IdentityApiAccessService
         return uid == null ? null : await db.Users.FindAsync(uid.Value);
     }
 
+    internal static string CredentialMarker(IdentityUser user, IConfiguration cfg) => Convert.ToHexString(
+        HMACSHA256.HashData(Encoding.UTF8.GetBytes(cfg["Jwt:Key"] ?? cfg["Jwt:SigningKey"] ?? "dev_change_me_please_change_me_please_32_chars"),
+            Encoding.UTF8.GetBytes($"TaskForge/credential/v1/{user.Id:N}/{user.PasswordSalt}/{user.PasswordHash}")));
+
+    internal static bool MatchesCredential(ClaimsPrincipal principal, IdentityUser user, IConfiguration cfg)
+    {
+        if (!TaskForge.Cluster.NodeSessionValidation.Enabled(cfg)) return true;
+        var marker = principal.FindFirstValue("tf_credential");
+        return marker is not null && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(marker), Encoding.UTF8.GetBytes(CredentialMarker(user, cfg)));
+    }
+
     internal static string CreateJwt(IdentityUser user, IConfiguration cfg, TimeSpan lifetime, string tokenType, IReadOnlyCollection<string>? featureRoles = null, Guid? sessionId = null)
     {
-        var key = Encoding.UTF8.GetBytes(cfg["Jwt:Key"] ?? cfg["Jwt:SigningKey"] ?? "dev_change_me_please_change_me_please_32_chars");
+        var site = TaskForge.Cluster.NodeSessionValidation.Enabled(cfg) ? TaskForge.Cluster.NodeSessionValidation.LocalSite(cfg) : null;
+        var key = TaskForge.Cluster.NodeSessionValidation.SigningKey(cfg["Jwt:Key"] ?? cfg["Jwt:SigningKey"] ?? "dev_change_me_please_change_me_please_32_chars", site);
         var roles = MergeRoles(user.Role, featureRoles);
         var claims = new List<Claim>
         {
@@ -242,10 +255,11 @@ internal static class IdentityApiAccessService
             new("token_type", tokenType),
             new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString())
         };
+        if (site is not null) claims.Add(new Claim("tf_credential", CredentialMarker(user, cfg)));
         if (sessionId.HasValue) claims.Add(new Claim("tf_sid", sessionId.Value.ToString("D")));
         foreach (var role in roles) claims.Add(new Claim(ClaimTypes.Role, role));
         var creds = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256);
-        var token = new JwtSecurityToken(cfg["Jwt:Issuer"] ?? "TaskForge", cfg["Jwt:Audience"] ?? "TaskForge", claims, expires: DateTime.UtcNow.Add(lifetime), signingCredentials: creds);
+        var token = new JwtSecurityToken(TaskForge.Cluster.NodeSessionValidation.Issuer(cfg, site), TaskForge.Cluster.NodeSessionValidation.Audience(cfg, site), claims, expires: DateTime.UtcNow.Add(lifetime), signingCredentials: creds);
         return new JwtSecurityTokenHandler().WriteToken(token);
     }
 

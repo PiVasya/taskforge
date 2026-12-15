@@ -21,16 +21,24 @@ public sealed class RequestSecurityBehaviorTests
     [InlineData("GET", "/api/profile", false)]
     [InlineData("PUT", "/api/profile", true)]
     [InlineData("GET", "/hubs/notifications", true)]
-    public async Task AccountStateOutageNeverAuthorizesAnActiveSession(string method, string path, bool cookie)
+    public async Task HealthySiteUsesExactlyOneLocalSessionOperation(string method, string path, bool cookie)
     {
-        using var request = new SecurityFixture { Failure = StateFailure.AccountBlock };
-
+        using var request = new SecurityFixture(site: "node-a");
         var result = await request.SendAsync(method, path, cookie);
+        Assert.True(result.HandlerCalled);
+        Assert.Equal(request.UserId, result.VerifiedUser);
+        Assert.Equal(StatusCodes.Status204NoContent, result.Status);
+        Assert.Equal(1, request.SessionReads);
+    }
 
+    [Fact]
+    public async Task ForeignSiteTokenCannotUseAnIdenticalSessionKeyOnAnotherSite()
+    {
+        using var request = new SecurityFixture(site: "node-b", tokenSite: "node-a");
+        var result = await request.SendAsync();
+        Assert.Equal(StatusCodes.Status401Unauthorized, result.Status);
         Assert.False(result.HandlerCalled);
-        Assert.Null(result.VerifiedUser);
-        Assert.Equal(StatusCodes.Status503ServiceUnavailable, result.Status);
-        Assert.Equal("AUTH_SESSION_UNAVAILABLE", result.ProblemCode);
+        Assert.Equal(0, request.SessionReads);
     }
 
     [Fact]
@@ -76,43 +84,32 @@ public sealed class RequestSecurityBehaviorTests
     }
 
     [Fact]
-    public async Task BlockingAnAccountTakesEffectOnAnAlreadyIssuedAccessToken()
+    public async Task RevocationOfLocalGenerationEndsExistingAccess()
     {
-        using var request = new SecurityFixture();
+        using var request = new SecurityFixture(site: "node-a");
         Assert.Equal(StatusCodes.Status204NoContent, (await request.SendAsync()).Status);
-
-        request.AccountBlocked = true;
-        var blocked = await request.SendAsync();
-
-        Assert.False(blocked.HandlerCalled);
-        Assert.Null(blocked.VerifiedUser);
-        Assert.Equal(StatusCodes.Status423Locked, blocked.Status);
-        Assert.Equal("ACCOUNT_BLOCKED", blocked.ProblemCode);
+        request.CurrentGeneration = false;
+        var revoked = await request.SendAsync();
+        Assert.False(revoked.HandlerCalled);
+        Assert.Null(revoked.VerifiedUser);
+        Assert.Equal(StatusCodes.Status401Unauthorized, revoked.Status);
     }
 
-    [Theory]
-    [InlineData(StateFailure.Session)]
-    [InlineData(StateFailure.AccountBlock)]
-    public async Task PublicReadRemainsAnonymousWhenOptionalAuthenticationCannotBeVerified(StateFailure failure)
+    [Fact]
+    public async Task PublicReadRemainsAnonymousWhenOptionalAuthenticationCannotBeVerified()
     {
-        using var request = new SecurityFixture { Failure = failure };
-
+        using var request = new SecurityFixture { Failure = StateFailure.Session };
         var result = await request.SendAsync(path: $"/api/users/{Guid.NewGuid():D}/public-profile");
-
         Assert.True(result.HandlerCalled);
         Assert.Equal(StatusCodes.Status204NoContent, result.Status);
         Assert.Null(result.VerifiedUser);
     }
 
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, true)]
-    public async Task PublicReadDoesNotIdentifyARevokedOrBlockedAccount(bool active, bool blocked)
+    [Fact]
+    public async Task PublicReadDoesNotIdentifyARevokedSession()
     {
-        using var request = new SecurityFixture { SessionActive = active, AccountBlocked = blocked };
-
+        using var request = new SecurityFixture { SessionActive = false };
         var result = await request.SendAsync(path: $"/api/users/{Guid.NewGuid():D}/public-profile");
-
         Assert.True(result.HandlerCalled);
         Assert.Equal(StatusCodes.Status204NoContent, result.Status);
         Assert.Null(result.VerifiedUser);
@@ -130,7 +127,7 @@ public sealed class RequestSecurityBehaviorTests
         Assert.Equal(StatusCodes.Status204NoContent, result.Status);
     }
 
-    public enum StateFailure { None, Session, AccountBlock }
+    public enum StateFailure { None, Session }
 
     private sealed record Response(int Status, bool HandlerCalled, Guid? VerifiedUser, string? ProblemCode);
 
@@ -140,47 +137,47 @@ public sealed class RequestSecurityBehaviorTests
         private readonly ServiceProvider services;
         private readonly string accessToken;
         private readonly RedisKey sessionKey;
-        private readonly RedisKey blockedKey;
 
         public Guid UserId { get; } = Guid.NewGuid();
         public bool SessionActive { get; set; } = true;
         public bool CurrentGeneration { get; set; } = true;
-        public bool AccountBlocked { get; set; }
+        public int SessionReads { get; private set; }
         public StateFailure Failure { get; set; }
 
-        public SecurityFixture()
+        public SecurityFixture(string? site = null, string? tokenSite = null)
         {
             const string signingKey = "test-only-auth-state-key-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMN";
             config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["Jwt:Key"] = signingKey,
                 ["Jwt:Issuer"] = "RequestSecurityTests",
-                ["Jwt:Audience"] = "RequestSecurityTests"
+                ["Jwt:Audience"] = "RequestSecurityTests",
+                ["Cluster:NodeLocalRedis"] = site is null ? "false" : "true",
+                ["Cluster:SessionSite"] = site,
+                ["Cluster:SessionSites"] = "node-a,node-b"
             }).Build();
             var sessionId = Guid.NewGuid();
             sessionKey = $"tf:auth:session:v2:{{{UserId:N}}}:{sessionId:N}";
-            blockedKey = $"tf:auth:blocked:{UserId:N}";
+            tokenSite ??= site;
             accessToken = new JwtSecurityTokenHandler().WriteToken(new JwtSecurityToken(
-                issuer: config["Jwt:Issuer"], audience: config["Jwt:Audience"],
+                issuer: TaskForge.Cluster.NodeSessionValidation.Issuer(config, tokenSite), audience: TaskForge.Cluster.NodeSessionValidation.Audience(config, tokenSite),
                 claims: [new Claim("sub", UserId.ToString()), new Claim("tf_sid", sessionId.ToString()),
                     new Claim("token_type", "access"), new Claim(ClaimTypes.Role, "User")],
                 notBefore: DateTime.UtcNow.AddMinutes(-1), expires: DateTime.UtcNow.AddMinutes(5),
-                signingCredentials: new SigningCredentials(new SymmetricSecurityKey(Encoding.UTF8.GetBytes(signingKey)),
+                signingCredentials: new SigningCredentials(new SymmetricSecurityKey(TaskForge.Cluster.NodeSessionValidation.SigningKey(signingKey, tokenSite)),
                     SecurityAlgorithms.HmacSha256)));
 
             var database = RedisBoundaryProxy.Create<IDatabase>((method, args) =>
             {
                 if (method.Name == nameof(IDatabase.ScriptEvaluateAsync) && args?[1] is RedisKey[] keys
                     && keys.Length == 2 && keys[0] == sessionKey && keys[1] == $"tf:auth:generation:v2:{{{UserId:N}}}")
+                {
+                    SessionReads++;
                     return Failure == StateFailure.Session
                         ? Task.FromException<RedisResult>(new RedisConnectionException(ConnectionFailureType.UnableToConnect,
                             "Simulated connection loss at the external Redis boundary."))
                         : Task.FromResult(RedisResult.Create((RedisValue)(SessionActive && CurrentGeneration ? 1 : 0)));
-                if (method.Name == nameof(IDatabase.KeyExistsAsync) && args?[0] is RedisKey key && key == blockedKey)
-                    return Failure == StateFailure.AccountBlock
-                        ? Task.FromException<bool>(new RedisConnectionException(ConnectionFailureType.UnableToConnect,
-                            "Simulated connection loss at the external Redis boundary."))
-                        : Task.FromResult(AccountBlocked);
+                }
                 throw new NotSupportedException($"Unexpected Redis operation: {method.Name}");
             });
             var redis = RedisBoundaryProxy.Create<IConnectionMultiplexer>((method, _) =>

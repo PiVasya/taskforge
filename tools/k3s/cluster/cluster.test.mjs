@@ -74,7 +74,51 @@ test('node tasks and top energy has one standalone endpoint per full API node an
   assert.ok(policy.spec.podSelector.matchExpressions.some(e=>e.key==='taskforge.io/energy-redis'&&e.operator==='DoesNotExist'));
  }
  assert.deepEqual(m.infra.find(o=>o.metadata.name==='energy-redis-isolation').spec.egress,[]);
- assert.ok(m.infra.some(o=>o.kind==='Deployment'&&o.metadata.name==='redis'));
+ assert.ok(!m.infra.some(o=>o.metadata.name==='redis'||o.metadata.name==='redis-data'));
+});
+test('ordinary Redis cache has one isolated local endpoint on every eligible node and no shared server',()=>{
+ const c=config(),m=buildClusterManifests(c,images);
+ const caches=m.infra.filter(o=>o.kind==='Deployment'&&o.metadata.name.startsWith('cache-redis-'));
+ assert.equal(caches.length,c.nodes.length);
+ const svc=m.infra.find(o=>o.kind==='Service'&&o.metadata.name==='node-cache-redis');
+ assert.equal(svc.spec.internalTrafficPolicy,'Local');
+ for(const n of c.nodes){
+  const cache=caches.find(d=>onlyNode(d)[0]===n.name);
+  assert.ok(cache);assert.equal(cache.spec.replicas,1);
+  assert.ok(pod(cache).volumes.every(v=>!v.persistentVolumeClaim));
+  assert.equal(pod(cache).containers[0].env[0].valueFrom.secretKeyRef.name,'taskforge-node-cache-redis');
+  assert.match(pod(cache).containers[0].args[0],/appendonly no/);
+  assert.match(pod(cache).containers[0].args[0],/maxmemory-policy noeviction/);
+  assert.ok(Object.entries(svc.spec.selector).every(([k,v])=>cache.spec.template.metadata.labels[k]===v));
+ }
+ const cfg=m.infra.find(o=>o.metadata.name==='taskforge-app-config').data;
+ assert.equal(cfg.Cluster__NodeLocalRedis,'true');assert.equal(cfg.Redis__Host,'node-cache-redis');
+ const api=m.apps.find(o=>o.metadata.name==='identity-api');
+ assert.equal(pod(api).containers[0].envFrom.at(-1).secretRef.name,'taskforge-node-cache-redis');
+ assert.ok(!m.infra.some(o=>['redis','redis-data'].includes(o.metadata.name)));
+ assert.deepEqual(m.infra.find(o=>o.metadata.name==='node-cache-redis-isolation').spec.egress,[]);
+});
+test('site identity is supplied by the actual node and the gateway overwrites all client site headers',()=>{
+ const c=config(),m=buildClusterManifests(c,images);
+ const cfg=m.infra.find(o=>o.metadata.name==='taskforge-app-config').data;
+ assert.equal(cfg.Cluster__SessionSites,'node-a,node-b');
+ assert.equal(cfg.Cluster__SessionIdentityPeers,'identity-api-nodes.taskforge-v2.svc.cluster.local');
+ const peers=m.infra.find(o=>o.metadata.name==='identity-api-nodes');
+ assert.equal(peers.spec.clusterIP,'None');assert.equal(peers.spec.publishNotReadyAddresses,false);
+ assert.deepEqual(peers.spec.selector,{app:'identity-api'});
+ for(const a of m.apps.filter(o=>o.kind==='DaemonSet'&&o.metadata.name.endsWith('-api')))
+  assert.ok(pod(a).containers[0].env.some(e=>e.name==='Cluster__SessionSite'&&e.valueFrom.fieldRef.fieldPath==='spec.nodeName'));
+ const gateway=m.web.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='local-gateway');
+ assert.ok(pod(gateway).containers[0].env.some(e=>e.name==='TASKFORGE_SESSION_SITE'&&e.valueFrom.fieldRef.fieldPath==='spec.nodeName'));
+ const conf=m.web.find(o=>o.metadata.name==='local-gateway-config').data['site.conf'];
+ assert.equal([...conf.matchAll(/proxy_pass /g)].length,[...conf.matchAll(/proxy_set_header X-TaskForge-Site "__TF_SESSION_SITE__";/g)].length);
+ c.publicUrl='http://127.0.0.1:38180';c.gatewayVpnPort=38180;c.nodes.forEach((n,i)=>n.vpnAddress='10.80.0.'+(i+1));
+ const vpn=buildClusterManifests(c,images);
+ for(const n of c.nodes.filter(n=>n.roles.fullApi)){
+  const text=vpn.web.find(o=>o.metadata.name===workloadName('local-gateway-config',n.name)).data['site.conf'];
+  assert.equal([...text.matchAll(/proxy_pass /g)].length,text.split('proxy_set_header X-TaskForge-Site "'+n.name+'";').length-1);
+  assert.ok(!text.includes('__TF_SESSION_SITE__'));
+ }
 });
 test('API readiness retains DB check with 15-second steady-state period',()=>{
  const m=buildClusterManifests(config(),images);

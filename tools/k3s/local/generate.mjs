@@ -270,6 +270,7 @@ function proxyLocation(location,service,port,opts={}){
   '    proxy_set_header X-Request-ID $request_id;',
   '    proxy_set_header X-TaskForge-Gateway-Request-Id $request_id;',
   '    proxy_set_header X-TaskForge-Gateway-Host $tf_public_host;',
+  '    proxy_set_header X-TaskForge-Site "";',
   opts.socket?'    proxy_set_header Upgrade $http_upgrade;':'    proxy_set_header Upgrade "";',
   opts.socket?'    proxy_set_header Connection $tf_connection_upgrade;':'    proxy_set_header Connection "";',
   // Variable upstreams require an explicit redirect policy. Do not rewrite

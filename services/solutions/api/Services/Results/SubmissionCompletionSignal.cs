@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using StackExchange.Redis;
+using TaskForge.Cluster;
 
 namespace TaskForge.Solutions.Api.Services.Results;
 
@@ -16,7 +17,8 @@ internal sealed class SubmissionCompletionSignal(
     private IConnectionMultiplexer? redis;
     private ISubscriber? subscriber;
 
-    internal TimeSpan RecoveryInterval => redis?.IsConnected == true && subscriber is not null
+    private NodeEventFanout? fanout;
+    internal TimeSpan RecoveryInterval => fanout?.Connected == true || (redis?.IsConnected == true && subscriber is not null)
         ? TimeSpan.FromSeconds(5) : TimeSpan.FromMilliseconds(500);
 
     internal Subscription Observe(Guid submissionId)
@@ -34,6 +36,7 @@ internal sealed class SubmissionCompletionSignal(
     internal void Publish(Guid submissionId)
     {
         Notify(submissionId);
+        if (configuration.GetValue("Cluster:NodeLocalRedis", false)) { fanout?.Publish("submission-completed", submissionId); return; }
         try
         {
             // Best-effort wakeup, never part of the verdict transaction and never
@@ -65,6 +68,16 @@ internal sealed class SubmissionCompletionSignal(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (configuration.GetValue("Cluster:NodeLocalRedis", false))
+        {
+            fanout = services.GetRequiredService<NodeEventFanout>();
+            fanout.Register("submission-completed", data =>
+            {
+                if (data.TryGetGuid(out var id)) Notify(id);
+                return Task.CompletedTask;
+            });
+            return;
+        }
         Action<RedisChannel, RedisValue> receive = (_, value) =>
         {
             if (Guid.TryParseExact(value.ToString(), "N", out var id)) Notify(id);

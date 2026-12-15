@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/notifications/api/TaskForge.Notifications.Api.csproj services/notifications/api/
 RUN dotnet restore services/notifications/api/TaskForge.Notifications.Api.csproj
 COPY services/notifications/api services/notifications/api
+COPY services/shared/Security services/shared/Security
 COPY services/shared/Diagnostics services/shared/Diagnostics
 COPY services/shared/Database services/shared/Database
 RUN dotnet publish services/notifications/api/TaskForge.Notifications.Api.csproj -c Release -o /app/publish /p:UseAppHost=false
