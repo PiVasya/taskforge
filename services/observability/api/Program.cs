@@ -1,3 +1,4 @@
+using TaskForge.Observability.Api.Services.Activity;
 using TaskForge.Database;
 using Npgsql;
 using System.Net.Http.Json;
@@ -29,6 +30,8 @@ if (builder.Configuration.GetValue("Cluster:MultiNode", false) &&
 builder.Services.AddTaskForgeDebugDiagnostics("observability-api");
 builder.Services.AddTaskForgeRedisCache(builder.Configuration, "observability-api");
 builder.Services.AddHealthChecks();
+builder.Services.AddSingleton<PageViewQueue>();
+builder.Services.AddHostedService<PageViewQueue>(sp => sp.GetRequiredService<PageViewQueue>());
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();

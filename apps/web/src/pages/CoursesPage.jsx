@@ -275,12 +275,13 @@ export default function CoursesPage() {
     for (const course of rootCourses) {
       const subtreeIds = collectCourseSubtreeIds(course.id, childrenByParent);
       const progress = sumCourseProgress(subtreeIds, directProgressByCourseId);
-      next[course.id] = progressLoading && subtreeIds.some((id) => !directProgressByCourseId.has(String(id)))
+      next[course.id] = (progressLoading || !progressLoadedAt || progressIdsKey !== visibleCourseIdsKey)
+        && subtreeIds.some((id) => !directProgressByCourseId.has(String(id)))
         ? { ...progress, loading: true }
         : progress;
     }
     return next;
-  }, [directProgressByCourseId, progressLoading, rootCourses, visibleCourses]);
+  }, [directProgressByCourseId, progressLoading, progressLoadedAt, progressIdsKey, visibleCourseIdsKey, rootCourses, visibleCourses]);
 
   const loadCourses = useCallback(async ({ reset = false } = {}) => {
     const nextPage = reset ? 1 : page + 1;
@@ -386,7 +387,7 @@ export default function CoursesPage() {
       })
       .catch(() => {
         if (cancelled) return;
-        setDirectProgressByCourseId(new Map());
+        // Keep the last successful snapshot on a failed background refresh.
       })
       .finally(() => {
         if (!cancelled) setProgressLoading(false);

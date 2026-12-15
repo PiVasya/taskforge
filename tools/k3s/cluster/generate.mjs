@@ -386,7 +386,7 @@ export function buildClusterManifests(config,imageMap){
  const ns=files.infra.find(x=>x.kind==='Namespace');ns.metadata.labels={'taskforge.io/use':'k3s-v2','taskforge.io/cluster':config.clusterName};
  ns.metadata.annotations={'taskforge.io/cluster-id':config.clusterId};
  const appConfig=files.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config');
- Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
+ Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',Database__DisplayFollowerReads:'true',AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
   KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,
   S3__PublicEndpoint:config.publicUrl.replace(/\/$/,''),Jwt__Issuer:`TaskForge/${config.clusterName}`,Jwt__Audience:`TaskForge/${config.clusterName}`});
  files.apps=files.apps.flatMap(obj=>{

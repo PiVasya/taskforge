@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Npgsql;
 using NpgsqlTypes;
 using TaskForge.Solutions.Api.Data;
@@ -61,6 +62,7 @@ internal static class LeaderboardReadModelService
                 GROUP BY x."UserId"
                 ORDER BY "Score" DESC, "Solved" DESC, "LastSubmitAt" DESC, x."UserId";
                 """, connection);
+            command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
             command.Parameters.Add("sinceUtc", NpgsqlDbType.TimestampTz).Value = since.HasValue ? since.Value : DBNull.Value;
             command.Parameters.Add("courseIds", NpgsqlDbType.Array | NpgsqlDbType.Uuid).Value = courseIds is null ? DBNull.Value : courseIds;
             command.Parameters.Add("groupIds", NpgsqlDbType.Array | NpgsqlDbType.Uuid).Value = groupUserIds is null ? DBNull.Value : groupUserIds;

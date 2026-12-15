@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using TaskForge.Solutions.Api.Services.Results;
 using TaskForge.Solutions.Api.Services.History;
 using System.Collections.Concurrent;
@@ -36,7 +37,8 @@ internal static partial class SolutionsApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "INVALID_HISTORY_FILTER" });
             var limit = System.Math.Clamp(take, 1, 200);
             var since = days is > 0 ? DateTimeOffset.UtcNow.AddDays(-days.Value) : DateTimeOffset.MinValue;
-            var rows = await SolutionHistoryService.ReadAsync(db, uid.Value, tab, since, position, limit, ct);
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token =>
+                SolutionHistoryService.ReadAsync(db, uid.Value, tab, since, position, limit, token), ct);
             var more = rows.Count > limit;
             if (more) rows.RemoveAt(rows.Count - 1);
             var metadata = await SolutionHistoryService.MetadataAsync(rows.Select(x => x.AssignmentId), cfg, clients, ct);

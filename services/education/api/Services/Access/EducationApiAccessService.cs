@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Education.Api.Data;
+using TaskForge.Education.Api.Domain;
 using TaskForge.Education.Api.Contracts;
 using static TaskForge.Education.Api.Services.Serialization.EducationApiSerializationService;
 
@@ -8,15 +9,16 @@ namespace TaskForge.Education.Api.Services.Access;
 
 internal static class EducationApiAccessService
 {
-    internal static async Task<EducationAccessContext> ResolveAccessContext(HttpContext http, IConfiguration cfg, EducationDbContext db, CancellationToken ct)
+    internal static async Task<EducationAccessContext> ResolveAccessContext(HttpContext http, IConfiguration cfg, EducationDbContext db, CancellationToken ct,
+        IReadOnlyList<Course>? catalogRows = null, IReadOnlyList<Guid>? catalogGroups = null)
     {
         var principal = http.User?.Identity?.IsAuthenticated == true ? http.User : TaskForgeRequestSecurity.ValidateUser(http, cfg);
         var isAuthor = principal is not null && TaskForgeRequestSecurity.HasAnyRole(principal, "Admin", "Editor", "LearningEditor", "SuperAdmin");
         var isSuperAdmin = principal is not null && TaskForgeRequestSecurity.HasAnyRole(principal, "SuperAdmin");
         var userId = TaskForgeRequestSecurity.UserId(http, cfg);
-        var groupIds = userId.HasValue
+        var groupIds = catalogGroups ?? (userId.HasValue
             ? await db.GroupMembers.AsNoTracking().Where(x => x.UserId == userId.Value).Select(x => x.GroupId).ToListAsync(ct)
-            : new List<Guid>();
+            : new List<Guid>());
 
         var roleRank = isSuperAdmin ? 1000
             : principal is not null && TaskForgeRequestSecurity.HasAnyRole(principal, "Admin") ? 800
@@ -26,7 +28,9 @@ internal static class EducationApiAccessService
         var userRanks = new Dictionary<Guid, int>();
         if (isAuthor && userId.HasValue)
         {
-            var ownerJsonRows = await db.Courses.AsNoTracking().Select(x => x.OwnerIdsJson).ToListAsync(ct);
+            var ownerJsonRows = catalogRows is not null
+                ? catalogRows.Select(x => x.OwnerIdsJson).ToList()
+                : await db.Courses.AsNoTracking().Select(x => x.OwnerIdsJson).ToListAsync(ct);
             var ids = ownerJsonRows.SelectMany(DeserializeIds).Append(userId.Value).Where(x => x != Guid.Empty).Distinct().Take(2000).ToArray();
             var levels = await LoadUserAccessLevelsAsync(ids, http.RequestServices.GetRequiredService<IHttpClientFactory>(), cfg, ct);
             userRanks = levels.ToDictionary(x => x.UserId, x => x.EffectiveRank);

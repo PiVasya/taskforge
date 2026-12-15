@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
@@ -117,7 +118,7 @@ internal static partial class AssignmentApiEndpoints
             {
                 http.Response.Headers.CacheControl = "no-store";
                 if (!userId.HasValue) return Microsoft.AspNetCore.Http.Results.Unauthorized();
-                var evaluation = await CourseMapProgressionService.LoadEvaluationAsync(courseId, userId.Value, db, clients, cfg, ct);
+                var evaluation = await CourseMapProgressionService.LoadEvaluationAsync(courseId, userId.Value, db, clients, cfg, ct, displayOnly: true);
                 if (evaluation == null)
                     return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Курс не найден или ещё не открыт по прогрессии.", code = "COURSE_NOT_AVAILABLE" });
 
@@ -164,7 +165,7 @@ internal static partial class AssignmentApiEndpoints
                 clients,
                 cfg,
                 ct,
-                editorBypass);
+                editorBypass, displayOnly: !editorBypass);
             if (evaluation == null)
             {
                 TaskForgeDebugTrace.Map("HTTP_LEARNING_MAP_END", ("user", userId.Value), ("requestedCourse", courseId), ("status", 404));
@@ -335,7 +336,7 @@ internal static partial class AssignmentApiEndpoints
             {
                 http.Response.Headers.CacheControl = "no-store";
                 if (!userId.HasValue) return Microsoft.AspNetCore.Http.Results.Unauthorized();
-                var evaluation = await CourseMapProgressionService.LoadEvaluationAsync(courseId, userId.Value, db, clients, cfg, ct);
+                var evaluation = await CourseMapProgressionService.LoadEvaluationAsync(courseId, userId.Value, db, clients, cfg, ct, displayOnly: true);
                 if (evaluation == null)
                     return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Курс не найден или ещё не открыт по прогрессии.", code = "COURSE_NOT_AVAILABLE" });
 
@@ -402,7 +403,7 @@ internal static partial class AssignmentApiEndpoints
             if (!userId.HasValue)
                 return Microsoft.AspNetCore.Http.Results.Ok(Array.Empty<CourseAssignmentProgressDto>());
 
-            var accessRows = await LoadCourseAccessRowsAsync(requestedIds, userId.Value, clients, cfg, ct);
+            var accessRows = await LoadCourseAccessRowsAsync(requestedIds, userId.Value, clients, cfg, ct, displayOnly: true);
             var accessByCourseId = accessRows
                 .GroupBy(x => x.CourseId)
                 .ToDictionary(x => x.Key, x => x.First());
@@ -418,7 +419,7 @@ internal static partial class AssignmentApiEndpoints
             foreach (var rootCourseId in gatedRootIds)
             {
                 progressionByRootId[rootCourseId] = await CourseMapProgressionService.LoadEvaluationAsync(
-                    rootCourseId, userId.Value, db, clients, cfg, ct);
+                    rootCourseId, userId.Value, db, clients, cfg, ct, displayOnly: true);
             }
 
             var allowedIds = requestedIds
@@ -433,14 +434,14 @@ internal static partial class AssignmentApiEndpoints
             if (allowedIds.Length == 0)
                 return Microsoft.AspNetCore.Http.Results.Ok(Array.Empty<CourseAssignmentProgressDto>());
 
-            var rows = await db.Assignments.AsNoTracking()
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
                 .Where(x => allowedIds.Contains(x.CourseId))
                 .Where(x => editableIds.Contains(x.CourseId)
                     || (x.IsVisible
                         && (x.Type != SqlTaskTypes.SqlTest
                             || db.SqlAssignmentSpecs.Any(spec => spec.AssignmentId == x.Id && spec.PublishedVersionId != null))))
                 .Select(x => new { x.Id, x.CourseId })
-                .ToListAsync(ct);
+                .ToListAsync(token), ct);
 
             rows = rows.Where(row =>
             {
@@ -450,7 +451,7 @@ internal static partial class AssignmentApiEndpoints
                     && evaluation?.VisibleAssignmentIds.Contains(row.Id) == true;
             }).ToList();
 
-            var solvedIds = await LoadSolvedAssignmentIdsAsync(userId.Value, rows.Select(x => x.Id), db, clients, cfg, ct);
+            var solvedIds = await LoadSolvedAssignmentIdsAsync(userId.Value, rows.Select(x => x.Id), db, clients, cfg, ct, displayOnly: true);
             var grouped = rows
                 .GroupBy(x => x.CourseId)
                 .ToDictionary(

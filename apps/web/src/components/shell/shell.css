@@ -28,8 +28,7 @@
 }
 
 .course-catalog-card {
-  box-sizing: border-box;
-  height: 190px;
+  min-height: 190px;
 }
 
 .auto-fill-grid.auto-fill-grid--dense {

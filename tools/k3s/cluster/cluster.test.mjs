@@ -31,6 +31,12 @@ test('all APIs and public site run as a full group on every full-api node',()=>{
  assert.equal(m.jobs.length,11);
  assert.ok(m.jobs.every(o=>o.metadata.name.endsWith('-r-test')));
 });
+test('unified release enables only the reviewed display follower-read opt-in',()=>{
+ const m=buildClusterManifests(config(),images);
+ const env=m.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config').data;
+ assert.equal(env.Database__DisplayFollowerReads,'true');
+ assert.ok(!Object.keys(env).some(k=>k.includes('yb_read_from_followers')||k.includes('default_transaction_read_only')));
+});
 test('node tasks and top energy has one standalone endpoint per full API node and no shared-secret or remote fallback',()=>{
  const c=config();c.nodes[2].roles.fullApi=true;
  const m=buildClusterManifests(c,images);

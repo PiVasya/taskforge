@@ -1143,6 +1143,7 @@ def main(argv=None):
     commands.add_parser('files-status', help='inspect persistent file stores, local endpoints and sync workers')
     commands.add_parser('files-check', help='explicit full S3 object/byte comparison; no object writes or deletes')
     commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
+    commands.add_parser('database-read-policy', help='reapply and verify follower safe-time runtime settings without a database restart')
     commands.add_parser('schema-status', help='read actual EF history and schema compatibility without changing the cluster')
     maintain = commands.add_parser('maintenance', help='explicitly pause or resume owned application writers')
     maintain.add_argument('action', choices=('enter', 'resume', 'status'))
@@ -1172,7 +1173,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.config = args.config.expanduser().resolve()
     state = args.config.parent
-    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'vpn-access', 'files-check'):
+    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'database-read-policy', 'vpn-access', 'files-check'):
         require(not state.is_relative_to(ROOT), 'Keep the active configuration and credentials outside the source/deploy repository')
     require(not state.is_symlink(), 'Refusing a symlinked state directory')
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1260,6 +1261,9 @@ def main(argv=None):
             backup.rehearse(args.backup)
         elif args.command == 'schema-finalize':
             schema_finalize(c, args.config, state, images, args.backup, accept_test_data_loss=args.accept_test_data_loss)
+        elif args.command == 'database-read-policy':
+            guard(c, state, Kube(c), initialize=False)
+            subprocess.check_call([sys.executable, str(DATABASE), 'follower-policy', str(args.config)], env=environment(c))
         elif args.command == 'schema-status':
             guard(c, state, Kube(c), initialize=False)
             print(json.dumps(read_schema(c, args.config), indent=2))

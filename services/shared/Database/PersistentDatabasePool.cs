@@ -26,8 +26,8 @@ internal static class PersistentDatabasePool
         {
             builder.ConnectionStringBuilder.MinPoolSize = retained;
             builder.ConnectionStringBuilder.ConnectionLifetime = 0;
-            // Every replacement or burst connection must also warm its own catalog.
-            // Keep the command bounded and never disable Npgsql session reset.
+            // Keep the engine guard on every physical connection. Expensive catalog
+            // priming belongs to startup, not to an arbitrary user request.
             builder.UsePhysicalConnectionInitializer(Initialize, InitializeAsync);
         }
         return builder.Build();
@@ -55,15 +55,6 @@ internal static class PersistentDatabasePool
     {
         using (var guard = new NpgsqlCommand("SELECT version()", connection) { CommandTimeout = 30 })
             RequireYugabyte(guard.ExecuteScalar());
-        using var tx = connection.BeginTransaction();
-        using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx) { CommandTimeout = 30 })
-            readOnly.ExecuteNonQuery();
-        using var batch = new NpgsqlBatch(connection, tx) { Timeout = 60 };
-        using (var command = new NpgsqlCommand(Tables, connection, tx) { CommandTimeout = 30 })
-        using (var reader = command.ExecuteReader())
-            while (reader.Read()) batch.BatchCommands.Add(new NpgsqlBatchCommand(WarmStatement(reader.GetString(0), reader.GetString(1))));
-        if (batch.BatchCommands.Count > 0) batch.ExecuteNonQuery();
-        tx.Rollback();
     }
 
     private static async Task InitializeAsync(NpgsqlConnection connection)
@@ -72,6 +63,10 @@ internal static class PersistentDatabasePool
         var ct = deadline.Token;
         await using (var guard = new NpgsqlCommand("SELECT version()", connection) { CommandTimeout = 30 })
             RequireYugabyte(await guard.ExecuteScalarAsync(ct));
+    }
+
+    private static async Task WarmCatalogAsync(NpgsqlConnection connection, CancellationToken ct)
+    {
         await using var tx = await connection.BeginTransactionAsync(ct);
         await using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx) { CommandTimeout = 30 })
             await readOnly.ExecuteNonQueryAsync(ct);
@@ -94,7 +89,11 @@ internal static class PersistentDatabasePool
         try
         {
             for (var i = 0; i < count; i++)
-                connections.Add(await source.OpenConnectionAsync(deadline.Token));
+            {
+                var connection = await source.OpenConnectionAsync(deadline.Token);
+                connections.Add(connection);
+                await WarmCatalogAsync(connection, deadline.Token);
+            }
         }
         finally
         {

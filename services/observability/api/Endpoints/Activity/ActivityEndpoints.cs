@@ -1,3 +1,4 @@
+using TaskForge.Observability.Api.Services.Activity;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
@@ -18,7 +19,7 @@ internal static partial class ObservabilityApiEndpoints
 {
     private static WebApplication MapActivityEndpoints(WebApplication app)
     {
-        app.MapPost("/api/activity/page-view", async (PageViewRequest req, HttpContext http, IConfiguration cfg, ObservabilityDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/activity/page-view", (PageViewRequest req, HttpContext http, IConfiguration cfg, PageViewQueue queue, ILogger<Program> logger) =>
         {
             var ipMetadata = BuildIpMetadata(http, cfg);
             var view = new PageView
@@ -38,9 +39,12 @@ internal static partial class ObservabilityApiEndpoints
                 ClientIpPrefix = ipMetadata.Prefix,
                 ClientCountry = Truncate(ReadHeader(http, "CF-IPCountry"), 8),
             };
-            db.PageViews.Add(view);
-            await db.SaveChangesAsync(ct);
-            return Microsoft.AspNetCore.Http.Results.Ok(new { saved = true, view.Id });
+            if (!queue.TryEnqueue(view))
+            {
+                logger.LogWarning("Page-view queue is full or stopping");
+                return Microsoft.AspNetCore.Http.Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            }
+            return Microsoft.AspNetCore.Http.Results.Accepted(value: new { queued = true, view.Id });
         });
 
         app.MapGet("/api/admin/activity", async (

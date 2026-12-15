@@ -57,7 +57,7 @@ public sealed class PersistentDatabasePoolTests
         var first = await Pids();
         Assert.True(first.SetEquals(await Pids()));
         // Clear only the test-owned pool. The next physical opens must also
-        // run the initializer on YSQL, not depend on the initial startup batch.
+        // run the engine guard on YSQL, without repeating the startup batch.
         source.Clear();
         Assert.Equal(2, (await Pids()).Count);
     }

@@ -380,6 +380,33 @@ def verify_service(c):
     validate_local_sql_endpoints(c, svc, slices, pods)
 
 
+FOLLOWER_WAIT_FLAG = 'ysql_follower_reads_avoid_waiting_for_safe_time'
+
+
+def follower_wait_policy(c):
+    """Reconcile runtime flags on every owned tablet server, without a DB restart.
+
+    This prevents the safe-time-too-old fast rejection. It does NOT prove that
+    all replica selection/failure paths are local. Runtime flags can reset on
+    process restart; re-run this check after a tablet-server replacement.
+    """
+    for i in range(len(db_nodes(c))):
+        name = pod(c, 'tserver', i)
+        args = ('-n', c['dbNamespace'], 'exec', name, '-c', 'yb-tserver', '--')
+        def current():
+            flags = json.loads(kubectl(c, *args, 'curl', '--fail', '--silent', '--show-error',
+                                       '--max-time', '10', 'http://127.0.0.1:9000/api/v1/varz')).get('flags', [])
+            values = [str(f.get('value')).lower() for f in flags if f.get('name') == FOLLOWER_WAIT_FLAG]
+            require(len(values) <= 1 and all(v in ('true', 'false') for v in values), 'Invalid follower safe-time flag on '+name)
+            return values[0] if values else None
+        if current() != 'false':
+            address = f"{name}.{c['database']['prefix']}-yb-tservers.{c['dbNamespace']}.svc.{c['clusterDomain']}:9100"
+            kubectl(c, *args, '/home/yugabyte/bin/yb-ts-cli', '--server_address='+address,
+                    'set_flag', FOLLOWER_WAIT_FLAG, 'false', label='Follower safe-time runtime setting on '+name)
+        require(current() == 'false', 'Follower safe-time flag did not apply on '+name)
+        print('PASS: follower safe-time waiting enabled on '+name, flush=True)
+
+
 def role_status(c, service, verifier):
     role = role_name(service)
     query = f"""SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname={lit(role)}) THEN 'absent'
@@ -564,6 +591,7 @@ def ensure(c, credential_file):
     provision(c, credentials)
     verify_service(c)
     verify_auth(c, credentials)
+    follower_wait_policy(c)
     publish(c, credentials, verified=True)
 
 
@@ -573,6 +601,7 @@ def main():
     p = sub.add_parser('render'); p.add_argument('config'); p.add_argument('output')
     p = sub.add_parser('check'); p.add_argument('config')
     p = sub.add_parser('schema-status'); p.add_argument('config')
+    p = sub.add_parser('follower-policy'); p.add_argument('config')
     for name in ('ensure', 'provision', 'publish', 'verify'):
         p = sub.add_parser(name); p.add_argument('config'); p.add_argument('credentials')
     args = parser.parse_args()
@@ -581,6 +610,8 @@ def main():
         if args.command == 'render': render(c, args.output)
         elif args.command == 'ensure': ensure(c, args.credentials)
         elif args.command == 'schema-status': print(json.dumps(schema_status(c), sort_keys=True))
+        elif args.command == 'follower-policy':
+            verify_nodes(c); verify_cluster(c); verify_service(c); follower_wait_policy(c)
         elif args.command == 'check':
             verify_cluster(c); verify_service(c); print('PASS: one RF3 universe on three physical nodes in one Kubernetes cluster')
         else:

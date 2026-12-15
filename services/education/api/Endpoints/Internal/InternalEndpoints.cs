@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
@@ -45,11 +46,12 @@ internal static partial class EducationApiEndpoints
         });
 
         // A history page needs only titles, not full definitions or rating eligibility.
-        app.MapPost("/api/internal/courses/history-metadata", async (CourseIdsRequest request, EducationDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/internal/courses/history-metadata", async (CourseIdsRequest request, EducationDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
             var ids = (request.CourseIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(200).ToArray();
-            return Microsoft.AspNetCore.Http.Results.Ok(await db.Courses.AsNoTracking()
-                .Where(x => ids.Contains(x.Id)).Select(x => new { x.Id, x.Title }).ToListAsync(ct));
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Courses.AsNoTracking()
+                .Where(x => ids.Contains(x.Id)).Select(x => new { x.Id, x.Title }).ToListAsync(token), ct);
+            return Microsoft.AspNetCore.Http.Results.Ok(rows);
         });
 
         app.MapPost("/api/internal/courses/metadata", async (CourseIdsRequest request, EducationDbContext db, IDistributedCache cache, IConfiguration cfg, ILogger<Program> logger, CancellationToken ct) =>
@@ -115,7 +117,7 @@ internal static partial class EducationApiEndpoints
         });
 
 
-        app.MapPost("/api/internal/courses/access", async (CourseAccessBatchRequest request, EducationDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct) =>
+        app.MapPost("/api/internal/courses/access", async (CourseAccessBatchRequest request, EducationDbContext db, IHttpClientFactory clients, IConfiguration cfg, bool? displayOnly, CancellationToken ct) =>
         {
             var courseIds = (request.CourseIds ?? Array.Empty<Guid>())
                 .Where(x => x != Guid.Empty)
@@ -134,11 +136,13 @@ internal static partial class EducationApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.Ok(Array.Empty<CourseAccessDto>());
             }
 
-            var groupIds = await db.GroupMembers.AsNoTracking()
-                .Where(x => x.UserId == request.UserId)
-                .Select(x => x.GroupId)
-                .ToListAsync(ct);
-            var allById = await LoadCoursesWithAncestorsAsync(courseIds, db, ct);
+            var (groupIds, allById) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            {
+                var groups = await db.GroupMembers.AsNoTracking()
+                    .Where(x => x.UserId == request.UserId).Select(x => x.GroupId).ToListAsync(token);
+                var courses = await LoadCoursesWithAncestorsAsync(courseIds, db, token);
+                return (groups, courses);
+            }, ct, displayOnly == true);
             var relevantOwnerIds = courseIds.Where(allById.ContainsKey).SelectMany(id => DeserializeIds(allById[id].OwnerIdsJson));
             var levels = await LoadUserAccessLevelsAsync(relevantOwnerIds.Append(request.UserId), clients, cfg, ct);
             var access = BuildInternalAccess(request.UserId, groupIds, levels, request.BypassStudentVisibility);
@@ -150,10 +154,9 @@ internal static partial class EducationApiEndpoints
             if (request.IncludeProgressionRules)
             {
                 var rootIds = rootByCourseId.Values.Distinct().ToArray();
-                var mapRows = await db.CourseMaps.AsNoTracking()
+                var mapRows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.CourseMaps.AsNoTracking()
                     .Where(x => rootIds.Contains(x.RootCourseId))
-                    .Select(x => new { x.RootCourseId, x.DocumentJson })
-                    .ToListAsync(ct);
+                    .Select(x => new { x.RootCourseId, x.DocumentJson }).ToListAsync(token), ct, displayOnly == true);
                 progressionByRootId = mapRows.ToDictionary(x => x.RootCourseId, x => ContainsProgressionRules(x.DocumentJson));
             }
 
@@ -278,10 +281,10 @@ internal static partial class EducationApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(new CourseGraphImportEnsureResponse(response));
         });
 
-        app.MapGet("/api/internal/courses/{courseId:guid}/tree", async (Guid courseId, EducationDbContext db, CancellationToken ct) =>
+        app.MapGet("/api/internal/courses/{courseId:guid}/tree", async (Guid courseId, EducationDbContext db, IConfiguration cfg, bool? displayOnly, CancellationToken ct) =>
         {
             TaskForgeDebugTrace.Map("EDU_TREE_BEGIN", ("course", courseId));
-            var courses = await LoadCourseSubtreeRowsAsync(courseId, db, ct);
+            var courses = await YsqlDisplayRead.ReadAsync(db, cfg, token => LoadCourseSubtreeRowsAsync(courseId, db, token), ct, displayOnly == true);
             if (courses.Count == 0)
             {
                 TaskForgeDebugTrace.Map("EDU_TREE_END", ("course", courseId), ("found", false));
@@ -324,16 +327,21 @@ internal static partial class EducationApiEndpoints
                 map?.UpdatedBy));
         });
 
-        app.MapGet("/api/internal/courses/{courseId:guid}/map", async (Guid courseId, EducationDbContext db, CancellationToken ct) =>
+        app.MapGet("/api/internal/courses/{courseId:guid}/map", async (Guid courseId, EducationDbContext db, IConfiguration cfg, bool? displayOnly, CancellationToken ct) =>
         {
             TaskForgeDebugTrace.Map("EDU_MAP_BEGIN", ("requestedCourse", courseId));
-            var root = await ResolveRootCourseAsync(courseId, db, ct);
+            var (root, map) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            {
+                var rootCourse = await ResolveRootCourseAsync(courseId, db, token);
+                var mapRow = rootCourse is null ? null : await db.CourseMaps.AsNoTracking()
+                    .FirstOrDefaultAsync(x => x.RootCourseId == rootCourse.Id, token);
+                return (rootCourse, mapRow);
+            }, ct, displayOnly == true);
             if (root is null)
             {
                 TaskForgeDebugTrace.Map("EDU_MAP_END", ("requestedCourse", courseId), ("found", false), ("reason", "root-missing"));
                 return Microsoft.AspNetCore.Http.Results.NotFound();
             }
-            var map = await db.CourseMaps.AsNoTracking().FirstOrDefaultAsync(x => x.RootCourseId == root.Id, ct);
             var document = map is null ? (JsonElement?)null : ParseDocumentElement(map.DocumentJson);
             var nodeCount = document.HasValue && document.Value.ValueKind == JsonValueKind.Object && document.Value.TryGetProperty("nodes", out var nodes) && nodes.ValueKind == JsonValueKind.Array ? nodes.GetArrayLength() : 0;
             var edgeCount = document.HasValue && document.Value.ValueKind == JsonValueKind.Object && document.Value.TryGetProperty("edges", out var edges) && edges.ValueKind == JsonValueKind.Array ? edges.GetArrayLength() : 0;

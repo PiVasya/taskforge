@@ -1,8 +1,7 @@
 # YSQL read and write consistency
 
-Scope: unified K3s / YugabyteDB RF3. This is the required policy for converting
-individual owner-service operations; it is not an assertion that follower reads
-are currently enabled. Default for every unclassified operation: STRONG.
+Scope: unified K3s / YugabyteDB RF3. Reviewed display operations now use transaction-local follower reads in unified K3s.
+Default for every unclassified operation: STRONG. This is not a strict replica-locality guarantee.
 
 ## Policy
 
@@ -25,19 +24,19 @@ its security gate and not move its writes or locks into the read-only transactio
 
 | Owner | Operation / source | Target policy | Current policy / reason |
 |---|---|---|---|
-| Education | `CoursesEndpoints`: GET `/api/courses`, GET `/api/courses/{id}`; `CourseMapEndpoints`: display course map | STALE-30 for public/display data | STRONG until local-only gate is proven |
-| Education | `InternalEndpoints`: course `/metadata`, `/tree`, `/map`, `/map/meta`, `/access/{userId}`, batch `/access`, `/submission-context/{userId}` | STALE-30 for course/access snapshot only; STRONG for security-critical account/role or write decisions | STRONG; access snapshot must not turn into a stale session check |
+| Education | `CoursesEndpoints`: GET `/api/courses`, GET `/api/courses/{id}`; `CourseMapEndpoints`: display course map | STALE-30 for public/display data | STALE-30 for catalog and course detail; other map paths remain STRONG |
+| Education | `InternalEndpoints`: course `/metadata`, `/tree`, `/map`, `/map/meta`, `/access/{userId}`, batch `/access`, `/submission-context/{userId}` | STALE-30 for course/access snapshot only; STRONG for security-critical account/role or write decisions | STALE-30 only on explicit internal displayOnly requests; default STRONG |
 | Education | Course/group ownership changes, visibility changes, import-ensure and lifecycle operations | STRONG | STRONG; writes, validation and constraints |
-| Tasks | `AssignmentsEndpoints`: course assignments/tree, learning-map display and course-progress | STALE-30 for display and progress | STRONG; live stream and recovery cursor remain STRONG |
+| Tasks | `AssignmentsEndpoints`: course assignments/tree, learning-map display and course-progress | STALE-30 for display and progress | STALE-30 for reviewed progress and learning-map evaluation SQL; live stream and recovery cursor remain STRONG |
 | Tasks | Published code, SQL, image, test and math definitions; internal assignment `/summaries`, `/judge-spec` and code/SQL `/solution-contract/{userId}` | STALE-30 for published immutable specification and permitted access; STRONG for publication/authoring and version binding used by durable execution | STRONG; do not expose hidden checks or stale unpublished authoring state |
 | Tasks | `/api/internal/assignments/{assignmentId}/access/{userId}` | STALE-30 for course/task permission only | STRONG; account security remains separate |
 | Tasks | Grading test/math, graph import/transfer/operation journals, assignment edits, SQL publication | STRONG | STRONG; durable attempt and version consistency |
-| Solutions | `LeaderboardEndpoints`: GET `/api/leaderboard` | STALE-30 for rating display SQL, LOCAL-ATOMIC for energy, STRONG for auth | STRONG rating reads; LOCAL-ATOMIC top on unified nodes |
+| Solutions | `LeaderboardEndpoints`: GET `/api/leaderboard` | STALE-30 for rating display SQL, LOCAL-ATOMIC for energy, STRONG for auth | STALE-30 rating/badge display; LOCAL-ATOMIC top on unified nodes |
 | Solutions | `QuotasEndpoints`: GET `/api/me/quotas`, `/api/quotas`; internal consume/refund | LOCAL-ATOMIC | NodeRedis for both buckets in unified and RF1 manifests; no database fallback |
-| Solutions | `SubmissionsEndpoints`: GET `/api/me/solutions`, history details; internal `/solved-assignments`, `/public-statistics`, `/activity-summary`, analytics | STALE-30 for display-only history/progress/stats | STRONG; separate live verdicts, ownership and any mutating consumer |
+| Solutions | `SubmissionsEndpoints`: GET `/api/me/solutions`, history details; internal `/solved-assignments`, `/public-statistics`, `/activity-summary`, analytics | STALE-30 for display-only history/progress/stats | STALE-30 history list/metadata and explicit display-only solved lookup; other reads STRONG |
 | Solutions | Code/SQL check and result paths, compiler launch, image result persistence, test/math attempt start/finish; `TaskAttemptOwnershipEndpoints` active/start, attempt-limit reads | STRONG for DB admission, attempts, receipts, results and outbox; LOCAL-ATOMIC energy where applicable | STRONG DB and local Redis quota; no stale attempt count |
 | Solutions | Worker verdict callbacks, result waiting, admin solution feed, replay/Last-Event-ID and rating worker claim/dirty writes | STRONG | STRONG; result must be committed before notification; no stale replay |
-| Identity | `ProfileEndpoints`: public profile, activity-summary, display-only settings `/api/me/ui-settings`; internal summaries for display | STALE-30 for display fields only | STRONG; private/security fields must remain separately STRONG |
+| Identity | `ProfileEndpoints`: public profile, activity-summary, display-only settings `/api/me/ui-settings`; internal summaries for display | STALE-30 for display fields only | STALE-30 UI settings row after STRONG user validation; other profile reads STRONG |
 | Identity | `/api/auth/session`, register/login/refresh/remember/logout, password reset, account blocks, roles, `/api/internal/users/access-levels`, account lifecycle | STRONG | STRONG; revoked security authority must not be accepted |
 | Execution | Job creation/dedup/lease/status and worker callback, SQL preview, compiler session authority | STRONG | STRONG; no changes to runner authentication or sandbox |
 | All owners | Files authorization, integrations, support, notifications, admin mutations, durable events, migrations and unreviewed queries | STRONG | STRONG default; review display subsets before enabling stale |
@@ -65,16 +64,22 @@ Do not enable it globally or on the pool; do not claim remote fallback is forbid
 without fault-injection evidence. References:
 https://docs.yugabyte.com/stable/explore/ysql-language-features/going-beyond-sql/follower-reads/
 
-Before enabling an individual STALE-30 operation, on disposable RF3 or a separately
-approved cluster: verify local TServer Service endpoints and every tablet replica
+For acceptance on the real RF3 cluster: verify local TServer Service endpoints and every tablet replica
 placement; inspect per-TServer RPCs and traffic while reading normally, while
 local safe time is behind and while the local tablet replica is unavailable.
 Prove local wait/timeout/error rather than a remote leader retry. Compare values
 against a strong read, including the permitted course-access change window.
 Verify connection reuse (same Npgsql pooled physical connection) after COMMIT,
 ROLLBACK and cancellation; transaction-local follower settings must not leak.
-Use the unchanged strong path until these gates pass. No new runtime stale mode
-is exposed by this patch.
+The implementation uses bounded read-only transactions; the unified manifest enables
+Database__DisplayFollowerReads. Setting it false restores strong reads. Deployment
+reconciles the runtime safe-time flag without touching Helm values or data. After
+a TServer restart, run `tf database-read-policy` again. Runtime flags are not
+persistent across restarts. A local-only failure guarantee and latency targets remain
+live acceptance checks, not properties established by the source or RF1 tests.
+Browser page-view telemetry is now best-effort, queued in bounded node-local memory;
+202 acknowledges enqueue, not durable storage. Shutdown drains within its deadline;
+a crash or failed database write may lose telemetry. Durable business events are unchanged.
 
 A minimal GUC scope probe for an isolated YSQL session (not a locality test):
 

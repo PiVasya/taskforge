@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using TaskForge.Solutions.Api.Services.Energy;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
@@ -427,7 +428,7 @@ internal static partial class SolutionsApiEndpoints
             });
         });
 
-        app.MapPost("/api/internal/users/{userId:guid}/solved-assignments", async (Guid userId, SolvedAssignmentsRequest request, SolutionsDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/internal/users/{userId:guid}/solved-assignments", async (Guid userId, SolvedAssignmentsRequest request, SolutionsDbContext db, IConfiguration cfg, bool? displayOnly, CancellationToken ct) =>
         {
             var ids = (request.AssignmentIds ?? Array.Empty<Guid>())
                 .Where(x => x != Guid.Empty)
@@ -446,28 +447,17 @@ internal static partial class SolutionsApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.Ok(new SolvedAssignmentsResponse(userId, Array.Empty<Guid>()));
             }
 
-            var codeSolved = await db.Submissions.AsNoTracking()
+            var solved = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Submissions.AsNoTracking()
                 .Where(x => x.UserId == userId && ids.Contains(x.AssignmentId) && x.Status == "Accepted")
                 .Select(x => x.AssignmentId)
-                .ToListAsync(ct);
-
-            var imageSolved = await db.ImageSolutions.AsNoTracking()
-                .Where(x => x.UserId == userId && ids.Contains(x.AssignmentId) && x.Passed)
-                .Select(x => x.AssignmentId)
-                .ToListAsync(ct);
-
-            var interactiveSolved = await db.TaskAttempts.AsNoTracking()
-                .Where(x => x.UserId == userId && ids.Contains(x.TaskAssignmentId) && x.Passed && x.SubmittedAt != null)
-                .Select(x => x.TaskAssignmentId)
-                .Distinct().ToListAsync(ct);
-            var solved = codeSolved.Concat(imageSolved).Concat(interactiveSolved).Distinct().ToArray();
+                .Union(db.ImageSolutions.AsNoTracking()
+                    .Where(x => x.UserId == userId && ids.Contains(x.AssignmentId) && x.Passed)
+                    .Select(x => x.AssignmentId))
+                .Union(db.TaskAttempts.AsNoTracking()
+                    .Where(x => x.UserId == userId && ids.Contains(x.TaskAssignmentId) && x.Passed && x.SubmittedAt != null)
+                    .Select(x => x.TaskAssignmentId)).ToArrayAsync(token), ct, displayOnly == true);
             TaskForgeDebugTrace.Map("SOLVED_SERVICE_END",
-                ("user", userId),
-                ("codeSolvedCount", codeSolved.Count),
-                ("codeSolvedAssignmentIds", TaskForgeDebugTrace.MapList(codeSolved)),
-                ("imageSolvedCount", imageSolved.Count),
-                ("imageSolvedAssignmentIds", TaskForgeDebugTrace.MapList(imageSolved)),
-                ("solvedCount", solved.Length),
+                ("user", userId), ("solvedCount", solved.Length),
                 ("solvedAssignmentIds", TaskForgeDebugTrace.MapList(solved)));
             return Microsoft.AspNetCore.Http.Results.Ok(new SolvedAssignmentsResponse(userId, solved));
         });

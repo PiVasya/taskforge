@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Text.Json;
 using System.Net.Http;
 using Microsoft.EntityFrameworkCore;
@@ -15,6 +16,26 @@ namespace TaskForge.Education.Api.Endpoints;
 
 internal static partial class EducationApiEndpoints
 {
+    private static async Task<(List<Course> Rows, EducationAccessContext Access)?> LoadCatalogSnapshotAsync(
+        HttpContext http, IConfiguration cfg, EducationDbContext db, CancellationToken ct)
+    {
+        var userId = TaskForgeRequestSecurity.UserId(http, cfg);
+        if (!userId.HasValue) return null;
+        var snapshot = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+        {
+            var rows = await db.Courses.AsNoTracking()
+                .OrderBy(x => x.ParentCourseId.HasValue).ThenBy(x => x.ParentCourseId)
+                .ThenBy(x => x.Sort).ThenBy(x => x.Title).ToListAsync(token);
+            var groups = await db.GroupMembers.AsNoTracking().Where(x => x.UserId == userId.Value)
+                .Select(x => x.GroupId).ToListAsync(token);
+            return (rows, groups);
+        }, ct);
+        // Role authority is never read from a follower. Reuse course rows rather
+        // than loading owner JSON for the entire catalog a second time.
+        var access = await ResolveAccessContext(http, cfg, db, ct, snapshot.rows, snapshot.groups);
+        return access.UserId.HasValue ? (snapshot.rows, access) : null;
+    }
+
     private static async Task<bool> CanSelectVisibleGroupsAsync(EducationAccessContext access, IEnumerable<Guid>? requestedIds, EducationDbContext db, CancellationToken ct)
     {
         var ids = (requestedIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().ToArray();
@@ -37,20 +58,15 @@ internal static partial class EducationApiEndpoints
     {
         app.MapGet("/api/courses", async (HttpContext http, EducationDbContext db, IConfiguration cfg, int? page, int? pageSize, string? q, bool? tree, CancellationToken ct) =>
         {
-            var access = await ResolveAccessContext(http, cfg, db, ct);
-            if (!access.UserId.HasValue) return Microsoft.AspNetCore.Http.Results.Unauthorized();
+            var snapshot = await LoadCatalogSnapshotAsync(http, cfg, db, ct);
+            if (snapshot is null) return Microsoft.AspNetCore.Http.Results.Unauthorized();
+            var (rows, access) = snapshot.Value;
 
             var normalizedQuery = string.Join(' ', (q ?? string.Empty).Trim().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
             var requestedPagedShape = tree == true ? false : page.HasValue || pageSize.HasValue || !string.IsNullOrWhiteSpace(normalizedQuery);
             var size = System.Math.Clamp(pageSize ?? 12, 1, 50);
             var currentPage = System.Math.Max(1, page ?? 1);
 
-            var rows = await db.Courses.AsNoTracking()
-                .OrderBy(x => x.ParentCourseId.HasValue)
-                .ThenBy(x => x.ParentCourseId)
-                .ThenBy(x => x.Sort)
-                .ThenBy(x => x.Title)
-                .ToListAsync(ct);
             var unavailableCourseIds = BuildUnavailableCourseIds(access, rows);
             var visibleRows = rows.Where(x => !unavailableCourseIds.Contains(x.Id));
             if (!string.IsNullOrWhiteSpace(normalizedQuery))
@@ -126,10 +142,9 @@ internal static partial class EducationApiEndpoints
 
         app.MapGet("/api/courses/{id:guid}", async (Guid id, HttpContext http, EducationDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
-            var access = await ResolveAccessContext(http, cfg, db, ct);
-            if (!access.UserId.HasValue) return Microsoft.AspNetCore.Http.Results.Unauthorized();
-
-            var rows = await db.Courses.AsNoTracking().ToListAsync(ct);
+            var snapshot = await LoadCatalogSnapshotAsync(http, cfg, db, ct);
+            if (snapshot is null) return Microsoft.AspNetCore.Http.Results.Unauthorized();
+            var (rows, access) = snapshot.Value;
             var course = rows.FirstOrDefault(x => x.Id == id);
             var unavailableCourseIds = BuildUnavailableCourseIds(access, rows);
             if (course == null || unavailableCourseIds.Contains(course.Id)) return Microsoft.AspNetCore.Http.Results.NotFound();

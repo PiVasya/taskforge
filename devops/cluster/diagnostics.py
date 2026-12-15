@@ -118,7 +118,7 @@ class Collector:
             return None, {'ok': False, 'error': type(error).__name__, 'elapsedMs': round((time.monotonic()-start)*1000, 3)}
 
     def k(self, *args, data=None, timeout=30):
-        return self.run(['kubectl','--kubeconfig',self.c['kubeconfig'],'--request-timeout=20s',*args], data, timeout)
+        return self.run(['kubectl','--kubeconfig',self.c['kubeconfig'],f'--request-timeout={timeout}s',*args], data, timeout)
 
     def record(self, name, pair):
         raw, state = pair
@@ -168,26 +168,26 @@ SELECT client_addr,datname,count(*) FROM pg_stat_activity WHERE client_addr IS N
 SELECT name,setting,unit FROM pg_settings WHERE name IN ('max_connections','statement_timeout','yb_read_from_followers','yb_follower_read_staleness_ms','yb_enable_read_committed_isolation','yb_enable_pg_locking','shared_buffers','work_mem') ORDER BY 1;
 '''
         self.record(name+'/socket.txt',self.exec(pod,'yb-tserver',SOCKET,data=session_sql,timeout=35))
-        # Run separate fresh TCP connections through loopback and the actual
-        # local-policy YSQL Service. Client elapsed includes kubectl exec; use
-        # server-side timings in the text and compare same transport on all nodes.
+        # DB pods are not application clients in the private Service policy.
+        # Do not bypass that policy to probe the Service from a DB container.
+        # Record the endpoint topology separately and compare loopback reads.
         for service,tables in TABLES.items():
             password=self.creds[service]['password']
             if service == 'education':
                 for i in range(3):
                     self.record(name+f'/fresh-connect-{i+1}.txt', self.exec(pod,'yb-tserver',TCP,'127.0.0.1','tf_'+service,'taskforge_k3s_'+service,data=password+'\n\\timing on\nSELECT 1;\n',timeout=25))
-            for target,host in [('loopback','127.0.0.1'),('local-service',f"taskforge-ysql.{self.c['dbNamespace']}.svc.{self.c['clusterDomain']}")]:
-                sql = '\\timing on\nSELECT 1;\nSELECT 1;\nSELECT 1;\n'
-                for table in tables:
-                    # No data returned except counts and EXPLAIN of a bounded
-                    # read. No full count(*) table scan or EXPLAIN ANALYZE writes.
-                    sql+=f'SELECT count(*) FROM (SELECT 1 FROM public."{table}" LIMIT 100) q;\n'
-                self.record(name+f'/{service}-{target}.txt',self.exec(pod,'yb-tserver',TCP,host,'tf_'+service,'taskforge_k3s_'+service,data=password+'\n'+sql,timeout=50))
-            # Session-only comparison; do NOT alter global flags or user security reads.
-            follower='\\timing on\nSET yb_follower_read_staleness_ms=30000;\nSET yb_read_from_followers=true;\n'
+            sql = '\\timing on\nSELECT 1;\nSELECT 1;\n'
             for table in tables:
-                follower+=f'SELECT count(*) FROM (SELECT 1 FROM public."{table}" LIMIT 100) q;\n'
-            self.record(name+f'/{service}-followers-30s.txt',self.exec(pod,'yb-tserver',TCP,'127.0.0.1','tf_'+service,'taskforge_k3s_'+service,data=password+'\n'+follower,timeout=50))
+                sql+=f'SELECT count(*) FROM (SELECT 1 FROM public."{table}" LIMIT 100) q;\n'
+            self.record(name+f'/{service}-loopback.txt',self.exec(pod,'yb-tserver',TCP,'127.0.0.1','tf_'+service,'taskforge_k3s_'+service,data=password+'\n'+sql,timeout=50))
+            # Same physical connection, warm both modes, check scope after COMMIT.
+            compare = '\\timing on\nSHOW yb_read_from_followers;\n'
+            for mode in ('false','true','false','true'):
+                compare+=f'\\echo follower={mode}\nBEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSET LOCAL yb_follower_read_staleness_ms=30000;\nSET LOCAL yb_read_from_followers={mode};\nSHOW transaction_read_only;\n'
+                for table in tables:
+                    compare+=f'SELECT count(*) FROM (SELECT 1 FROM public."{table}" LIMIT 100) q;\n'
+                compare+='COMMIT;\nSHOW yb_read_from_followers;\n'
+            self.record(name+f'/{service}-warm-comparison.txt',self.exec(pod,'yb-tserver',TCP,'127.0.0.1','tf_'+service,'taskforge_k3s_'+service,data=password+'\n'+compare,timeout=90))
         # Independent pod-network RTT samples; absence of ping is recorded.
         self.record(name+'/pod-rtt.txt',self.exec(pod,'yb-tserver',PING,*[p[2] for p in peers if p!=item],timeout=25))
         # Query-level totals: no query text, no reset, no query parameters.
@@ -225,6 +225,12 @@ SELECT name,setting,unit FROM pg_settings WHERE name IN ('max_connections','stat
         # Current Redis endpoints and actual storage topology; no Secret objects.
         services=self.kube.get('services',namespace=self.c['namespace'])['items']
         self.write('redis-services.json',[{'name':s['metadata']['name'],'clusterIP':s['spec'].get('clusterIP'),'policy':s['spec'].get('internalTrafficPolicy'),'selector':s['spec'].get('selector')} for s in services if 'redis' in s['metadata']['name']])
+        sql_service=self.kube.get('service','taskforge-ysql',namespace=self.c['dbNamespace'])
+        slices=self.kube.get('endpointslices',namespace=self.c['dbNamespace'])['items']
+        self.write('ysql-service.json', {'policy':sql_service['spec'].get('internalTrafficPolicy'),
+            'endpoints':[{'node':e.get('nodeName'),'addresses':e.get('addresses'),'conditions':e.get('conditions')}
+                for s in slices if s['metadata'].get('labels',{}).get('kubernetes.io/service-name')=='taskforge-ysql'
+                for e in s.get('endpoints',[])]})
         self.record('nodes-top.txt',self.k('top','nodes',timeout=15))
         self.record('pods-top.txt',self.k('-n',self.c['dbNamespace'],'top','pods','--containers',timeout=15))
         self.snapshot(dbpods,'before')

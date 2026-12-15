@@ -154,11 +154,38 @@ class SingleCluster(unittest.TestCase):
         with patch.object(m, 'verify_nodes'), patch.object(m, 'ensure_namespace'), patch.object(m, 'get_state', return_value=state), \
              patch.object(m, 'read_credentials', return_value=self.creds), patch.object(m, 'verify_cluster'), \
              patch.object(m, 'kubectl'), patch.object(m, 'provision'), patch.object(m, 'verify_service'), \
-             patch.object(m, 'verify_auth'), patch.object(m, 'publish'), patch.object(m, 'run') as command, patch.object(m, 'init_credentials') as init:
+             patch.object(m, 'verify_auth'), patch.object(m, 'follower_wait_policy') as follower, patch.object(m, 'publish'), patch.object(m, 'run') as command, patch.object(m, 'init_credentials') as init:
             m.ensure(self.c, '/already-provisioned/credentials')
-            command.assert_not_called(); init.assert_not_called()
+            command.assert_not_called(); init.assert_not_called(); follower.assert_called_once_with(self.c)
             state['data']['valuesHash'] = 'changed'
             with self.assertRaisesRegex(ValueError, 'automatic upgrade is disabled'): m.ensure(self.c, '/already-provisioned/credentials')
+
+    def test_follower_policy_reconciles_every_tserver_without_force_or_restart(self):
+        states = {m.pod(self.c, 'tserver', i): ('true' if i < 2 else 'false') for i in range(3)}
+        changed = []
+        def command(c, *args, **kwargs):
+            name = args[3]
+            if 'set_flag' in args:
+                self.assertEqual(args[-2:], (m.FOLLOWER_WAIT_FLAG, 'false'))
+                self.assertNotIn('--force', args)
+                self.assertIn('--server_address='+name+'.'+c['database']['prefix']+'-yb-tservers.'+c['dbNamespace']+'.svc.'+c['clusterDomain']+':9100', args)
+                states[name] = 'false'; changed.append(name)
+                return ''
+            self.assertIn('http://127.0.0.1:9000/api/v1/varz', args)
+            return json.dumps({'flags':[{'name':m.FOLLOWER_WAIT_FLAG,'value':states[name]}]})
+        with patch.object(m, 'kubectl', side_effect=command):
+            m.follower_wait_policy(self.c)
+            m.follower_wait_policy(self.c)
+        self.assertEqual(len(changed), 2)
+        self.assertEqual(set(states.values()), {'false'})
+
+    def test_follower_policy_rejects_missing_or_unchanged_flag(self):
+        with patch.object(m, 'kubectl', return_value=json.dumps({'flags':[]})):
+            with self.assertRaisesRegex(ValueError, 'did not apply'):
+                m.follower_wait_policy(self.c)
+        with patch.object(m, 'kubectl', return_value=json.dumps({'flags':[{'name':m.FOLLOWER_WAIT_FLAG,'value':'true'}]})):
+            with self.assertRaisesRegex(ValueError, 'did not apply'):
+                m.follower_wait_policy(self.c)
 
     def test_network_failure_is_not_accepted_as_bad_password_proof(self):
         flags = '--ysql_enable_auth=true\n--ysql_hba_conf_csv='+','.join(m.active_hba())

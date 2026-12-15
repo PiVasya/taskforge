@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -58,7 +59,7 @@ internal static class CourseMapProgressionService
         IHttpClientFactory clients,
         IConfiguration cfg,
         CancellationToken ct,
-        bool bypassStudentVisibility = false)
+        bool bypassStudentVisibility = false, bool displayOnly = false)
     {
         if (requestedCourseId == Guid.Empty || userId == Guid.Empty) return null;
 
@@ -78,7 +79,7 @@ internal static class CourseMapProgressionService
             clients,
             cfg,
             ServiceUrl(cfg, "EducationApi", "http://education-api:8080"),
-            $"/api/internal/courses/{requestedCourseId:D}/map",
+            $"/api/internal/courses/{requestedCourseId:D}/map{(displayOnly ? "?displayOnly=true" : "")}",
             ct);
         if (map == null || map.RootCourseId == Guid.Empty)
         {
@@ -99,7 +100,7 @@ internal static class CourseMapProgressionService
             clients,
             cfg,
             ServiceUrl(cfg, "EducationApi", "http://education-api:8080"),
-            $"/api/internal/courses/{map.RootCourseId:D}/tree",
+            $"/api/internal/courses/{map.RootCourseId:D}/tree{(displayOnly ? "?displayOnly=true" : "")}",
             ct);
         if (tree == null || tree.CourseIds.Length == 0 || tree.Courses.All(x => x.Id != requestedCourseId))
         {
@@ -120,7 +121,7 @@ internal static class CourseMapProgressionService
         var allTreeCourseIds = tree.CourseIds.Where(x => x != Guid.Empty).Distinct().Take(5000).ToArray();
         var accessibleCourseIds = bypassStudentVisibility
             ? allTreeCourseIds.ToHashSet()
-            : await LoadAccessibleCourseIdsAsync(allTreeCourseIds, userId, clients, cfg, ct);
+            : await LoadAccessibleCourseIdsAsync(allTreeCourseIds, userId, clients, cfg, ct, displayOnly: displayOnly);
         TaskForgeDebugTrace.Map("LOAD_ACCESS",
             ("user", userId),
             ("requestedCourse", requestedCourseId),
@@ -136,7 +137,7 @@ internal static class CourseMapProgressionService
         var requestedSubtreeCourseIds = BuildSubtreeCourseIds(requestedCourseId, tree.Courses);
         requestedSubtreeCourseIds.IntersectWith(accessibleCourseIds);
 
-        var assignmentRows = await db.Assignments.AsNoTracking()
+        var assignmentRows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
             .Where(x => accessibleCourseIds.Contains(x.CourseId)
                 && (bypassStudentVisibility || (x.IsVisible
                     && (x.Type != SqlTaskTypes.SqlTest
@@ -151,7 +152,7 @@ internal static class CourseMapProgressionService
                 x.Description,
                 x.IsVisible,
                 x.Sort))
-            .ToListAsync(ct);
+            .ToListAsync(token), ct, displayOnly);
 
         TaskForgeDebugTrace.Map("LOAD_ASSIGNMENTS",
             ("user", userId),
@@ -159,7 +160,7 @@ internal static class CourseMapProgressionService
             ("assignmentCount", assignmentRows.Count),
             ("assignmentIds", TaskForgeDebugTrace.MapList(assignmentRows.Select(x => x.Id))));
 
-        var solvedIds = await LoadSolvedAssignmentIdsAsync(userId, assignmentRows.Select(x => x.Id), db, clients, cfg, ct);
+        var solvedIds = await LoadSolvedAssignmentIdsAsync(userId, assignmentRows.Select(x => x.Id), db, clients, cfg, ct, displayOnly);
         TaskForgeDebugTrace.Map("LOAD_SOLVED",
             ("user", userId),
             ("requestedCourse", requestedCourseId),

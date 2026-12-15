@@ -156,7 +156,7 @@ internal static class AssignmentApiAccessService
     }
 
 
-    internal static async Task<List<CourseAccessDto>> LoadCourseAccessRowsAsync(IEnumerable<Guid> courseIds, Guid userId, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool bypassStudentVisibility = false)
+    internal static async Task<List<CourseAccessDto>> LoadCourseAccessRowsAsync(IEnumerable<Guid> courseIds, Guid userId, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool bypassStudentVisibility = false, bool displayOnly = false)
     {
         var ids = courseIds.Where(x => x != Guid.Empty).Distinct().Take(2000).ToArray();
         if (ids.Length == 0 || userId == Guid.Empty) return new List<CourseAccessDto>();
@@ -165,19 +165,19 @@ internal static class AssignmentApiAccessService
             clients,
             cfg,
             ServiceUrl(cfg, "EducationApi", "http://education-api:8080"),
-            "/api/internal/courses/access",
+            "/api/internal/courses/access" + (displayOnly ? "?displayOnly=true" : ""),
             new { userId, courseIds = ids, bypassStudentVisibility, includeProgressionRules = false },
             ct)
             ?? new List<CourseAccessDto>();
     }
 
-    internal static async Task<HashSet<Guid>> LoadAccessibleCourseIdsAsync(IEnumerable<Guid> courseIds, Guid userId, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool bypassStudentVisibility = false)
+    internal static async Task<HashSet<Guid>> LoadAccessibleCourseIdsAsync(IEnumerable<Guid> courseIds, Guid userId, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool bypassStudentVisibility = false, bool displayOnly = false)
     {
         var ids = courseIds.Where(x => x != Guid.Empty).Distinct().ToArray();
         var result = new HashSet<Guid>();
         foreach (var batch in ids.Chunk(2000))
         {
-            var rows = await LoadCourseAccessRowsAsync(batch, userId, clients, cfg, ct, bypassStudentVisibility);
+            var rows = await LoadCourseAccessRowsAsync(batch, userId, clients, cfg, ct, bypassStudentVisibility, displayOnly);
             foreach (var row in rows)
             {
                 if (row.CanView) result.Add(row.CourseId);

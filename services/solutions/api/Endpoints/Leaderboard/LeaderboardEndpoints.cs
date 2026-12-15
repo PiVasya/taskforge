@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using TaskForge.Solutions.Api.Services.Energy;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
@@ -70,8 +71,8 @@ internal static partial class SolutionsApiEndpoints
                 if (!quotaResult.consumed) return QuotaExceeded(quotaResult.quota);
             }
 
-            var aggregated = await LeaderboardReadModelService.LoadAsync(db, courseId, days,
-                groupUserIds, courseScopeIds, ct);
+            var aggregated = await YsqlDisplayRead.ReadAsync(db, cfg, token =>
+                LeaderboardReadModelService.LoadAsync(db, courseId, days, groupUserIds, courseScopeIds, token), ct);
             if (aggregated.Count == 0)
             {
                 var emptyPaged = page.HasValue || pageSize.HasValue;
@@ -94,7 +95,8 @@ internal static partial class SolutionsApiEndpoints
             var total = filtered.Count;
 
             var pageRows = filtered.Skip(offset).Take(size).ToList();
-            var badges = await LoadBadgeMapAsync(db, pageRows.Select(x => x.Row.UserId), ct);
+            var badges = await YsqlDisplayRead.ReadAsync(db, cfg, token =>
+                LoadBadgeMapAsync(db, pageRows.Select(x => x.Row.UserId), token), ct);
             var visible = pageRows
                 .Select((x, i) => new
                 {

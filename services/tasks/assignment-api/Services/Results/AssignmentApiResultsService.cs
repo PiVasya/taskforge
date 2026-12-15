@@ -134,7 +134,7 @@ internal static class AssignmentApiResultsService
     }
 
     internal static async Task<HashSet<Guid>> LoadSolvedAssignmentIdsAsync(Guid userId,
-        IEnumerable<Guid> assignmentIds, TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+        IEnumerable<Guid> assignmentIds, TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool displayOnly = false)
     {
         var ids = assignmentIds.Where(x => x != Guid.Empty).Distinct().ToArray();
         var solved = new HashSet<Guid>();
@@ -144,7 +144,7 @@ internal static class AssignmentApiResultsService
             var key = cfg["InternalApi:Key"] ?? cfg["TaskForgeInternalApi:ApiKey"] ?? cfg["TaskForge:InternalKey"] ??
                 Environment.GetEnvironmentVariable("TASKFORGE_INTERNAL_KEY");
             if (string.IsNullOrWhiteSpace(key)) throw new InvalidOperationException("Internal key is required for solved-progress lookup.");
-            using var message = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/internal/users/{userId:D}/solved-assignments")
+            using var message = new HttpRequestMessage(HttpMethod.Post, $"{url}/api/internal/users/{userId:D}/solved-assignments{(displayOnly ? "?displayOnly=true" : "")}")
             {
                 Content = JsonContent.Create(new { assignmentIds = batch })
             };
