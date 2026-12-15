@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -37,7 +38,7 @@ internal static class AssignmentSubmissionAccessService
     {
         var url = ServiceUrl(cfg, "EducationApi", "http://education-api:8080").TrimEnd('/');
         using var request = new HttpRequestMessage(HttpMethod.Get,
-            $"{url}/api/internal/courses/{assignment.CourseId:D}/submission-context/{userId:D}");
+            $"{url}/api/internal/courses/{assignment.CourseId:D}/submission-context/{userId:D}{(forRead ? "?displayOnly=true" : "")}");
         AddInternalKey(request, cfg);
         using var response = await clients.CreateClient().SendAsync(request, ct);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -45,30 +46,47 @@ internal static class AssignmentSubmissionAccessService
             // Older Education replicas can still serve requests during a rolling
             // update. Only a missing route uses the original authoritative path;
             // transport/auth failures never turn into a permissive decision.
-            var course = await LoadCourseAccessAsync(assignment.CourseId, userId, clients, cfg, ct);
-            if (forRead && course?.CanEdit == true) return new Decision(true, true);
+            var course = await LoadCourseAccessAsync(assignment.CourseId, userId, clients, cfg, ct, displayOnly: forRead);
+            if (forRead && course?.CanEdit == true && await ConfirmSensitiveReadAsync(assignment, userId, db, clients, cfg, ct))
+                return new Decision(true, true);
             var evaluation = assignment.IsVisible && course?.CanView == true
-                ? await CourseMapProgressionService.LoadEvaluationAsync(assignment.CourseId, userId, db, clients, cfg, ct)
+                ? await CourseMapProgressionService.LoadEvaluationAsync(assignment.CourseId, userId, db, clients, cfg, ct, displayOnly: forRead)
                 : null;
             return new Decision(assignment.IsVisible && evaluation?.VisibleAssignmentIds.Contains(assignment.Id) == true,
-                course?.CanEdit == true, evaluation?.SolvedAssignmentIds.Contains(assignment.Id));
+                !forRead && course?.CanEdit == true, evaluation?.SolvedAssignmentIds.Contains(assignment.Id));
         }
         response.EnsureSuccessStatusCode();
         var context = await response.Content.ReadFromJsonAsync<Context>(JsonOptions(), ct)
             ?? throw new HttpRequestException("Education returned no submission context.");
 
         var basic = BasicDecision(assignment, userId, context);
-        if ((forRead && basic.CanEdit) || !basic.CanView || !RequiresProgression(context)) return basic;
+        // Educational visibility may be stale. Hidden checks and draft/editor
+        // data cannot be authorized by a stale role/ownership snapshot.
+        if (forRead && basic.CanEdit && await ConfirmSensitiveReadAsync(assignment, userId, db, clients, cfg, ct))
+            return basic with { CanEdit = true };
+        if (!basic.CanView || !RequiresProgression(context))
+            return forRead ? basic with { CanEdit = false } : basic;
         var accessible = AccessibleCourseIds(context, userId);
-        var rows = await db.Assignments.AsNoTracking()
+        var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
             .Where(x => accessible.Contains(x.CourseId) && x.IsVisible
                 && (x.Type != SqlTaskTypes.SqlTest
                     || db.SqlAssignmentSpecs.Any(spec => spec.AssignmentId == x.Id && spec.PublishedVersionId != null)))
             .Select(x => new CourseMapProgressionService.AssignmentProgressionRow(
                 x.Id, x.CourseId, x.Title, x.Type, x.Language, x.Tags, x.Description, x.IsVisible, x.Sort))
-            .ToListAsync(ct);
-        var solved = await LoadSolvedAssignmentIdsAsync(userId, rows.Select(x => x.Id), db, clients, cfg, ct);
-        return Evaluate(assignment, userId, context, rows, solved) with { IsSolved = solved.Contains(assignment.Id) };
+            .ToListAsync(token), ct, forRead);
+        var solved = await LoadSolvedAssignmentIdsAsync(userId, rows.Select(x => x.Id), db, clients, cfg, ct, displayOnly: forRead);
+        var decision = Evaluate(assignment, userId, context, rows, solved) with { IsSolved = solved.Contains(assignment.Id) };
+        return forRead ? decision with { CanEdit = false } : decision;
+    }
+
+    private static async Task<bool> ConfirmSensitiveReadAsync(Assignment assignment, Guid userId,
+        TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+    {
+        // A stale assignment may already have moved to another course. Verify the
+        // current ownership anchor before allowing any sensitive spec fields.
+        if (!await db.Assignments.AsNoTracking().AnyAsync(x => x.Id == assignment.Id
+            && x.CourseId == assignment.CourseId && x.Type == assignment.Type, ct)) return false;
+        return await LoadCourseEditAuthorityAsync(assignment.CourseId, userId, clients, cfg, ct);
     }
 
     internal static bool RequiresProgression(Context context)

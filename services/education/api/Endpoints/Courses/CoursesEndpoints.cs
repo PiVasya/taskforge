@@ -30,9 +30,9 @@ internal static partial class EducationApiEndpoints
                 .Select(x => x.GroupId).ToListAsync(token);
             return (rows, groups);
         }, ct);
-        // Role authority is never read from a follower. Reuse course rows rather
-        // than loading owner JSON for the entire catalog a second time.
-        var access = await ResolveAccessContext(http, cfg, db, ct, snapshot.rows, snapshot.groups);
+        // These ranks and edit flags describe the catalog only. Every actual
+        // privileged action independently resolves current authority.
+        var access = await ResolveAccessContext(http, cfg, db, ct, snapshot.rows, snapshot.groups, displayOnly: true);
         return access.UserId.HasValue ? (snapshot.rows, access) : null;
     }
 

@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Distributed;
@@ -82,7 +83,7 @@ internal static partial class EducationApiEndpoints
     {
         app.MapGet("/api/groups", async (HttpContext http, EducationDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
-            var access = await ResolveAccessContext(http, cfg, db, ct);
+            var access = await ResolveAccessContext(http, cfg, db, ct, displayOnly: true);
             if (!access.UserId.HasValue) return Microsoft.AspNetCore.Http.Results.Unauthorized();
 
             IQueryable<Group> query = db.Groups.AsNoTracking();
@@ -102,9 +103,9 @@ internal static partial class EducationApiEndpoints
                 query = query.Where(x => access.GroupIds.Contains(x.Id)).OrderBy(x => x.Name);
             }
 
-            var rows = await query.ToListAsync(ct);
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => query.ToListAsync(token), ct);
             var owners = access.RoleRank >= 800
-                ? await LoadGroupOwnerIdsAsync(rows.Select(x => x.Id), db, ct)
+                ? await YsqlDisplayRead.ReadAsync(db, cfg, token => LoadGroupOwnerIdsAsync(rows.Select(x => x.Id), db, token), ct)
                 : new Dictionary<Guid, Guid[]>();
             return Microsoft.AspNetCore.Http.Results.Ok(rows
                 .Select(x => ToGroupDto(x, ownerUserIds: owners.GetValueOrDefault(x.Id, Array.Empty<Guid>())))

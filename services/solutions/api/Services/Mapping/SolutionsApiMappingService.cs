@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Net.Http.Json;
@@ -72,7 +73,7 @@ internal static class SolutionsApiMappingService
         return [];
     }
 
-    internal static async Task<Dictionary<Guid, AssignmentMetadata>> LoadAssignmentMetadataAsync(IEnumerable<Guid> assignmentIds, IConfiguration cfg, IHttpClientFactory httpFactory, CancellationToken ct, bool requireRatingSources = false)
+    internal static async Task<Dictionary<Guid, AssignmentMetadata>> LoadAssignmentMetadataAsync(IEnumerable<Guid> assignmentIds, IConfiguration cfg, IHttpClientFactory httpFactory, CancellationToken ct, bool requireRatingSources = false, bool displayOnly = false)
     {
         var ids = assignmentIds.Where(x => x != Guid.Empty).Distinct().ToArray();
         if (ids.Length == 0) return new Dictionary<Guid, AssignmentMetadata>();
@@ -84,7 +85,7 @@ internal static class SolutionsApiMappingService
         {
             var batch = await PostInternalAsync<List<AssignmentSummaryDto>>(httpFactory, cfg,
                 ServiceUrl(cfg, "TasksApi", "http://tasks-api:8080"),
-                "/api/internal/assignments/summaries", new AssignmentIdsRequest(chunk), ct);
+                "/api/internal/assignments/summaries" + (displayOnly ? "?displayOnly=true" : ""), new AssignmentIdsRequest(chunk), ct);
             if (batch is null)
             {
                 if (requireRatingSources) throw new HttpRequestException("RATING_TASK_CATALOG_UNAVAILABLE");
@@ -99,7 +100,7 @@ internal static class SolutionsApiMappingService
         {
             var batch = await PostInternalAsync<List<CourseSummaryDto>>(httpFactory, cfg,
                 ServiceUrl(cfg, "EducationApi", "http://education-api:8080"),
-                "/api/internal/courses/metadata", new CourseIdsRequest(chunk), ct);
+                "/api/internal/courses/metadata" + (displayOnly ? "?displayOnly=true" : ""), new CourseIdsRequest(chunk), ct);
             if (batch is null)
             {
                 if (requireRatingSources) throw new HttpRequestException("RATING_COURSE_CATALOG_UNAVAILABLE");
@@ -134,7 +135,7 @@ internal static class SolutionsApiMappingService
 
     internal static async Task<Guid[]> LoadGroupMemberIdsAsync(Guid groupId, IConfiguration cfg, IHttpClientFactory httpFactory, CancellationToken ct)
     {
-        var response = await GetInternalAsync<GroupMembersResponse>(httpFactory, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/groups/{groupId}/members", ct);
+        var response = await GetInternalAsync<GroupMembersResponse>(httpFactory, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/groups/{groupId}/members?displayOnly=true", ct);
         return response?.UserIds?.Where(x => x != Guid.Empty).Distinct().ToArray() ?? Array.Empty<Guid>();
     }
 
@@ -202,6 +203,7 @@ internal static class SolutionsApiMappingService
     // history, and old oversized results are processed in bounded DB batches.
     internal static IResult StreamSolutionHistory(
         IQueryable<SolutionSubmission> ordered,
+        SolutionsDbContext db,
         int skip,
         int? take,
         bool adminHistory,
@@ -220,10 +222,10 @@ internal static class SolutionsApiMappingService
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var wanted = System.Math.Min(batchSize, remaining);
-                    var batch = await ordered.Skip(offset).Take(wanted).ToListAsync(cancellationToken);
+                    var batch = await YsqlDisplayRead.ReadAsync(db, cfg, token => ordered.Skip(offset).Take(wanted).ToListAsync(token), cancellationToken);
                     if (batch.Count == 0) break;
                     var metadata = await LoadAssignmentMetadataAsync(
-                        batch.Select(x => x.AssignmentId), cfg, httpFactory, cancellationToken);
+                        batch.Select(x => x.AssignmentId), cfg, httpFactory, cancellationToken, displayOnly: true);
                     foreach (var row in batch)
                     {
                         var dto = adminHistory

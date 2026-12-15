@@ -38,6 +38,26 @@ public sealed class SubmissionAccessTests
         Assert.Equal(2, handler.Requests);
     }
 
+    [Theory]
+    [InlineData(true, "?displayOnly=true")]
+    [InlineData(false, "")]
+    public async Task DisplayPolicyPropagatesOnlyOnRead(bool forRead, string expectedQuery)
+    {
+        var user = Guid.NewGuid();
+        var assignment = new Assignment { CourseId = Guid.NewGuid(), IsVisible = true };
+        using var handler = new Handler(request =>
+        {
+            Assert.Equal(expectedQuery, request.RequestUri!.Query);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(Context(assignment, user)) };
+        });
+        await using var db = new TasksDbContext(new DbContextOptionsBuilder<TasksDbContext>()
+            .UseNpgsql("Host=127.0.0.1;Port=1;Database=not_used;Username=test;Timeout=1").Options);
+        var decision = await AssignmentSubmissionAccessService.LoadAsync(assignment, user, db, new Clients(handler), Config(), default, forRead);
+        Assert.True(decision.CanView);
+        Assert.False(decision.CanEdit);
+        Assert.Equal(1, handler.Requests);
+    }
+
     [Fact]
     public void FreshContextCannotGrantAnotherUserOrCourseOrExposeHiddenAssignment()
     {

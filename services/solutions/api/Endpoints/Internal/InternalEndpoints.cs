@@ -32,11 +32,11 @@ internal static partial class SolutionsApiEndpoints
     {
         // Compact rating projection for the admin directory. Ordinary pages pass
         // only their IDs; a global sort requests only numeric keys, never users or solutions.
-        app.MapPost("/api/internal/admin-directory/ratings", async (AdminDirectoryRatingRequest request, SolutionsDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/internal/admin-directory/ratings", async (AdminDirectoryRatingRequest request, SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
             if (request.All == (request.UserIds != null) || request.UserIds is { Length: > 100 })
                 return HttpResults.BadRequest(new { code = "INVALID_RATING_DIRECTORY_REQUEST" });
-            if (!await LeaderboardReadModelService.IsReadyAsync(db, ct))
+            if (!await YsqlDisplayRead.ReadAsync(db, cfg, token => LeaderboardReadModelService.IsReadyAsync(db, token), ct))
                 return HttpResults.Ok(new { ready = false, items = Array.Empty<object>() });
             var q = db.UserRatings.AsNoTracking();
             if (!request.All)
@@ -44,7 +44,7 @@ internal static partial class SolutionsApiEndpoints
                 var ids = request.UserIds!;
                 q = q.Where(x => ids.Contains(x.UserId));
             }
-            var rows = await q.Select(x => new { x.UserId, x.TotalScore, x.SolvedCount }).ToListAsync(ct);
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => q.Select(x => new { x.UserId, x.TotalScore, x.SolvedCount }).ToListAsync(token), ct);
             return HttpResults.Ok(new { ready = true, items = rows });
         });
 
@@ -329,16 +329,21 @@ internal static partial class SolutionsApiEndpoints
             // A statistics query must not materialize Code or ResultJson for
             // every submission in the date range. Large historical judge
             // results can be many megabytes each.
-            var codeRows = await db.Submissions.AsNoTracking()
-                .Where(x => x.AssignmentId != Guid.Empty && x.CreatedAt >= from && x.CreatedAt <= to)
-                .Select(x => new { x.AssignmentId, x.UserId, x.Language, x.Status,
-                    x.Score, x.CreatedAt })
-                .ToListAsync(ct);
-            var imageRows = await db.ImageSolutions.AsNoTracking()
-                .Where(x => x.CreatedAt >= from && x.CreatedAt <= to)
-                .Select(x => new { x.AssignmentId, x.UserId, x.Language,
-                    x.Passed, x.SimilarityPercent, x.CreatedAt })
-                .ToListAsync(ct);
+            var (codeRows, imageRows) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            {
+                var codeRowsRow = await db.Submissions.AsNoTracking()
+                    .Where(x => x.AssignmentId != Guid.Empty && x.CreatedAt >= from && x.CreatedAt <= to)
+                    .Select(x => new { x.AssignmentId, x.UserId, x.Language, x.Status,
+                        x.Score, x.CreatedAt })
+                    .ToListAsync(token);
+                var imageRowsRow = await db.ImageSolutions.AsNoTracking()
+                    .Where(x => x.CreatedAt >= from && x.CreatedAt <= to)
+                    .Select(x => new { x.AssignmentId, x.UserId, x.Language,
+                        x.Passed, x.SimilarityPercent, x.CreatedAt })
+                    .ToListAsync(token);
+
+                return (codeRowsRow, imageRowsRow);
+            }, ct);
 
             var attempts = codeRows.Select(x => new SolutionAnalyticsAttemptRow
                 {
@@ -466,7 +471,9 @@ internal static partial class SolutionsApiEndpoints
             Guid userId, SolutionsDbContext db, IDistributedCache cache, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
         {
             if (userId == Guid.Empty) return Microsoft.AspNetCore.Http.Results.BadRequest();
-            var statistics = await TaskForgeCache.GetOrSetAsync(
+            var statistics = YsqlDisplayRead.Enabled(cfg)
+                ? await YsqlDisplayRead.ReadAsync(db, cfg, token => UserPublicStatisticsService.LoadAsync(db, userId, token), ct)
+                : await TaskForgeCache.GetOrSetAsync(
                 cache, cfg, logs.CreateLogger("TaskForge.PublicStatistics"),
                 TaskForgeCache.Key("public-user-statistics:v2", userId), TimeSpan.FromSeconds(60),
                 token => TaskForge.Solutions.Api.Services.Results.UserPublicStatisticsService.LoadAsync(db, userId, token), ct);
@@ -477,35 +484,40 @@ internal static partial class SolutionsApiEndpoints
 
         app.MapGet("/api/internal/users/{userId:guid}/activity-summary", async (Guid userId, SolutionsDbContext db, IConfiguration cfg, IHttpClientFactory httpFactory, CancellationToken ct) =>
         {
-            var sqlSolutions = await db.Submissions.AsNoTracking()
-                .CountAsync(x => x.UserId == userId
-                    && ((x.Language == "sql" || x.Language == "SQL" || x.Language == "Sql") || x.SqlSpecVersionId != null || x.SqlEngineProfileId != null), ct);
-            var codeSolutions = await db.Submissions.AsNoTracking()
-                .CountAsync(x => x.UserId == userId && x.AssignmentId != Guid.Empty
-                    && (x.Language != "sql" && x.Language != "SQL" && x.Language != "Sql") && x.SqlSpecVersionId == null && x.SqlEngineProfileId == null, ct);
-            var imageSolutions = await db.ImageSolutions.AsNoTracking()
-                .CountAsync(x => x.UserId == userId, ct);
+            var (sqlSolutions, codeSolutions, imageSolutions, codeSolvedIds, sqlSolvedIds, imageSolvedIds) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            {
+                var sqlSolutionsRow = await db.Submissions.AsNoTracking()
+                    .CountAsync(x => x.UserId == userId
+                        && ((x.Language == "sql" || x.Language == "SQL" || x.Language == "Sql") || x.SqlSpecVersionId != null || x.SqlEngineProfileId != null), token);
+                var codeSolutionsRow = await db.Submissions.AsNoTracking()
+                    .CountAsync(x => x.UserId == userId && x.AssignmentId != Guid.Empty
+                        && (x.Language != "sql" && x.Language != "SQL" && x.Language != "Sql") && x.SqlSpecVersionId == null && x.SqlEngineProfileId == null, token);
+                var imageSolutionsRow = await db.ImageSolutions.AsNoTracking()
+                    .CountAsync(x => x.UserId == userId, token);
 
-            var codeSolvedIds = await db.Submissions.AsNoTracking()
-                .Where(x => x.UserId == userId && x.Status == "Accepted" && x.AssignmentId != Guid.Empty
-                    && (x.Language != "sql" && x.Language != "SQL" && x.Language != "Sql") && x.SqlSpecVersionId == null && x.SqlEngineProfileId == null)
-                .Select(x => x.AssignmentId)
-                .Distinct()
-                .ToListAsync(ct);
-            var sqlSolvedIds = await db.Submissions.AsNoTracking()
-                .Where(x => x.UserId == userId && x.Status == "Accepted" && x.AssignmentId != Guid.Empty
-                    && ((x.Language == "sql" || x.Language == "SQL" || x.Language == "Sql") || x.SqlSpecVersionId != null || x.SqlEngineProfileId != null))
-                .Select(x => x.AssignmentId)
-                .Distinct()
-                .ToListAsync(ct);
-            var imageSolvedIds = await db.ImageSolutions.AsNoTracking()
-                .Where(x => x.UserId == userId && x.Passed && x.AssignmentId != Guid.Empty)
-                .Select(x => x.AssignmentId)
-                .Distinct()
-                .ToListAsync(ct);
+                var codeSolvedIdsRow = await db.Submissions.AsNoTracking()
+                    .Where(x => x.UserId == userId && x.Status == "Accepted" && x.AssignmentId != Guid.Empty
+                        && (x.Language != "sql" && x.Language != "SQL" && x.Language != "Sql") && x.SqlSpecVersionId == null && x.SqlEngineProfileId == null)
+                    .Select(x => x.AssignmentId)
+                    .Distinct()
+                    .ToListAsync(token);
+                var sqlSolvedIdsRow = await db.Submissions.AsNoTracking()
+                    .Where(x => x.UserId == userId && x.Status == "Accepted" && x.AssignmentId != Guid.Empty
+                        && ((x.Language == "sql" || x.Language == "SQL" || x.Language == "Sql") || x.SqlSpecVersionId != null || x.SqlEngineProfileId != null))
+                    .Select(x => x.AssignmentId)
+                    .Distinct()
+                    .ToListAsync(token);
+                var imageSolvedIdsRow = await db.ImageSolutions.AsNoTracking()
+                    .Where(x => x.UserId == userId && x.Passed && x.AssignmentId != Guid.Empty)
+                    .Select(x => x.AssignmentId)
+                    .Distinct()
+                    .ToListAsync(token);
+
+                return (sqlSolutionsRow, codeSolutionsRow, imageSolutionsRow, codeSolvedIdsRow, sqlSolvedIdsRow, imageSolvedIdsRow);
+            }, ct);
 
             var solvedIds = codeSolvedIds.Concat(sqlSolvedIds).Concat(imageSolvedIds).Distinct().ToArray();
-            var metadata = await LoadAssignmentMetadataAsync(solvedIds, cfg, httpFactory, ct, requireRatingSources: true);
+            var metadata = await LoadAssignmentMetadataAsync(solvedIds, cfg, httpFactory, ct, requireRatingSources: true, displayOnly: true);
             var validSolvedIds = solvedIds.Where(metadata.ContainsKey).ToArray();
             var score = validSolvedIds.Sum(id => MetadataRating(metadata, id));
             return Microsoft.AspNetCore.Http.Results.Ok(new

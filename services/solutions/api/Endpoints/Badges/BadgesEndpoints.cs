@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -22,9 +23,9 @@ internal static partial class SolutionsApiEndpoints
 {
     private static WebApplication MapBadgesEndpoints(WebApplication app)
     {
-        app.MapGet("/api/badges", async (SolutionsDbContext db) =>
+        app.MapGet("/api/badges", async (SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
-            var rows = await db.Badges.AsNoTracking().OrderBy(x => x.Name).ToListAsync();
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Badges.AsNoTracking().OrderBy(x => x.Name).ToListAsync(token), ct);
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(x => BadgeDto(x)).ToList());
         });
 
@@ -75,10 +76,10 @@ internal static partial class SolutionsApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(new { revoked = true });
         });
 
-        app.MapGet("/api/badges/user/{userId:guid}", async (Guid userId, SolutionsDbContext db) =>
+        app.MapGet("/api/badges/user/{userId:guid}", async (Guid userId, SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
-            var badgeIds = await db.UserBadges.AsNoTracking().Where(x => x.UserId == userId).OrderBy(x => x.AwardedAt).Select(x => x.BadgeId).ToListAsync();
-            var rows = await db.Badges.AsNoTracking().Where(x => badgeIds.Contains(x.Id)).ToListAsync();
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Badges.AsNoTracking()
+                .Where(x => db.UserBadges.Any(b => b.UserId == userId && b.BadgeId == x.Id)).ToListAsync(token), ct);
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(x => BadgeDto(x)).ToList());
         });
 

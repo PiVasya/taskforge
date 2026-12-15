@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Collections.Concurrent;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -103,7 +104,7 @@ internal static partial class SolutionsApiEndpoints
                 var since = DateTimeOffset.UtcNow.AddDays(-days.Value);
                 q = q.Where(x => x.CreatedAt >= since);
             }
-            var rows = await q.OrderByDescending(x => x.CreatedAt).Skip(System.Math.Max(0, skip)).Take(System.Math.Clamp(take, 1, 200)).ToListAsync();
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => q.OrderByDescending(x => x.CreatedAt).Skip(System.Math.Max(0, skip)).Take(System.Math.Clamp(take, 1, 200)).ToListAsync(token), http.RequestAborted);
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(x => ImageDto(x, includeReference: false)).ToList());
         });
 

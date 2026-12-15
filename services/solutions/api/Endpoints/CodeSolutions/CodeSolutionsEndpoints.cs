@@ -36,7 +36,7 @@ internal static partial class SolutionsApiEndpoints
                 q = q.Where(x => x.CreatedAt >= since);
             }
             var ordered = q.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id);
-            return StreamSolutionHistory(ordered, System.Math.Max(0, skip),
+            return StreamSolutionHistory(ordered, db, System.Math.Max(0, skip),
                 System.Math.Clamp(take, 1, 200), false, IsEditor(http, cfg), cfg, httpFactory, ct);
         });
 

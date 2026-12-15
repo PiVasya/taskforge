@@ -45,7 +45,7 @@ internal static class SolutionsApiResultsService
     {
         if (!courseId.HasValue || courseId.Value == Guid.Empty) return null;
 
-        var result = await GetInternalJsonAsync<CourseTreeResponse>(httpFactory, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/courses/{courseId.Value:D}/tree", ct);
+        var result = await GetInternalJsonAsync<CourseTreeResponse>(httpFactory, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/courses/{courseId.Value:D}/tree?displayOnly=true", ct);
         var ids = (result?.CourseIds ?? Array.Empty<Guid>())
             .Where(x => x != Guid.Empty)
             .Distinct()

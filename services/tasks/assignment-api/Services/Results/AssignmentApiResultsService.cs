@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
@@ -19,27 +20,27 @@ internal static class AssignmentApiResultsService
     private static DateTimeOffset? Since(int? days) =>
         days.HasValue && days.Value > 0 ? DateTimeOffset.UtcNow.AddDays(-days.Value) : null;
 
-    private static async Task<Guid[]?> CourseAssignments(Guid? courseId, TasksDbContext db, CancellationToken ct)
+    private static async Task<Guid[]?> CourseAssignments(Guid? courseId, TasksDbContext db, IConfiguration cfg, CancellationToken ct)
     {
         if (!courseId.HasValue) return null;
-        return await db.Assignments.AsNoTracking().Where(x => x.CourseId == courseId.Value)
-            .Select(x => x.Id).ToArrayAsync(ct);
+        return await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => x.CourseId == courseId.Value)
+            .Select(x => x.Id).ToArrayAsync(token), ct);
     }
 
     private static async Task<List<TaskAttempt>> SubmittedAsync(string kind, Guid? userId,
         Guid? courseId, Guid? assignmentId, int? days, int skip, int take,
         TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
     {
-        var allowed = await CourseAssignments(courseId, db, ct);
+        var allowed = await CourseAssignments(courseId, db, cfg, ct);
         if (allowed is { Length: 0 }) return [];
         var from = Since(days);
         var query = new InteractiveAttemptClient.AttemptSearch(kind, userId, assignmentId,
             Since: from, SubmittedOnly: true, Take: global::System.Math.Clamp(take, 1, 2000), Skip: global::System.Math.Max(skip, 0));
-        if (allowed is null) return (await InteractiveAttemptClient.SearchAsync(clients, cfg, query, ct)).Rows.ToList();
+        if (allowed is null) return (await InteractiveAttemptClient.SearchAsync(clients, cfg, query, ct, displayOnly: true)).Rows.ToList();
         var rows = new List<TaskAttempt>();
         foreach (var chunk in allowed.Chunk(2000))
             rows.AddRange(await InteractiveAttemptClient.LoadAllAsync(clients, cfg,
-                query with { AssignmentIds = chunk, Skip = 0 }, ct));
+                query with { AssignmentIds = chunk, Skip = 0 }, ct, displayOnly: true));
         return rows.OrderByDescending(x => x.SubmittedAt).ThenByDescending(x => x.Id)
             .Skip(global::System.Math.Max(0, skip)).Take(global::System.Math.Clamp(take, 1, 200)).ToList();
     }
@@ -48,14 +49,14 @@ internal static class AssignmentApiResultsService
         Guid? assignmentId, int? days, TasksDbContext db, IHttpClientFactory clients, IConfiguration cfg,
         CancellationToken ct = default)
     {
-        var allowed = await CourseAssignments(courseId, db, ct);
+        var allowed = await CourseAssignments(courseId, db, cfg, ct);
         if (allowed is { Length: 0 }) return 0;
         var query = new InteractiveAttemptClient.AttemptSearch(kind, userId, assignmentId,
             Since: Since(days), SubmittedOnly: true, Take: 1);
-        if (allowed is null) return checked((int)(await InteractiveAttemptClient.SearchAsync(clients, cfg, query, ct)).Total);
+        if (allowed is null) return checked((int)(await InteractiveAttemptClient.SearchAsync(clients, cfg, query, ct, displayOnly: true)).Total);
         long total = 0;
         foreach (var chunk in allowed.Chunk(2000))
-            total += (await InteractiveAttemptClient.SearchAsync(clients, cfg, query with { AssignmentIds = chunk }, ct)).Total;
+            total += (await InteractiveAttemptClient.SearchAsync(clients, cfg, query with { AssignmentIds = chunk }, ct, displayOnly: true)).Total;
         return checked((int)total);
     }
 
@@ -66,7 +67,7 @@ internal static class AssignmentApiResultsService
         var rows = await SubmittedAsync(kind, userId, courseId, assignmentId, days,
             skip, global::System.Math.Clamp(take <= 0 ? 50 : take, 1, 200), db, clients, cfg, ct);
         var assignmentIds = rows.Select(x => x.TaskAssignmentId).Distinct().ToArray();
-        var map = await db.Assignments.AsNoTracking().Where(x => assignmentIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
+        var map = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => assignmentIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, token), ct);
         return rows.Select(x =>
         {
             map.TryGetValue(x.TaskAssignmentId, out var a);

@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.AspNetCore.SignalR;
@@ -196,21 +197,26 @@ internal static partial class SupportApiEndpoints
             var to = toUtc ?? DateTimeOffset.UtcNow;
             var from = fromUtc ?? to.AddDays(-days);
 
-            var messages = await db.Messages.AsNoTracking()
-                .Where(x => x.CreatedAt >= from && x.CreatedAt <= to)
-                .OrderBy(x => x.CreatedAt)
-                .ToListAsync(ct);
+            var (messages, tickets, adminMessages, userMessages, allByTicket) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            {
+                var messagesRow = await db.Messages.AsNoTracking()
+                    .Where(x => x.CreatedAt >= from && x.CreatedAt <= to)
+                    .OrderBy(x => x.CreatedAt)
+                    .ToListAsync(token);
 
-            var ticketIds = messages.Select(x => x.TicketId).Distinct().ToArray();
-            var tickets = ticketIds.Length == 0
-                ? new List<SupportTicket>()
-                : await db.Tickets.AsNoTracking().Where(x => ticketIds.Contains(x.Id)).ToListAsync(ct);
+                var ticketIds = messagesRow.Select(x => x.TicketId).Distinct().ToArray();
+                var ticketsRow = ticketIds.Length == 0
+                    ? new List<SupportTicket>()
+                    : await db.Tickets.AsNoTracking().Where(x => ticketIds.Contains(x.Id)).ToListAsync(token);
 
-            var adminMessages = messages.Where(x => string.Equals(x.AuthorRole, "admin", StringComparison.OrdinalIgnoreCase)).ToList();
-            var userMessages = messages.Where(x => !string.Equals(x.AuthorRole, "admin", StringComparison.OrdinalIgnoreCase)).ToList();
-            var allByTicket = ticketIds.Length == 0
-                ? new List<SupportMessage>()
-                : await db.Messages.AsNoTracking().Where(x => ticketIds.Contains(x.TicketId) && x.CreatedAt <= to).OrderBy(x => x.CreatedAt).ToListAsync(ct);
+                var adminMessagesRow = messagesRow.Where(x => string.Equals(x.AuthorRole, "admin", StringComparison.OrdinalIgnoreCase)).ToList();
+                var userMessagesRow = messagesRow.Where(x => !string.Equals(x.AuthorRole, "admin", StringComparison.OrdinalIgnoreCase)).ToList();
+                var allByTicketRow = ticketIds.Length == 0
+                    ? new List<SupportMessage>()
+                    : await db.Messages.AsNoTracking().Where(x => ticketIds.Contains(x.TicketId) && x.CreatedAt <= to).OrderBy(x => x.CreatedAt).ToListAsync(token);
+
+                return (messagesRow, ticketsRow, adminMessagesRow, userMessagesRow, allByTicketRow);
+            }, ct);
 
             var responseMinutes = userMessages.Select(m =>
                 allByTicket.FirstOrDefault(next => next.TicketId == m.TicketId

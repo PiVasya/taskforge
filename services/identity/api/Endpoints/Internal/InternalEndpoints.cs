@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Collections.Concurrent;
 using System.IdentityModel.Tokens.Jwt;
 using System.Net.Http.Json;
@@ -66,37 +67,39 @@ internal static partial class IdentityApiEndpoints
         });
 
 
-        app.MapPost("/api/internal/users/access-levels", async (UserIdsRequest request, IdentityDbContext db, CancellationToken ct) =>
+        app.MapPost("/api/internal/users/access-levels", async (UserIdsRequest request, IdentityDbContext db, IConfiguration cfg, bool? displayOnly, CancellationToken ct) =>
         {
             var ids = (request.UserIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(2000).ToArray();
             if (ids.Length == 0) return Microsoft.AspNetCore.Http.Results.Ok(Array.Empty<UserAccessLevelDto>());
 
-            var users = await db.Users.AsNoTracking().Where(x => ids.Contains(x.Id)).ToListAsync(ct);
-            var featureAssignments = await db.UserFeatureRoles.AsNoTracking()
-                .Where(x => ids.Contains(x.UserId))
-                .ToListAsync(ct);
-            var roleCodes = users.Select(x => NormalizeRoleCode(x.Role))
+            // One statement, including rank definitions. No password/profile columns.
+            // Display snapshots are never authoritative for granting roles or exposing checks.
+            var snapshot = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Users.AsNoTracking()
+                .Where(x => ids.Contains(x.Id))
+                .Select(x => new { Kind = 0, UserId = x.Id, Code = x.Role, Rank = (int?)null })
+                .Concat(db.UserFeatureRoles.AsNoTracking().Where(x => ids.Contains(x.UserId))
+                    .Select(x => new { Kind = 1, x.UserId, x.Code, Rank = (int?)null }))
+                .Concat(db.FeatureRoles.AsNoTracking().Where(x => x.IsActive)
+                    .Select(x => new { Kind = 2, UserId = Guid.Empty, x.Code, Rank = (int?)x.Rank }))
+                .ToListAsync(token), ct, displayOnly == true);
+            var users = snapshot.Where(x => x.Kind == 0).ToArray();
+            var featureAssignments = snapshot.Where(x => x.Kind == 1).ToArray();
+            var roleCodes = users.Select(x => NormalizeRoleCode(x.Code))
                 .Concat(featureAssignments.Select(x => NormalizeRoleCode(x.Code)))
-                .Where(x => !string.IsNullOrWhiteSpace(x))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            var roleRows = await db.FeatureRoles.AsNoTracking()
-                .Where(x => roleCodes.Contains(x.Code) && x.IsActive)
-                .Select(x => new { x.Code, x.Rank })
-                .ToListAsync(ct);
-            var roleRanks = roleRows.ToDictionary(x => x.Code, x => x.Rank, StringComparer.OrdinalIgnoreCase);
-            var featuresByUser = featureAssignments
-                .GroupBy(x => x.UserId)
+                .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.OrdinalIgnoreCase).ToHashSet(StringComparer.Ordinal);
+            var roleRanks = snapshot.Where(x => x.Kind == 2 && roleCodes.Contains(x.Code))
+                .ToDictionary(x => x.Code, x => x.Rank!.Value, StringComparer.OrdinalIgnoreCase);
+            var featuresByUser = featureAssignments.GroupBy(x => x.UserId)
                 .ToDictionary(g => g.Key, g => g.Select(x => x.Code).ToArray());
 
             var rows = users.Select(user =>
             {
-                var roles = MergeRoles(user.Role, featuresByUser.GetValueOrDefault(user.Id) ?? Array.Empty<string>());
-                var primary = NormalizeRole(user.Role);
+                var roles = MergeRoles(user.Code, featuresByUser.GetValueOrDefault(user.UserId) ?? Array.Empty<string>());
+                var primary = NormalizeRole(user.Code);
                 var rank = roles.Select(role => roleRanks.GetValueOrDefault(role, UserRoleRank)).DefaultIfEmpty(UserRoleRank).Max();
                 var superAdmin = roles.Contains("SuperAdmin", StringComparer.OrdinalIgnoreCase);
                 var canAuthor = superAdmin || roles.Any(role => role is "Admin" or "Editor" or "LearningEditor");
-                return new UserAccessLevelDto(user.Id, primary, roles, rank, superAdmin, canAuthor);
+                return new UserAccessLevelDto(user.UserId, primary, roles, rank, superAdmin, canAuthor);
             }).ToArray();
             return Microsoft.AspNetCore.Http.Results.Ok(rows);
         });

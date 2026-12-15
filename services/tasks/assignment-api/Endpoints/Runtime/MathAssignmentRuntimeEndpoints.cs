@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using TaskForge.Realtime;
@@ -21,7 +22,7 @@ internal static partial class AssignmentApiEndpoints
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "math", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
             var solved = await IsSolvedForCurrentUserAsync(loaded.Assignment!, http, cfg, db, clients, ct);
-            return Results.Json(await AssignmentTypedReadService.BuildDtoAsync(db, loaded.Assignment!, loaded.IncludeSensitive, solved, ct), JsonOptions());
+            return Results.Json(await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildDtoAsync(db, loaded.Assignment!, loaded.IncludeSensitive, solved, token), ct, !loaded.IncludeSensitive), JsonOptions());
         });
 
         app.MapGet("/api/math-assignments/{assignmentId:guid}/solve-shell", async (
@@ -31,7 +32,7 @@ internal static partial class AssignmentApiEndpoints
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "math", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
             var solved = await IsSolvedForCurrentUserAsync(loaded.Assignment!, http, cfg, db, clients, ct);
-            return Results.Json(await AssignmentTypedReadService.BuildSolveShellAsync(db, loaded.Assignment!, loaded.IncludeSensitive, solved, "/api/math-assignments", ct), JsonOptions());
+            return Results.Json(await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildSolveShellAsync(db, loaded.Assignment!, loaded.IncludeSensitive, solved, "/api/math-assignments", token), ct, !loaded.IncludeSensitive), JsonOptions());
         });
 
         app.MapGet("/api/math-assignments/{assignmentId:guid}/statement", async (
@@ -40,7 +41,7 @@ internal static partial class AssignmentApiEndpoints
             http.Response.Headers.CacheControl = "no-store";
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "math", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
-            return Results.Json(await AssignmentTypedReadService.BuildStatementAsync(db, loaded.Assignment!, loaded.IncludeSensitive, ct), JsonOptions());
+            return Results.Json(await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildStatementAsync(db, loaded.Assignment!, loaded.IncludeSensitive, token), ct, !loaded.IncludeSensitive), JsonOptions());
         });
 
         app.MapGet("/api/math-assignments/{assignmentId:guid}/tests", async (
@@ -49,7 +50,7 @@ internal static partial class AssignmentApiEndpoints
             http.Response.Headers.CacheControl = "no-store";
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "math", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
-            return Results.Json(await AssignmentTypedReadService.BuildTestsAsync(db, loaded.Assignment!, loaded.IncludeSensitive, ct), JsonOptions());
+            return Results.Json(await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildTestsAsync(db, loaded.Assignment!, loaded.IncludeSensitive, token), ct, !loaded.IncludeSensitive), JsonOptions());
         });
 
         app.MapPost("/api/math-assignments/{assignmentId:guid}/attempts", async (

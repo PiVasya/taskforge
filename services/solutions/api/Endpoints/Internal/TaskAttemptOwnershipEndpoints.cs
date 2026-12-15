@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Data;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -73,24 +74,28 @@ internal static partial class SolutionsApiEndpoints
     private static WebApplication MapTaskAttemptOwnershipEndpoints(WebApplication app)
     {
         app.MapGet("/api/internal/task-attempts/users/{userId:guid}/public-statistics", async (
-            Guid userId, SolutionsDbContext db, CancellationToken ct) =>
+            Guid userId, SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
             if (userId == Guid.Empty) return Results.BadRequest(new { code = "USER_ID_REQUIRED" });
-            return Results.Ok(await PublicTaskStatisticsService.LoadAsync(db, userId, ct));
+            return Results.Ok(await YsqlDisplayRead.ReadAsync(db, cfg, token => PublicTaskStatisticsService.LoadAsync(db, userId, token), ct));
         });
 
         app.MapPost("/api/internal/task-attempts/search", async (
-            InteractiveAttemptSearch filter, SolutionsDbContext db, CancellationToken ct) =>
+            InteractiveAttemptSearch filter, SolutionsDbContext db, IConfiguration cfg, bool? displayOnly, CancellationToken ct) =>
         {
             if (filter.Kind is not (null or "test" or "math") || filter.AssignmentIds?.Length > 2000 ||
                 filter.Skip < 0 || filter.Take is < 1 or > 2000)
                 return Results.BadRequest(new { code = "ATTEMPT_SEARCH_INVALID" });
             var q = InteractiveQuery(db, filter);
-            var total = await q.LongCountAsync(ct);
-            var ordered = filter.NewestFirst ? q.OrderByDescending(x => x.SubmittedAt ?? x.UpdatedAt).ThenByDescending(x => x.Id)
-                : q.OrderBy(x => x.SubmittedAt ?? x.UpdatedAt).ThenBy(x => x.Id);
-            var rows = await ordered.Skip(filter.Skip).Take(filter.Take).ToArrayAsync(ct);
-            return Results.Ok(new InteractiveAttemptSearchResult(total, rows));
+            var result = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            {
+                var total = await q.LongCountAsync(token);
+                var ordered = filter.NewestFirst ? q.OrderByDescending(x => x.SubmittedAt ?? x.UpdatedAt).ThenByDescending(x => x.Id)
+                    : q.OrderBy(x => x.SubmittedAt ?? x.UpdatedAt).ThenBy(x => x.Id);
+                var rows = await ordered.Skip(filter.Skip).Take(filter.Take).ToArrayAsync(token);
+                return new InteractiveAttemptSearchResult(total, rows);
+            }, ct, displayOnly == true);
+            return Results.Ok(result);
         });
 
         app.MapGet("/api/internal/task-attempts/{attemptId:guid}", async (Guid attemptId, SolutionsDbContext db, CancellationToken ct) =>

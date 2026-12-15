@@ -112,7 +112,7 @@ internal static partial class AssignmentApiEndpoints
         MapTaskGraphTransferEndpoints(app);
         app.MapGet("/api/courses/{courseId:guid}/assignments", async (Guid courseId, HttpContext http, IConfiguration cfg, TasksDbContext db, IHttpClientFactory clients, CancellationToken ct) =>
         {
-            var includeHidden = await CanUserEditCourseAsync(courseId, http, cfg, clients, ct);
+            var includeHidden = await CanReadEditorContentAsync(courseId, http, cfg, clients, ct);
             var userId = TaskForgeRequestSecurity.UserId(http, cfg);
             if (!includeHidden)
             {
@@ -123,12 +123,12 @@ internal static partial class AssignmentApiEndpoints
                     return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Курс не найден или ещё не открыт по прогрессии.", code = "COURSE_NOT_AVAILABLE" });
 
                 var visibleIds = evaluation.VisibleAssignmentIds;
-                var rows = await db.Assignments.AsNoTracking()
+                var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
                     .Where(x => x.CourseId == courseId && visibleIds.Contains(x.Id))
                     .OrderBy(x => x.Sort)
                     .ThenBy(x => x.CreatedAt)
-                    .ToListAsync(ct);
-                var dtoRows = await AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, ct);
+                    .ToListAsync(token), ct);
+                var dtoRows = await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, token), ct);
                 return Microsoft.AspNetCore.Http.Results.Ok(dtoRows);
             }
 
@@ -138,7 +138,7 @@ internal static partial class AssignmentApiEndpoints
                 .ThenBy(x => x.CreatedAt)
                 .ToListAsync(ct);
             var editorSolvedIds = userId.HasValue
-                ? await LoadSolvedAssignmentIdsAsync(userId.Value, editorRows.Select(x => x.Id), db, clients, cfg, ct)
+                ? await LoadSolvedAssignmentIdsAsync(userId.Value, editorRows.Select(x => x.Id), db, clients, cfg, ct, displayOnly: true)
                 : new HashSet<Guid>();
             var editorDtos = await AssignmentTypedReadService.BuildDtosAsync(db, editorRows, includeSensitive: true, editorSolvedIds, ct);
             return Microsoft.AspNetCore.Http.Results.Ok(editorDtos);
@@ -150,14 +150,14 @@ internal static partial class AssignmentApiEndpoints
             var userId = TaskForgeRequestSecurity.UserId(http, cfg);
             if (!userId.HasValue) return Microsoft.AspNetCore.Http.Results.Unauthorized();
             http.Response.Headers.CacheControl = "no-store";
+            var editorBypass = await CanReadCourseMapDisplayAsync(courseId, http, cfg, clients, ct);
             TaskForgeDebugTrace.Map("HTTP_LEARNING_MAP_BEGIN",
                 ("user", userId.Value),
                 ("requestedCourse", courseId),
-                ("editorBypass", await CanUserEditCourseAsync(courseId, http, cfg, clients, ct)),
+                ("editorBypass", editorBypass),
                 ("referer", http.Request.Headers["Referer"].FirstOrDefault()),
                 ("userAgent", http.Request.Headers["User-Agent"].FirstOrDefault()));
 
-            var editorBypass = await CanUserEditCourseAsync(courseId, http, cfg, clients, ct);
             var evaluation = await CourseMapProgressionService.LoadEvaluationAsync(
                 courseId,
                 userId.Value,
@@ -165,7 +165,7 @@ internal static partial class AssignmentApiEndpoints
                 clients,
                 cfg,
                 ct,
-                editorBypass, displayOnly: !editorBypass);
+                editorBypass, displayOnly: true);
             if (evaluation == null)
             {
                 TaskForgeDebugTrace.Map("HTTP_LEARNING_MAP_END", ("user", userId.Value), ("requestedCourse", courseId), ("status", 404));
@@ -209,7 +209,7 @@ internal static partial class AssignmentApiEndpoints
                 return;
             }
 
-            var bypass = await CanUserEditCourseAsync(courseId, http, cfg, clients, ct);
+            var bypass = await CanReadCourseMapDisplayAsync(courseId, http, cfg, clients, ct);
             var fresh = ReadFreshMapRequest(http);
             logger.LogInformation("TFDBG MAP HTTP STREAM START");
             TaskForgeDebugTrace.Map("HTTP_STREAM_BEGIN",
@@ -290,7 +290,7 @@ internal static partial class AssignmentApiEndpoints
             var userId = TaskForgeRequestSecurity.UserId(http, cfg);
             if (!userId.HasValue) return Microsoft.AspNetCore.Http.Results.Unauthorized();
 
-            var deltaBypass = await CanUserEditCourseAsync(courseId, http, cfg, clients, ct);
+            var deltaBypass = await CanReadCourseMapDisplayAsync(courseId, http, cfg, clients, ct);
             TaskForgeDebugTrace.Map("HTTP_DELTA_BEGIN",
                 ("user", userId.Value),
                 ("requestedCourse", courseId),
@@ -330,7 +330,7 @@ internal static partial class AssignmentApiEndpoints
 
         app.MapGet("/api/courses/{courseId:guid}/assignments/tree", async (Guid courseId, HttpContext http, IConfiguration cfg, TasksDbContext db, IHttpClientFactory clients, CancellationToken ct) =>
         {
-            var includeHidden = await CanUserEditCourseAsync(courseId, http, cfg, clients, ct);
+            var includeHidden = await CanReadEditorContentAsync(courseId, http, cfg, clients, ct);
             var userId = TaskForgeRequestSecurity.UserId(http, cfg);
             if (!includeHidden)
             {
@@ -341,13 +341,13 @@ internal static partial class AssignmentApiEndpoints
                     return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Курс не найден или ещё не открыт по прогрессии.", code = "COURSE_NOT_AVAILABLE" });
 
                 var visibleIds = evaluation.VisibleAssignmentIds;
-                var rows = await db.Assignments.AsNoTracking()
+                var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
                     .Where(x => evaluation.RequestedSubtreeCourseIds.Contains(x.CourseId) && visibleIds.Contains(x.Id))
                     .OrderBy(x => x.CourseId)
                     .ThenBy(x => x.Sort)
                     .ThenBy(x => x.CreatedAt)
-                    .ToListAsync(ct);
-                var dtoRows = await AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, ct);
+                    .ToListAsync(token), ct);
+                var dtoRows = await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, token), ct);
                 return Microsoft.AspNetCore.Http.Results.Ok(dtoRows);
             }
 
@@ -381,7 +381,7 @@ internal static partial class AssignmentApiEndpoints
                 .ThenBy(x => x.Sort)
                 .ThenBy(x => x.CreatedAt)
                 .ToListAsync(ct);
-            var editorSolvedIds = await LoadSolvedAssignmentIdsAsync(userId.Value, editorRows.Select(x => x.Id), db, clients, cfg, ct);
+            var editorSolvedIds = await LoadSolvedAssignmentIdsAsync(userId.Value, editorRows.Select(x => x.Id), db, clients, cfg, ct, displayOnly: true);
             var editorDtos = await AssignmentTypedReadService.BuildDtosForEditableCoursesAsync(db, editorRows, editableCourseIds, editorSolvedIds, ct);
             return Microsoft.AspNetCore.Http.Results.Ok(editorDtos);
         });

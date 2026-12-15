@@ -24,9 +24,9 @@ internal static class SolutionsApiAccessService
         return await GetInternalAsync<AssignmentAccessDto>(httpFactory, cfg, ServiceUrl(cfg, "TasksApi", "http://tasks-api:8080"), $"/api/internal/assignments/{assignmentId:D}/access/{userId:D}", ct);
     }
 
-    internal static async Task<CourseAccessDto?> LoadCourseAccessAsync(Guid courseId, Guid userId, IConfiguration cfg, IHttpClientFactory httpFactory, CancellationToken ct)
+    internal static async Task<CourseAccessDto?> LoadCourseAccessAsync(Guid courseId, Guid userId, IConfiguration cfg, IHttpClientFactory httpFactory, CancellationToken ct, bool displayOnly = false)
     {
-        return await GetInternalAsync<CourseAccessDto>(httpFactory, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/courses/{courseId:D}/access/{userId:D}", ct);
+        return await GetInternalAsync<CourseAccessDto>(httpFactory, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/courses/{courseId:D}/access/{userId:D}{(displayOnly ? "?displayOnly=true" : "")}", ct);
     }
 
     internal static Guid? CurrentUserId(HttpContext http, IConfiguration cfg) => TaskForgeRequestSecurity.UserId(http, cfg);

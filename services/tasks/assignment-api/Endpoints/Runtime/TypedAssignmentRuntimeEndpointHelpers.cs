@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Tasks.Api.Data;
 using TaskForge.Tasks.Api.Domain;
@@ -21,7 +22,7 @@ internal static partial class AssignmentApiEndpoints
         IHttpClientFactory clients,
         CancellationToken ct)
     {
-        var assignment = await db.Assignments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == assignmentId, ct);
+        var assignment = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == assignmentId, token), ct);
         if (assignment is null)
             return new(null, false, Results.NotFound(new { message = "Задание не найдено.", code = "ASSIGNMENT_NOT_FOUND" }));
 
@@ -29,8 +30,13 @@ internal static partial class AssignmentApiEndpoints
         if (!string.Equals(actualType, expectedType, StringComparison.Ordinal))
             return new(null, false, Results.Conflict(new { message = "Маршрут не соответствует типу задания.", code = "ASSIGNMENT_TYPE_MISMATCH", expectedType, actualType }));
 
-        var includeSensitive = await CanUserEditCourseAsync(assignment.CourseId, http, cfg, clients, ct);
-        if (!includeSensitive && !await CanUserAccessAssignmentAsync(assignment, http, cfg, db, clients, ct))
+        var userId = TaskForgeRequestSecurity.UserId(http, cfg);
+        if (!userId.HasValue) return new(null, false, Results.Unauthorized());
+        var access = await AssignmentSubmissionAccessService.LoadAsync(assignment, userId.Value, db, clients, cfg, ct, forRead: true);
+        var includeSensitive = access.CanEdit;
+        if (!includeSensitive && (!access.CanView || (assignment.Type == "sql-test"
+                && !await YsqlDisplayRead.ReadAsync(db, cfg, token => db.SqlAssignmentSpecs.AsNoTracking()
+                    .AnyAsync(x => x.AssignmentId == assignment.Id && x.PublishedVersionId != null, token), ct))))
             return new(null, false, Results.NotFound(new { message = "Задание не найдено.", code = "ASSIGNMENT_NOT_FOUND" }));
 
         return new(assignment, includeSensitive, null);
@@ -46,7 +52,7 @@ internal static partial class AssignmentApiEndpoints
     {
         var userId = TaskForgeRequestSecurity.UserId(http, cfg);
         if (!userId.HasValue) return false;
-        var solved = await LoadSolvedAssignmentIdsAsync(userId.Value, new[] { assignment.Id }, db, clients, cfg, ct);
+        var solved = await LoadSolvedAssignmentIdsAsync(userId.Value, new[] { assignment.Id }, db, clients, cfg, ct, displayOnly: true);
         return solved.Contains(assignment.Id);
     }
 }

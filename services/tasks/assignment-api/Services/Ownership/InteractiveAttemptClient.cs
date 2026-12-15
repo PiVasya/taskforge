@@ -74,18 +74,18 @@ internal static class InteractiveAttemptClient
         SendAsync<TaskAttempt>(factory, cfg, HttpMethod.Get,
             $"/api/internal/task-attempts/active?kind={Uri.EscapeDataString(kind)}&userId={userId:D}&assignmentId={assignmentId:D}", null, ct, true);
 
-    internal static async Task<AttemptSearchResult> SearchAsync(IHttpClientFactory factory, IConfiguration cfg, AttemptSearch filter, CancellationToken ct) =>
-        await SendAsync<AttemptSearchResult>(factory, cfg, HttpMethod.Post, "/api/internal/task-attempts/search", filter, ct)
+    internal static async Task<AttemptSearchResult> SearchAsync(IHttpClientFactory factory, IConfiguration cfg, AttemptSearch filter, CancellationToken ct, bool displayOnly = false) =>
+        await SendAsync<AttemptSearchResult>(factory, cfg, HttpMethod.Post, "/api/internal/task-attempts/search" + (displayOnly ? "?displayOnly=true" : ""), filter, ct)
             ?? throw new HttpRequestException("Missing attempt search result.");
 
     internal static async Task<List<TaskAttempt>> LoadAllAsync(IHttpClientFactory factory, IConfiguration cfg,
-        AttemptSearch filter, CancellationToken ct, int maxRows = 500_000)
+        AttemptSearch filter, CancellationToken ct, int maxRows = 500_000, bool displayOnly = false)
     {
         var rows = new List<TaskAttempt>();
         var offset = global::System.Math.Max(0, filter.Skip);
         while (rows.Count < maxRows)
         {
-            var page = await SearchAsync(factory, cfg, filter with { Skip = offset, Take = global::System.Math.Min(2000, maxRows - rows.Count) }, ct);
+            var page = await SearchAsync(factory, cfg, filter with { Skip = offset, Take = global::System.Math.Min(2000, maxRows - rows.Count) }, ct, displayOnly);
             rows.AddRange(page.Rows);
             offset += page.Rows.Length;
             if (page.Rows.Length == 0 || offset >= page.Total) return rows;

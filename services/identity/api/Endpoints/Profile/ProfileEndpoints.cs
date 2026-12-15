@@ -75,16 +75,21 @@ internal static partial class IdentityApiEndpoints
     {
         app.MapGet("/api/profile", async (HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {
-            var user = await FindCurrentUserAsync(http, db, cfg);
-            return user == null ? Unauthorized("Сессия истекла. Войдите заново.") : Microsoft.AspNetCore.Http.Results.Ok(ToProfile(user, await RolesForUser(db, user)));
+            var userId = TaskForgeRequestSecurity.UserId(http, cfg);
+            if (!userId.HasValue) return Unauthorized("Сессия истекла. Войдите заново.");
+            return await YsqlDisplayRead.ReadAsync<IResult>(db, cfg, async token =>
+            {
+                var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId.Value, token);
+                return user == null ? Unauthorized("Сессия истекла. Войдите заново.") : Microsoft.AspNetCore.Http.Results.Ok(ToProfile(user, await RolesForUser(db, user)));
+            }, http.RequestAborted);
         });
 
         app.MapGet("/api/profile/activity-summary", async (HttpContext http, IdentityDbContext db, IConfiguration cfg, IHttpClientFactory httpFactory, ILogger<Program> logger, CancellationToken ct) =>
         {
-            var user = await FindCurrentUserAsync(http, db, cfg);
-            if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
+            var userId = TaskForgeRequestSecurity.UserId(http, cfg);
+            if (!userId.HasValue) return Unauthorized("Сессия истекла. Войдите заново.");
 
-            var result = await FetchUserActivitySummaryAsync(user.Id, cfg, httpFactory, ct, logger);
+            var result = await FetchUserActivitySummaryAsync(userId.Value, cfg, httpFactory, ct, logger);
             return Microsoft.AspNetCore.Http.Results.Ok(new
             {
                 solvedAssignments = result.Summary.SolvedAssignments,
@@ -152,10 +157,10 @@ internal static partial class IdentityApiEndpoints
 
         app.MapGet("/api/me/ui-settings", async (HttpContext http, IdentityDbContext db, IConfiguration cfg) =>
         {
-            var user = await FindCurrentUserAsync(http, db, cfg);
-            if (user == null) return Unauthorized("Сессия истекла. Войдите заново.");
+            var userId = TaskForgeRequestSecurity.UserId(http, cfg);
+            if (!userId.HasValue) return Unauthorized("Сессия истекла. Войдите заново.");
             var row = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.UiSettings.AsNoTracking()
-                .SingleOrDefaultAsync(x => x.UserId == user.Id, token), http.RequestAborted);
+                .SingleOrDefaultAsync(x => x.UserId == userId.Value, token), http.RequestAborted);
             return Microsoft.AspNetCore.Http.Results.Text(row?.DataJson ?? DefaultUiSettingsJson(), "application/json");
         });
 

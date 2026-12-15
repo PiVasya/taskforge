@@ -65,7 +65,7 @@ internal static partial class SolutionsApiEndpoints
             }
 
             var ordered = q.OrderByDescending(x => x.CreatedAt).ThenByDescending(x => x.Id);
-            return StreamSolutionHistory(ordered, System.Math.Max(0, skip),
+            return StreamSolutionHistory(ordered, db, System.Math.Max(0, skip),
                 System.Math.Clamp(take, 1, 200), false, IsEditor(http, cfg), cfg, httpFactory, ct);
         });
 
@@ -140,7 +140,7 @@ internal static partial class SolutionsApiEndpoints
                     ExecutionTarget = x.ExecutionTarget,
                     CreatedAt = x.CreatedAt
                 });
-            return StreamSolutionHistory(ordered, loadAll ? 0 : System.Math.Max(0, skip),
+            return StreamSolutionHistory(ordered, db, loadAll ? 0 : System.Math.Max(0, skip),
                 loadAll ? null : System.Math.Clamp(take, 1, 200), true, false, cfg, httpFactory, ct);
         });
 

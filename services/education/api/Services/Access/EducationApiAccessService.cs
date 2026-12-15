@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Net.Http.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Education.Api.Data;
@@ -10,14 +11,14 @@ namespace TaskForge.Education.Api.Services.Access;
 internal static class EducationApiAccessService
 {
     internal static async Task<EducationAccessContext> ResolveAccessContext(HttpContext http, IConfiguration cfg, EducationDbContext db, CancellationToken ct,
-        IReadOnlyList<Course>? catalogRows = null, IReadOnlyList<Guid>? catalogGroups = null)
+        IReadOnlyList<Course>? catalogRows = null, IReadOnlyList<Guid>? catalogGroups = null, bool displayOnly = false)
     {
         var principal = http.User?.Identity?.IsAuthenticated == true ? http.User : TaskForgeRequestSecurity.ValidateUser(http, cfg);
         var isAuthor = principal is not null && TaskForgeRequestSecurity.HasAnyRole(principal, "Admin", "Editor", "LearningEditor", "SuperAdmin");
         var isSuperAdmin = principal is not null && TaskForgeRequestSecurity.HasAnyRole(principal, "SuperAdmin");
         var userId = TaskForgeRequestSecurity.UserId(http, cfg);
         var groupIds = catalogGroups ?? (userId.HasValue
-            ? await db.GroupMembers.AsNoTracking().Where(x => x.UserId == userId.Value).Select(x => x.GroupId).ToListAsync(ct)
+            ? await YsqlDisplayRead.ReadAsync(db, cfg, token => db.GroupMembers.AsNoTracking().Where(x => x.UserId == userId.Value).Select(x => x.GroupId).ToListAsync(token), ct, displayOnly)
             : new List<Guid>());
 
         var roleRank = isSuperAdmin ? 1000
@@ -30,9 +31,9 @@ internal static class EducationApiAccessService
         {
             var ownerJsonRows = catalogRows is not null
                 ? catalogRows.Select(x => x.OwnerIdsJson).ToList()
-                : await db.Courses.AsNoTracking().Select(x => x.OwnerIdsJson).ToListAsync(ct);
+                : await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Courses.AsNoTracking().Select(x => x.OwnerIdsJson).ToListAsync(token), ct, displayOnly);
             var ids = ownerJsonRows.SelectMany(DeserializeIds).Append(userId.Value).Where(x => x != Guid.Empty).Distinct().Take(2000).ToArray();
-            var levels = await LoadUserAccessLevelsAsync(ids, http.RequestServices.GetRequiredService<IHttpClientFactory>(), cfg, ct);
+            var levels = await LoadUserAccessLevelsAsync(ids, http.RequestServices.GetRequiredService<IHttpClientFactory>(), cfg, ct, displayOnly);
             userRanks = levels.ToDictionary(x => x.UserId, x => x.EffectiveRank);
             if (levels.FirstOrDefault(x => x.UserId == userId.Value) is { } actor)
             {
@@ -45,14 +46,14 @@ internal static class EducationApiAccessService
         return new EducationAccessContext(userId, isAuthor, false, groupIds.ToHashSet(), roleRank, isSuperAdmin, userRanks);
     }
 
-    internal static async Task<List<UserAccessLevelDto>> LoadUserAccessLevelsAsync(IEnumerable<Guid> userIds, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+    internal static async Task<List<UserAccessLevelDto>> LoadUserAccessLevelsAsync(IEnumerable<Guid> userIds, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool displayOnly = false)
     {
         var ids = userIds.Where(x => x != Guid.Empty).Distinct().Take(2000).ToArray();
         if (ids.Length == 0) return new List<UserAccessLevelDto>();
         try
         {
             var baseUrl = (cfg["Services:IdentityApi"] ?? cfg["ServiceUrls:IdentityApi"] ?? "http://identity-api:8080").TrimEnd('/');
-            using var msg = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/internal/users/access-levels")
+            using var msg = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/api/internal/users/access-levels{(displayOnly ? "?displayOnly=true" : "")}")
             {
                 Content = JsonContent.Create(new { userIds = ids })
             };

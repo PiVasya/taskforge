@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text;
@@ -284,12 +285,12 @@ internal sealed class CourseMapProjectionService
         if (replayState is not null)
         {
             // Preserve immutable projection replay, but only after validating that
-            // the replay candidate still matches authoritative access + solved state.
+            // the replay candidate matches the display access + solved snapshot.
             // This keeps fast multi-tab/back navigation without replaying stale progress.
             var allCourseIds = snapshot.Tree.CourseIds.Where(x => x != Guid.Empty).Distinct().ToArray();
             var authoritativeAccessibleCourseIds = bypassStudentVisibility
                 ? allCourseIds.ToHashSet()
-                : await LoadAccessibleCourseIdsAsync(allCourseIds, userId, _clients, _cfg, ct);
+                : await LoadAccessibleCourseIdsAsync(allCourseIds, userId, _clients, _cfg, ct, displayOnly: true);
             var publishedSqlIds = bypassStudentVisibility
                 ? new HashSet<Guid>()
                 : await LoadPublishedSqlAssignmentIdsAsync(snapshot.Assignments, ct);
@@ -298,7 +299,7 @@ internal sealed class CourseMapProjectionService
                     && IsAssignmentVisibleToLearner(x, bypassStudentVisibility, publishedSqlIds))
                 .Select(x => x.Id)
                 .ToArray();
-            var authoritativeSolved = await LoadSolvedAssignmentIdsAsync(userId, relevantAssignmentIds, _db, _clients, _cfg, ct);
+            var authoritativeSolved = await LoadSolvedAssignmentIdsAsync(userId, relevantAssignmentIds, _db, _clients, _cfg, ct, displayOnly: true);
             var replayMatches = authoritativeAccessibleCourseIds.SetEquals(replayState.AccessibleCourseIds)
                 && authoritativeSolved.SetEquals(replayState.SolvedAssignmentIds);
             TaskForgeDebugTrace.Map("DELTA_REPLAY_VERIFY",
@@ -348,7 +349,7 @@ internal sealed class CourseMapProjectionService
             knownAccessibleCourseIds = previous.AccessibleCourseIds.ToHashSet();
         }
         // No explicit change and no replay candidate: EvaluateAsync must reload the
-        // complete authoritative access + solved state. There is deliberately no
+        // display access + solved state. There is deliberately no
         // time-based "recently verified" shortcut here.
 
         var evaluation = await EvaluateAsync(snapshot, requestedCourseId, userId, bypassStudentVisibility, solved, ct, knownAccessibleCourseIds);
@@ -588,7 +589,7 @@ internal sealed class CourseMapProjectionService
         var allCourseIds = snapshot.Tree.CourseIds.Where(x => x != Guid.Empty).Distinct().ToArray();
         var accessibleCourseIds = knownAccessibleCourseIds ?? (bypassStudentVisibility
             ? allCourseIds.ToHashSet()
-            : await LoadAccessibleCourseIdsAsync(allCourseIds, userId, _clients, _cfg, ct));
+            : await LoadAccessibleCourseIdsAsync(allCourseIds, userId, _clients, _cfg, ct, displayOnly: true));
 
         TaskForgeDebugTrace.Map("PROJECTION_EVAL_ACCESS",
             ("user", userId),
@@ -607,7 +608,7 @@ internal sealed class CourseMapProjectionService
             .Where(x => accessibleCourseIds.Contains(x.CourseId)
                 && IsAssignmentVisibleToLearner(x, bypassStudentVisibility, publishedSqlIds))
             .ToList();
-        solvedIds ??= await LoadSolvedAssignmentIdsAsync(userId, assignments.Select(x => x.Id), _db, _clients, _cfg, ct);
+        solvedIds ??= await LoadSolvedAssignmentIdsAsync(userId, assignments.Select(x => x.Id), _db, _clients, _cfg, ct, displayOnly: true);
         TaskForgeDebugTrace.Map("PROJECTION_EVAL_INPUT",
             ("user", userId),
             ("requestedCourse", requestedCourseId),
@@ -664,6 +665,8 @@ internal sealed class CourseMapProjectionService
             TaskForgeDebugTrace.Map("SNAPSHOT_MISS", ("requestedCourse", requestedCourseId), ("stage", "meta"));
             return null;
         }
+        // A 30-second historical snapshot must not accumulate another 60-second TTL.
+        if (YsqlDisplayRead.Enabled(_cfg)) return await BuildSnapshotAsync(meta, ct);
         var key = SnapshotKey(meta.RootCourseId, meta.Version);
 
         if (forceFresh)
@@ -753,10 +756,10 @@ internal sealed class CourseMapProjectionService
             .Distinct()
             .ToArray();
         if (sqlIds.Length == 0) return new HashSet<Guid>();
-        return (await _db.SqlAssignmentSpecs.AsNoTracking()
+        return (await YsqlDisplayRead.ReadAsync(_db, _cfg, token => _db.SqlAssignmentSpecs.AsNoTracking()
                 .Where(x => sqlIds.Contains(x.AssignmentId) && x.PublishedVersionId != null)
                 .Select(x => x.AssignmentId)
-                .ToListAsync(ct))
+                .ToListAsync(token), ct))
             .ToHashSet();
     }
 
@@ -778,13 +781,13 @@ internal sealed class CourseMapProjectionService
             _clients,
             _cfg,
             ServiceUrl(_cfg, "EducationApi", "http://education-api:8080"),
-            $"/api/internal/courses/{meta.RootCourseId:D}/map",
+            $"/api/internal/courses/{meta.RootCourseId:D}/map?displayOnly=true",
             ct);
         var treeTask = GetInternalAsync<CourseTreeResponse>(
             _clients,
             _cfg,
             ServiceUrl(_cfg, "EducationApi", "http://education-api:8080"),
-            $"/api/internal/courses/{meta.RootCourseId:D}/tree",
+            $"/api/internal/courses/{meta.RootCourseId:D}/tree?displayOnly=true",
             ct);
 
         await Task.WhenAll(mapTask, treeTask);
@@ -795,7 +798,7 @@ internal sealed class CourseMapProjectionService
         var courseIds = tree.CourseIds.Where(x => x != Guid.Empty).Distinct().Take(5000).ToArray();
         using var scope = _scopeFactory.CreateScope();
         var snapshotDb = scope.ServiceProvider.GetRequiredService<TasksDbContext>();
-        var assignments = await snapshotDb.Assignments.AsNoTracking()
+        var assignments = await YsqlDisplayRead.ReadAsync(snapshotDb, _cfg, token => snapshotDb.Assignments.AsNoTracking()
             .Where(x => courseIds.Contains(x.CourseId))
             .Select(x => new CourseMapProgressionService.AssignmentProgressionRow(
                 x.Id,
@@ -807,7 +810,7 @@ internal sealed class CourseMapProjectionService
                 x.Description,
                 x.IsVisible,
                 x.Sort))
-            .ToListAsync(ct);
+            .ToListAsync(token), ct);
         assignments = assignments
             .Select(x => x with { Description = TrimPreview(x.Description) })
             .ToList();
@@ -836,7 +839,7 @@ internal sealed class CourseMapProjectionService
     private async Task<CourseMapMetaInternalResponse?> GetMapMetaAsync(Guid courseId, CancellationToken ct, bool forceFresh = false)
     {
         var key = $"course-map-meta:{courseId:N}";
-        if (!forceFresh && _memory.TryGetValue<CourseMapMetaInternalResponse>(key, out var cached) && cached is not null)
+        if (!YsqlDisplayRead.Enabled(_cfg) && !forceFresh && _memory.TryGetValue<CourseMapMetaInternalResponse>(key, out var cached) && cached is not null)
         {
             TaskForgeDebugTrace.Map("MAP_META", ("course", courseId), ("layer", "memory"), ("rootCourse", cached.RootCourseId), ("version", cached.Version), ("forceFresh", false));
             return cached;
@@ -846,9 +849,9 @@ internal sealed class CourseMapProjectionService
             _clients,
             _cfg,
             ServiceUrl(_cfg, "EducationApi", "http://education-api:8080"),
-            $"/api/internal/courses/{courseId:D}/map/meta",
+            $"/api/internal/courses/{courseId:D}/map/meta?displayOnly=true",
             ct);
-        if (meta is not null) _memory.Set(key, meta, TimeSpan.FromSeconds(5));
+        if (meta is not null && !YsqlDisplayRead.Enabled(_cfg)) _memory.Set(key, meta, TimeSpan.FromSeconds(5));
         TaskForgeDebugTrace.Map("MAP_META",
             ("course", courseId),
             ("layer", "education-api"),

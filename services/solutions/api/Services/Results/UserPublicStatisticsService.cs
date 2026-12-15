@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
@@ -99,6 +100,7 @@ internal static class UserPublicStatisticsService
                 ORDER BY 1
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 command.Parameters.Add("since", NpgsqlDbType.TimestampTz).Value = cutoff;
                 await using var reader = await command.ExecuteReaderAsync(ct);
@@ -131,6 +133,7 @@ internal static class UserPublicStatisticsService
                 GROUP BY 1, 2, 3
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 await using var reader = await command.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
@@ -159,6 +162,7 @@ internal static class UserPublicStatisticsService
                 GROUP BY "Passed"
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 await using var reader = await command.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
@@ -173,6 +177,7 @@ internal static class UserPublicStatisticsService
                 GROUP BY 1, 2
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 command.Parameters.Add("since", NpgsqlDbType.TimestampTz).Value = cutoff;
                 await using var reader = await command.ExecuteReaderAsync(ct);
@@ -205,6 +210,7 @@ internal static class UserPublicStatisticsService
                 ORDER BY 1
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 command.Parameters.Add("since", NpgsqlDbType.TimestampTz).Value = cutoff;
                 await using var reader = await command.ExecuteReaderAsync(ct);
@@ -220,6 +226,7 @@ internal static class UserPublicStatisticsService
                 ORDER BY 2 DESC
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 await using var reader = await command.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))

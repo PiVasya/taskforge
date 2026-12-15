@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using NpgsqlTypes;
@@ -40,6 +41,7 @@ internal static class PublicTaskStatisticsService
                 GROUP BY 1, 2, 3, 4
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 await using var reader = await command.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
@@ -67,6 +69,7 @@ internal static class PublicTaskStatisticsService
                 GROUP BY 1, 2, 3, 4
                 """, connection))
             {
+                command.Transaction = db.Database.CurrentTransaction?.GetDbTransaction() as NpgsqlTransaction;
                 command.Parameters.AddWithValue("userId", userId);
                 command.Parameters.Add("since", NpgsqlDbType.TimestampTz).Value = cutoff;
                 await using var reader = await command.ExecuteReaderAsync(ct);

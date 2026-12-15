@@ -33,7 +33,7 @@ internal static partial class SolutionsApiEndpoints
 
             if (courseId.HasValue && !IsEditor(http, cfg))
             {
-                var courseAccess = await LoadCourseAccessAsync(courseId.Value, uid.Value, cfg, httpFactory, ct);
+                var courseAccess = await LoadCourseAccessAsync(courseId.Value, uid.Value, cfg, httpFactory, ct, displayOnly: true);
                 if (courseAccess?.CanView != true)
                 {
                     return Microsoft.AspNetCore.Http.Results.Json(new { message = "Нет доступа к рейтингу этого курса.", code = "COURSE_FORBIDDEN" }, statusCode: 403);
@@ -52,7 +52,7 @@ internal static partial class SolutionsApiEndpoints
 
             var courseScopeIds = await LoadCourseTreeIdsAsync(courseId, cfg, httpFactory, ct);
 
-            if (!await LeaderboardReadModelService.IsReadyAsync(db, ct))
+            if (!await YsqlDisplayRead.ReadAsync(db, cfg, token => LeaderboardReadModelService.IsReadyAsync(db, token), ct))
             {
                 return Microsoft.AspNetCore.Http.Results.Json(new
                 {
@@ -132,7 +132,7 @@ internal static partial class SolutionsApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(visible);
         });
 
-        app.MapGet("/api/admin/leaderboard", async (SolutionsDbContext db) => Microsoft.AspNetCore.Http.Results.Ok(await db.UserRatings.AsNoTracking().OrderByDescending(x => x.TotalScore).ToListAsync()));
+        app.MapGet("/api/admin/leaderboard", async (SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) => Microsoft.AspNetCore.Http.Results.Ok(await YsqlDisplayRead.ReadAsync(db, cfg, token => db.UserRatings.AsNoTracking().OrderByDescending(x => x.TotalScore).ToListAsync(token), ct)));
 
         return app;
     }

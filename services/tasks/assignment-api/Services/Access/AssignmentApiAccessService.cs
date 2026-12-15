@@ -80,28 +80,7 @@ internal static class AssignmentApiAccessService
             return false;
         }
 
-        var projection = http.RequestServices.GetService<CourseMapProjectionService>();
-        if (projection is not null)
-        {
-            var cached = await projection.TryGetCachedAssignmentAccessAsync(
-                assignment.CourseId,
-                assignment.Id,
-                userId.Value,
-                bypassStudentVisibility: false,
-                ct);
-            TaskForgeDebugTrace.Map("ASSIGNMENT_ACCESS_PROJECTION",
-                ("user", userId.Value),
-                ("assignment", assignment.Id),
-                ("course", assignment.CourseId),
-                ("cached", cached.HasValue ? cached.Value : "miss"),
-                ("decision", cached == true ? "allow" : cached == false ? "authoritative-recheck" : "authoritative-no-cache"));
-            if (cached == true)
-            {
-                TaskForgeDebugTrace.Map("ASSIGNMENT_ACCESS_END", ("user", userId.Value), ("assignment", assignment.Id), ("allowed", true), ("reason", "projection-positive"));
-                return true;
-            }
-        }
-
+        // A display projection is not a permission grant for a write or judge operation.
         var evaluation = await CourseMapProgressionService.LoadEvaluationAsync(assignment.CourseId, userId.Value, db, clients, cfg, ct);
         var allowed = evaluation?.VisibleAssignmentIds.Contains(assignment.Id) == true;
         TaskForgeDebugTrace.Map("ASSIGNMENT_ACCESS_END",
@@ -123,17 +102,38 @@ internal static class AssignmentApiAccessService
         return access?.CanView == true || access?.CanEdit == true;
     }
 
-    internal static async Task<CourseAccessDto?> LoadCourseAccessAsync(Guid courseId, Guid userId, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+    internal static async Task<CourseAccessDto?> LoadCourseAccessAsync(Guid courseId, Guid userId, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool displayOnly = false)
     {
-        return await GetInternalAsync<CourseAccessDto>(clients, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/courses/{courseId:D}/access/{userId:D}", ct);
+        return await GetInternalAsync<CourseAccessDto>(clients, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"), $"/api/internal/courses/{courseId:D}/access/{userId:D}{(displayOnly ? "?displayOnly=true" : "")}", ct);
     }
+
+    private sealed record CourseEditAuthority(bool CanEdit);
+
+    internal static async Task<bool> LoadCourseEditAuthorityAsync(Guid courseId, Guid userId,
+        IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+    {
+        var authority = await GetInternalAsync<CourseEditAuthority>(clients, cfg,
+            ServiceUrl(cfg, "EducationApi", "http://education-api:8080"),
+            $"/api/internal/courses/{courseId:D}/edit-authority/{userId:D}", ct);
+        // Mixed-release compatibility; the fallback is always STRONG too.
+        return authority?.CanEdit ?? ((await LoadCourseAccessAsync(courseId, userId, clients, cfg, ct))?.CanEdit == true);
+    }
+
+    internal static async Task<bool> CanReadCourseMapDisplayAsync(Guid courseId, HttpContext http, IConfiguration cfg, IHttpClientFactory clients, CancellationToken ct)
+    {
+        if (!IsEditor(http, cfg)) return false;
+        var userId = TaskForgeRequestSecurity.UserId(http, cfg);
+        return userId.HasValue && (await LoadCourseAccessAsync(courseId, userId.Value, clients, cfg, ct, displayOnly: true))?.CanEdit == true;
+    }
+
+    internal static Task<bool> CanReadEditorContentAsync(Guid courseId, HttpContext http, IConfiguration cfg, IHttpClientFactory clients, CancellationToken ct)
+        => IsEditor(http, cfg) ? CanUserEditCourseAsync(courseId, http, cfg, clients, ct) : Task.FromResult(false);
 
     internal static async Task<bool> CanUserEditCourseAsync(Guid courseId, HttpContext http, IConfiguration cfg, IHttpClientFactory clients, CancellationToken ct)
     {
         var userId = TaskForgeRequestSecurity.UserId(http, cfg);
         if (!userId.HasValue) return false;
-        var access = await LoadCourseAccessAsync(courseId, userId.Value, clients, cfg, ct);
-        return access?.CanEdit == true;
+        return await LoadCourseEditAuthorityAsync(courseId, userId.Value, clients, cfg, ct);
     }
 
     internal static async Task<CourseAccessDto?> LoadCurrentUserCourseAccessAsync(Guid courseId, HttpContext http, IConfiguration cfg, IHttpClientFactory clients, CancellationToken ct)
@@ -189,7 +189,7 @@ internal static class AssignmentApiAccessService
     internal static bool IsEditor(HttpContext http, IConfiguration cfg)
     {
         var principal = TaskForgeRequestSecurity.ValidateUser(http, cfg);
-        return principal != null && TaskForgeRequestSecurity.HasAnyRole(principal, "Admin", "Editor", "LearningEditor");
+        return principal != null && TaskForgeRequestSecurity.HasAnyRole(principal, "Admin", "Editor", "LearningEditor", "SuperAdmin");
     }
 
 }

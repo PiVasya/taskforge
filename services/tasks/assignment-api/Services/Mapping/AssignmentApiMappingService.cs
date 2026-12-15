@@ -42,7 +42,7 @@ internal static class AssignmentApiMappingService
     }
 
     internal static async Task<HashSet<Guid>?> LoadRatingCourseIdsAsync(
-        IEnumerable<Guid> courseIds, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+        IEnumerable<Guid> courseIds, IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool displayOnly = false)
     {
         var ids = courseIds.Where(id => id != Guid.Empty).Distinct().ToArray();
         var existing = new HashSet<Guid>();
@@ -52,7 +52,7 @@ internal static class AssignmentApiMappingService
             // request instead of silently publishing a zero score or wrong MC balance.
             var courses = await PostInternalAsync<List<CourseSummaryDto>>(
                 clients, cfg, ServiceUrl(cfg, "EducationApi", "http://education-api:8080"),
-                "/api/internal/courses/metadata", new CourseIdsRequest(chunk), ct);
+                "/api/internal/courses/metadata" + (displayOnly ? "?displayOnly=true" : ""), new CourseIdsRequest(chunk), ct);
             if (courses is null) return null;
             foreach (var course in courses)
             {

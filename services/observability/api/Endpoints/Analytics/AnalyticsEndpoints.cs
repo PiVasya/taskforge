@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
@@ -21,8 +22,9 @@ internal static partial class ObservabilityApiEndpoints
             var now = DateTimeOffset.UtcNow;
             var since = now.AddDays(-days);
             var prevSince = since.AddDays(-days);
-            var views = await db.PageViews.AsNoTracking().Where(x => x.CreatedAt >= since).ToListAsync(ct);
-            var prevViews = await db.PageViews.AsNoTracking().Where(x => x.CreatedAt >= prevSince && x.CreatedAt < since).ToListAsync(ct);
+            var (views, prevViews) = await YsqlDisplayRead.ReadAsync(db, cfg, async token => (
+                await db.PageViews.AsNoTracking().Where(x => x.CreatedAt >= since).ToListAsync(token),
+                await db.PageViews.AsNoTracking().Where(x => x.CreatedAt >= prevSince && x.CreatedAt < since).ToListAsync(token)), ct);
             var users = await LoadUserSummariesAsync(views.Concat(prevViews).Select(x => x.UserId).Where(x => x.HasValue).Select(x => x!.Value), cfg, httpFactory, ct);
 
             var apiViews = views.Where(IsApiRequest).ToList();
@@ -194,7 +196,7 @@ internal static partial class ObservabilityApiEndpoints
         {
             var query = NormalizeSearch(q);
             var size = System.Math.Clamp(limit ?? take, 1, 100);
-            var rows = await db.PageViews.AsNoTracking().Where(x => x.UserId.HasValue).GroupBy(x => x.UserId).Select(g => new { userId = g.Key!.Value, lastSeenAt = g.Max(x => x.CreatedAt), requests = g.Count(x => x.Action == "api-request" || x.Action == "api-error"), lastLoginAt = g.Where(x => x.Action == "login" || x.Path.Contains("/login")).Max(x => (DateTimeOffset?)x.CreatedAt) }).OrderByDescending(x => x.lastSeenAt).Take(500).ToListAsync(ct);
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.PageViews.AsNoTracking().Where(x => x.UserId.HasValue).GroupBy(x => x.UserId).Select(g => new { userId = g.Key!.Value, lastSeenAt = g.Max(x => x.CreatedAt), requests = g.Count(x => x.Action == "api-request" || x.Action == "api-error"), lastLoginAt = g.Where(x => x.Action == "login" || x.Path.Contains("/login")).Max(x => (DateTimeOffset?)x.CreatedAt) }).OrderByDescending(x => x.lastSeenAt).Take(500).ToListAsync(token), ct);
             var users = await LoadUserSummariesAsync(rows.Select(x => x.userId), cfg, httpFactory, ct);
             var result = rows.Select(x =>
             {
@@ -208,7 +210,7 @@ internal static partial class ObservabilityApiEndpoints
         {
             days = System.Math.Clamp(days, 1, 365);
             var since = DateTimeOffset.UtcNow.AddDays(-days);
-            var rows = await db.PageViews.AsNoTracking().Where(x => x.UserId == userId && x.CreatedAt >= since).OrderByDescending(x => x.CreatedAt).Take(1000).ToListAsync(ct);
+            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.PageViews.AsNoTracking().Where(x => x.UserId == userId && x.CreatedAt >= since).OrderByDescending(x => x.CreatedAt).Take(1000).ToListAsync(token), ct);
             var apiRows = rows.Where(IsApiRequest).ToList();
             var users = await LoadUserSummariesAsync(new[] { userId }, cfg, httpFactory, ct);
             var u = users.GetValueOrDefault(userId);

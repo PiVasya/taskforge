@@ -1,3 +1,4 @@
+using TaskForge.Database;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using TaskForge.Education.Api.Contracts;
@@ -9,7 +10,7 @@ using static TaskForge.Education.Api.Services.Serialization.EducationApiSerializ
 
 namespace TaskForge.Education.Api.Services.Access;
 
-/// <summary>One fresh Education response for a code/SQL submission access decision.</summary>
+/// <summary>Educational display snapshot or fresh submission access decision.</summary>
 internal static class CourseSubmissionContextService
 {
     internal sealed record Context(Guid RootCourseId, Guid RequestedCourseId, Guid UserId,
@@ -17,42 +18,48 @@ internal static class CourseSubmissionContextService
         CourseTreeResponse Tree, CourseAccessDto[] Access);
 
     internal static async Task<Context?> LoadAsync(Guid courseId, Guid userId, EducationDbContext db,
-        IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct)
+        IHttpClientFactory clients, IConfiguration cfg, CancellationToken ct, bool displayOnly = false)
     {
         if (courseId == Guid.Empty || userId == Guid.Empty) return null;
 
-        // A graphless course only needs its ancestors for fresh visibility.
-        // UNION bounds malformed cycles. A graph may contain prerequisites in
-        // siblings, so only that case loads the entire root subtree.
-        var courses = await db.Courses.FromSqlInterpolated($"""
-            WITH RECURSIVE ancestors AS (
-                SELECT c.* FROM "Courses" c WHERE c."Id" = {courseId}
-                UNION
-                SELECT parent.* FROM "Courses" parent
-                JOIN ancestors child ON parent."Id" = child."ParentCourseId"
-            ) SELECT * FROM ancestors
-            """).AsNoTracking().ToListAsync(ct);
-        var root = courses.SingleOrDefault(x => x.ParentCourseId is null);
-        if (root is null || courses.All(x => x.Id != courseId)) return null;
-        var map = await db.CourseMaps.AsNoTracking().SingleOrDefaultAsync(x => x.RootCourseId == root.Id, ct);
-        if (ReadDocument(map?.DocumentJson) is { ValueKind: JsonValueKind.Object })
+        var snapshot = await YsqlDisplayRead.ReadAsync<(List<Course> Courses, CourseMap? Map, Guid[] Groups)?>(db, cfg, async token =>
         {
-            courses = await db.Courses.FromSqlInterpolated($"""
-                WITH RECURSIVE subtree AS (
-                    SELECT c.* FROM "Courses" c WHERE c."Id" = {root.Id}
+            // A graphless course only needs its ancestors for fresh visibility.
+            // UNION bounds malformed cycles. A graph may contain prerequisites in
+            // siblings, so only that case loads the entire root subtree.
+            var coursesRow = await db.Courses.FromSqlInterpolated($"""
+                WITH RECURSIVE ancestors AS (
+                    SELECT c.* FROM "Courses" c WHERE c."Id" = {courseId}
                     UNION
-                    SELECT child.* FROM "Courses" child
-                    JOIN subtree parent ON child."ParentCourseId" = parent."Id"
-                ) SELECT * FROM subtree
-                """).AsNoTracking().ToListAsync(ct);
-            if (courses.All(x => x.Id != courseId)) return null;
-        }
-        var groups = await db.GroupMembers.AsNoTracking().Where(x => x.UserId == userId)
-            .Select(x => x.GroupId).ToArrayAsync(ct);
+                    SELECT parent.* FROM "Courses" parent
+                    JOIN ancestors child ON parent."Id" = child."ParentCourseId"
+                ) SELECT * FROM ancestors
+                """).AsNoTracking().ToListAsync(token);
+            var root = coursesRow.SingleOrDefault(x => x.ParentCourseId is null);
+            if (root is null || coursesRow.All(x => x.Id != courseId)) return null;
+            var mapRow = await db.CourseMaps.AsNoTracking().SingleOrDefaultAsync(x => x.RootCourseId == root.Id, token);
+            if (ReadDocument(mapRow?.DocumentJson) is { ValueKind: JsonValueKind.Object })
+            {
+                coursesRow = await db.Courses.FromSqlInterpolated($"""
+                    WITH RECURSIVE subtree AS (
+                        SELECT c.* FROM "Courses" c WHERE c."Id" = {root.Id}
+                        UNION
+                        SELECT child.* FROM "Courses" child
+                        JOIN subtree parent ON child."ParentCourseId" = parent."Id"
+                    ) SELECT * FROM subtree
+                    """).AsNoTracking().ToListAsync(token);
+                if (coursesRow.All(x => x.Id != courseId)) return null;
+            }
+            var groupsRow = await db.GroupMembers.AsNoTracking().Where(x => x.UserId == userId)
+                .Select(x => x.GroupId).ToArrayAsync(token);
+            return (coursesRow, mapRow, groupsRow);
+        }, ct, displayOnly);
+        if (snapshot is null) return null;
+        var (courses, map, groups) = snapshot.Value;
         var requested = courses.Single(x => x.Id == courseId);
         var ownerIds = DeserializeIds(requested.OwnerIdsJson)
             .Concat(courses.SelectMany(x => DeserializeIds(x.OwnerIdsJson)));
-        var levels = await LoadUserAccessLevelsAsync(ownerIds.Prepend(userId), clients, cfg, ct);
+        var levels = await LoadUserAccessLevelsAsync(ownerIds.Prepend(userId), clients, cfg, ct, displayOnly);
         var access = BuildInternalAccess(userId, groups, levels);
         return Build(courseId, userId, courses, map, access);
     }
