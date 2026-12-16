@@ -42,6 +42,14 @@ def check():
     assert release_gate in text, 'Image publication must depend on source, API/SQL/Redis behavior, React, SQL/runners and YSQL gates'
     assert "needs.stateful-api-tests.result == 'success'" in text, 'Skipped SQL/Redis API integration must not authorize image publication'
     assert 'bash scripts/tests/stateful-api.sh' in text, 'Stateful API integration gate is missing'
+    # Keep all Redis test fixtures on the same official image family. Service
+    # container pulls occur before any job step (including docker login).
+    ci_redis = 'public.ecr.aws/docker/library/redis:7.4-alpine'
+    assert re.search(r'^      redis:\n(?:        #[^\n]*\n)*        image: '+re.escape(ci_redis)+r'$', text, re.M), 'CI Redis must use Docker ECR Public'
+    for fixture in ('scripts/tests/stateful-api.sh', 'scripts/tests/redis.sh'):
+        fixture_text = (ROOT / fixture).read_text(encoding='utf-8')
+        assert ci_redis in fixture_text, f'{fixture}: Redis image source differs from CI'
+        assert not re.search(r'(?<![\w/])redis:7\.4-alpine\b', fixture_text), f'{fixture}: legacy Docker Hub test pull'
     for stage in ('start', 'create', 'migrate', 'verify', 'diagnose', 'cleanup'):
         assert f'bash scripts/ci/yugabyte-smoke.sh {stage}' in text, f'Missing YSQL stage: {stage}'
     assert 'name: Upload YugabyteDB diagnostics' in text

@@ -51,7 +51,7 @@ PY
   elif command -v docker >/dev/null && docker info >/dev/null 2>&1; then
     # Keep only the ID of the newly created container; never reuse an existing name.
     container="$(docker run -d --rm --label taskforge.test=redis \
-      -p 127.0.0.1::6379 redis:7.4-alpine redis-server --save '' --appendonly no)"
+      -p 127.0.0.1::6379 public.ecr.aws/docker/library/redis:7.4-alpine redis-server --save '' --appendonly no)"
     port="$(docker port "$container" 6379/tcp)"
     port="${port##*:}"
     ready=false
