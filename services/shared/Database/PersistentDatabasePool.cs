@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 
@@ -26,24 +27,20 @@ internal static class PersistentDatabasePool
         {
             builder.ConnectionStringBuilder.MinPoolSize = retained;
             builder.ConnectionStringBuilder.ConnectionLifetime = 0;
-            // Keep the engine guard on every physical connection. Expensive catalog
-            // priming belongs to startup, not to an arbitrary user request.
+            // The TServer owns catalog preloading. Never replay application SQL
+            // on a physical open, a pool rent or a reconnection.
+            if (string.IsNullOrWhiteSpace(builder.ConnectionStringBuilder.ApplicationName))
+            {
+                var service = typeof(PersistentDatabasePool).Assembly.GetName().Name ?? "TaskForge";
+                var name = service + "/" + Environment.MachineName;
+                builder.ConnectionStringBuilder.ApplicationName = new string(name
+                    .Where(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '/')
+                    .Take(63).ToArray());
+            }
             builder.UsePhysicalConnectionInitializer(Initialize, InitializeAsync);
         }
         return builder.Build();
     }
-
-    private const string Tables = """
-        SELECT schemaname, tablename FROM pg_catalog.pg_tables
-        WHERE schemaname = 'public' AND has_table_privilege(
-            format('%I.%I', schemaname, tablename), 'SELECT')
-        ORDER BY tablename
-        """;
-
-    private static string Quote(string value) => "\"" + value.Replace("\"", "\"\"") + "\"";
-
-    private static string WarmStatement(string schema, string table)
-        => $"SELECT * FROM {Quote(schema)}.{Quote(table)} LIMIT 0";
 
     private static void RequireYugabyte(object? version)
     {
@@ -65,39 +62,31 @@ internal static class PersistentDatabasePool
             RequireYugabyte(await guard.ExecuteScalarAsync(ct));
     }
 
-    private static async Task WarmCatalogAsync(NpgsqlConnection connection, CancellationToken ct)
-    {
-        await using var tx = await connection.BeginTransactionAsync(ct);
-        await using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, tx) { CommandTimeout = 30 })
-            await readOnly.ExecuteNonQueryAsync(ct);
-        await using var batch = new NpgsqlBatch(connection, tx) { Timeout = 60 };
-        await using (var command = new NpgsqlCommand(Tables, connection, tx) { CommandTimeout = 30 })
-        await using (var reader = await command.ExecuteReaderAsync(ct))
-            while (await reader.ReadAsync(ct)) batch.BatchCommands.Add(new NpgsqlBatchCommand(WarmStatement(reader.GetString(0), reader.GetString(1))));
-        if (batch.BatchCommands.Count > 0) await batch.ExecuteNonQueryAsync(ct);
-        await tx.RollbackAsync(ct);
-    }
-
-    // Hold each connection until all have been opened, otherwise the pool would
-    // hand the same already-warm physical connection back to us repeatedly.
+    // Retain distinct physical sessions. Limit simultaneous authentication and
+    // catalog loads per process even when multiple API pods start together.
     internal static async Task WarmAsync(NpgsqlDataSource source, IConfiguration config, int desired)
     {
         var count = RetainedConnections(config, desired);
         if (count == 0) return;
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(6));
-        var connections = new List<NpgsqlConnection>(count);
+        var started = Stopwatch.GetTimestamp();
+        var connections = new NpgsqlConnection?[count];
         try
         {
-            for (var i = 0; i < count; i++)
-            {
-                var connection = await source.OpenConnectionAsync(deadline.Token);
-                connections.Add(connection);
-                await WarmCatalogAsync(connection, deadline.Token);
-            }
+            await Parallel.ForEachAsync(Enumerable.Range(0, count),
+                new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = deadline.Token },
+                async (slot, ct) =>
+                {
+                    connections[slot] = await source.OpenConnectionAsync(ct);
+                });
         }
         finally
         {
-            foreach (var connection in connections) await connection.DisposeAsync();
+            // Parallel.ForEachAsync joins the in-flight opens before cleanup,
+            // including the case where one open fails or the deadline expires.
+            await Task.WhenAll(connections.OfType<NpgsqlConnection>().Select(c => c.DisposeAsync().AsTask()));
         }
+        Console.WriteLine(FormattableString.Invariant(
+            $"TFDB pool-ready connections={count} durationMs={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1}"));
     }
 }

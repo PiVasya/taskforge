@@ -97,7 +97,15 @@ def active_hba():
     return [r for r in hba_rules() if not r.startswith('host all yugabyte ')]
 
 
-def values(c):
+# Only database-catalog may transition an existing universe. Preserve the
+# original values byte-for-byte for installations without a profile marker.
+BASE_PROFILE = 'original'
+NATIVE_PROFILE = 'catalog-v1'
+PRELOAD_FLAG = 'ysql_catalog_preload_additional_table_list'
+PRELOAD_CATALOGS = 'pg_amop,pg_operator,pg_proc,pg_cast,pg_aggregate'
+
+
+def values(c, profile=BASE_PROFILE):
     d = c['database']
     result = {'fullnameOverride': d['prefix'], 'oldNamingStyle': False,
               'domainName': c['clusterDomain'], 'enableLoadBalancer': False,
@@ -121,6 +129,9 @@ def values(c):
             'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': [{
                 'labelSelector': {'matchLabels': {'app.kubernetes.io/name': 'yb-'+component, 'release': d['release']}},
                 'topologyKey': 'kubernetes.io/hostname'}]}}}
+    require(profile in (BASE_PROFILE, NATIVE_PROFILE), 'Unknown YSQL catalog profile')
+    if profile == NATIVE_PROFILE:
+        result['gflags']['tserver'][PRELOAD_FLAG] = PRELOAD_CATALOGS
     return result
 
 
@@ -164,7 +175,9 @@ def resources(c):
 def render(c, output):
     out = Path(output)
     out.mkdir(parents=True, exist_ok=True)
-    for name, obj in (('helm-values.json', values(c)), ('resources.json', resources(c))):
+    for name, obj in (('helm-values.json', values(c)),
+                      ('helm-values-catalog-v1.json', values(c, NATIVE_PROFILE)),
+                      ('resources.json', resources(c))):
         (out/name).write_text(json.dumps(obj, indent=2)+'\n')
     print('Rendered one RF3 release and one private YSQL endpoint; no cluster changes.')
 
@@ -244,8 +257,38 @@ def get_state(c):
     return obj
 
 
-def values_hash(c):
-    return hashlib.sha256(json.dumps(values(c), sort_keys=True).encode()).hexdigest()
+def values_hash(c, profile=BASE_PROFILE):
+    return hashlib.sha256(json.dumps(values(c, profile), sort_keys=True).encode()).hexdigest()
+
+
+def checked_profile(c, state, *, changing=False):
+    data = state['data']
+    profile = data.get('catalogProfile', BASE_PROFILE)
+    require(data.get('valuesHash') == values_hash(c, profile),
+            'Database configuration changed; automatic upgrade is disabled')
+    require(changing or 'catalogChange' not in data,
+            'YSQL catalog transition in progress. Inspect tf database-catalog status and finish or roll back first')
+    return profile
+
+
+def catalog_flags(c, ordinal):
+    raw = kubectl(c, '-n', c['dbNamespace'], 'exec', pod(c, 'tserver', ordinal), '-c', 'yb-tserver', '--',
+                  'curl', '--fail', '--silent', '--show-error', '--max-time', '10',
+                  'http://127.0.0.1:9000/api/v1/varz', label='Inspect YSQL catalog flags')
+    wanted = {PRELOAD_FLAG, 'ysql_enable_read_request_caching', 'ysql_minimal_catalog_caches_preload',
+              'ysql_catalog_preload_additional_tables'}
+    flags = {v['name']: str(v['value']) for v in json.loads(raw)['flags'] if v.get('name') in wanted}
+    require(set(flags) == wanted, 'Missing catalog flags on '+pod(c, 'tserver', ordinal))
+    return flags
+
+
+def verify_catalog_flags(c, ordinal, profile):
+    flags = catalog_flags(c, ordinal)
+    require(flags[PRELOAD_FLAG] == (PRELOAD_CATALOGS if profile == NATIVE_PROFILE else '')
+            and flags['ysql_enable_read_request_caching'] == 'true'
+            and flags['ysql_minimal_catalog_caches_preload'] == 'false'
+            and flags['ysql_catalog_preload_additional_tables'] == 'false',
+            'Unexpected YSQL preload/cache flags on '+pod(c, 'tserver', ordinal))
 
 
 def save_state(c, data, existing=None):
@@ -276,14 +319,14 @@ def sql(c, database, query, *, service=None, password='', ordinal=0, allow_failu
                    data=data, label='YSQL request', allow_failure=allow_failure)
 
 
-def verify_cluster(c, *, initial=False, allow_restore=False):
+def verify_cluster(c, *, initial=False, allow_restore=False, catalog_change=False):
     verify_nodes(c)
     ensure_namespace(c, c['dbNamespace'])
     state = get_state(c)
     require(state is not None, 'Missing owned database state')
     require(allow_restore or state['data'].get('restoreState') != 'in-progress',
             'Database restore is incomplete; application startup is blocked')
-    require(state['data'].get('valuesHash') == values_hash(c), 'Database configuration changed; an explicit reviewed database upgrade is required')
+    profile = checked_profile(c, state, changing=catalog_change)
     for component in ('master', 'tserver'):
         count = 3 if component == 'master' else len(db_nodes(c))
         items = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'pods', '-l',
@@ -321,6 +364,9 @@ def verify_cluster(c, *, initial=False, allow_restore=False):
             and {r[1] for r in servers} == expected_servers
             and len({r[0] for r in servers}) == len(servers), 'Unexpected tablet-server membership')
     require(sql(c, 'yugabyte', 'SELECT count(*) FROM yb_servers();') == str(len(db_nodes(c))), 'YSQL tablet-server count differs from configured database nodes')
+    if not catalog_change and profile == NATIVE_PROFILE:
+        for i in range(len(db_nodes(c))):
+            verify_catalog_flags(c, i, profile)
     return universe
 
 
@@ -568,9 +614,10 @@ def ensure(c, credential_file):
         state = get_state(c)
     else:
         credentials = read_credentials(credential_file)
-        require(state['data'].get('valuesHash') == values_hash(c), 'Database configuration changed; automatic upgrade is disabled')
+        checked_profile(c, state)
     require(state['data'].get('phase') in ('installing', 'ready'), 'Unknown database installation state')
     if state['data']['phase'] == 'installing':
+        require(checked_profile(c, state) == BASE_PROFILE, 'Bootstrap requires original database values')
         require(c['database']['mode'] == 'new', 'Resume initial bootstrap with the same explicitly new configuration')
         helm = shutil.which('helm')
         require(helm is not None, 'Helm is required for initial database installation')

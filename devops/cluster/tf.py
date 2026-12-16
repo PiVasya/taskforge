@@ -906,7 +906,7 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
     # A misplaced config, kubeconfig, lock, credential file or rendered Secret
     # must not enter a published deploy bundle, even from a dirty source tree.
     paths = ['devops/cluster/' + name for name in
-             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py', 'storage.py')]
+             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py', 'storage.py', 'database_catalog.py')]
     paths += ['tools/k3s/manifest.mjs', 'tools/k3s/local/generate.mjs', 'tools/k3s/cluster/generate.mjs',
              'infrastructure/sql/postgres-init/10-sandbox-guard.sh', 'infrastructure/sql/mysql-init/10-sandbox-guard.sh',
              'infrastructure/k8s/taskforge-yugabyte/local/rabbitmq-volume-guard.sh',
@@ -1165,6 +1165,8 @@ def main(argv=None):
     commands.add_parser('files-status', help='inspect persistent file stores, local endpoints and sync workers')
     commands.add_parser('files-check', help='explicit full S3 object/byte comparison; no object writes or deletes')
     commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
+    catalogs = commands.add_parser('database-catalog', help='inspect or roll out native YSQL catalog preloading')
+    catalogs.add_argument('action', choices=('status', 'plan', 'measure', 'apply', 'rollback'))
     commands.add_parser('database-read-policy', help='reapply and verify follower safe-time runtime settings without a database restart')
     commands.add_parser('schema-status', help='read actual EF history and schema compatibility without changing the cluster')
     maintain = commands.add_parser('maintenance', help='explicitly pause or resume owned application writers')
@@ -1195,7 +1197,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.config = args.config.expanduser().resolve()
     state = args.config.parent
-    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'database-read-policy', 'vpn-access', 'files-check'):
+    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'database-read-policy', 'database-catalog', 'vpn-access', 'files-check'):
         require(not state.is_relative_to(ROOT), 'Keep the active configuration and credentials outside the source/deploy repository')
     require(not state.is_symlink(), 'Refusing a symlinked state directory')
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1283,6 +1285,11 @@ def main(argv=None):
             backup.rehearse(args.backup)
         elif args.command == 'schema-finalize':
             schema_finalize(c, args.config, state, images, args.backup, accept_test_data_loss=args.accept_test_data_loss)
+        elif args.command == 'database-catalog':
+            import database_catalog
+            kube = Kube(c)
+            guard(c, state, kube, initialize=False)
+            database_catalog.operate(args.config, kube, args.action)
         elif args.command == 'database-read-policy':
             guard(c, state, Kube(c), initialize=False)
             subprocess.check_call([sys.executable, str(DATABASE), 'follower-policy', str(args.config)], env=environment(c))
