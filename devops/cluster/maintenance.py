@@ -11,6 +11,7 @@ import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from config import CLUSTER_LABEL, require
+from deploy_progress import log, step
 from storage import infrastructure as file_infrastructure
 
 NAME = 'taskforge-maintenance'
@@ -91,7 +92,7 @@ def startup_batches(names):
     return batches
 
 
-def parallel_step(items, action, operation):
+def parallel_step(items, action, operation, *, monitor=None):
     """Run independent controller operations concurrently with bounded fanout.
 
     All work in this phase is joined before proceeding or reporting failure.
@@ -103,18 +104,25 @@ def parallel_step(items, action, operation):
     errors = []
     def run(item):
         name, value = item
-        print(operation+' '+name, flush=True)
-        action(value)
-        print('PASS: '+operation+' '+name, flush=True)
+        with step(operation+' '+name):
+            action(value)
     with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(items))) as pool:
         futures = {pool.submit(run, item): item[0] for item in items}
         pending = set(futures)
         started = time.monotonic()
+        tick = started + 10
         while pending:
-            done, pending = wait(pending, timeout=15, return_when=FIRST_COMPLETED)
-            if not done:
-                print(f'Still {operation} {int(time.monotonic()-started)}s; pending: '+
-                      ', '.join(sorted(futures[future] for future in pending)), flush=True)
+            done, pending = wait(pending, timeout=max(0, tick-time.monotonic()), return_when=FIRST_COMPLETED)
+            if pending and time.monotonic() >= tick:
+                log(f'Still {operation} {time.monotonic()-started:.1f}s pending '+
+                    ', '.join(sorted(futures[future] for future in pending)))
+                if monitor:
+                    try:
+                        monitor.heartbeat()
+                    except BaseException:
+                        monitor.stop.set()
+                        raise
+                tick = time.monotonic()+10
             for future in done:
                 name = futures[future]
                 try:
@@ -125,6 +133,8 @@ def parallel_step(items, action, operation):
                     detail = str(error) if type(error) is ValueError else type(error).__name__
                     errors.append(name)
                     print('FAILED: '+operation+' '+name+' ('+detail+')', flush=True)
+    if monitor:
+        monitor.finish_wave()
     require(not errors, operation+' failed for: '+', '.join(sorted(errors)))
 
 
@@ -253,13 +263,16 @@ def assert_fenced(c, kube, record):
     require(not writers(c, kube, record), 'Application or unknown Pod still running; do not dump or migrate')
 
 
-def pause(c, kube, release, schema, *, ack):
+@step('Pause application writers')
+def pause(c, kube, release, schema, *, ack, isolation=None):
+    require((schema is None) == bool(isolation), 'Missing verified schema or isolation identity')
     require(ack == 'drained', 'Stop user traffic, drain active operations and explicitly acknowledge --ack drained')
     require(release is not None, 'Maintenance requires a recorded installed release')
     no_scheduled_work(c, kube)
     old, record = read(c, kube)
     if record:
-        require(record['phase'] in ('pausing', 'paused') and record['release'] == release and record['schema'] == schema,
+        require(record['phase'] in ('pausing', 'paused') and record['release'] == release and record['schema'] == schema
+                and record.get('isolationUniverse') == isolation,
                 'An incompatible maintenance operation is already in progress')
     else:
         live = live_controllers(c, kube)
@@ -282,19 +295,28 @@ def pause(c, kube, release, schema, *, ack):
                 'Unexpected application/infra inventory; refuse maintenance')
         record = {'version': 1, 'clusterId': c['clusterId'], 'nonce': secrets.token_hex(16), 'phase': 'pausing',
                   'release': release, 'schema': schema, 'paused': paused, 'infra': infra}
+        if isolation:
+            record['isolationUniverse'] = isolation
         write(c, kube, record)
-    if record['phase'] == 'paused':
-        assert_fenced(c, kube, record)
-        return record
     require(all(n['metadata'].get('labels', {}).get(SELECTOR) != record['nonce'] for n in kube.get('nodes')['items']),
             'Maintenance scheduling selector unexpectedly matches a node')
-    # Close the edge first. The operator has explicitly drained in-flight work.
-    for name in sorted(record['paused'], key=lambda n: (not is_gateway(n), n)):
-        live = live_controllers(c, kube)
-        require(set(live) == set(record['paused']) | set(record['infra']), 'Controller inventory changed while pausing')
-        actual, item = live[name], record['paused'][name]
-        require(actual['metadata']['uid'] == item['uid'] and template_hash(actual) == item['templateHash'],
-                'Controller changed while pausing: '+name)
+    # A failed resume may leave some controllers active under the saved marker.
+    # Reuse the original inventory and replica counts, never adopt replacements.
+    live = live_controllers(c, kube)
+    require(set(live) == set(record['paused']) | set(record['infra']), 'Controller inventory changed while pausing')
+    for name, item in {**record['paused'], **record['infra']}.items():
+        actual = live[name]
+        require(actual['metadata']['uid'] == item['uid'] and actual['kind'] == item['kind']
+                and template_hash(actual) == item['templateHash'], 'Controller changed while pausing: '+name)
+    if record['phase'] == 'paused':
+        record['phase'] = 'pausing'
+        write(c, kube, record, old)
+
+    def stop(name):
+        item = record['paused'][name]
+        actual = kube.get(item['kind'].lower(), name, c['namespace'])
+        require(actual and owned(c, actual) and actual['metadata']['uid'] == item['uid']
+                and template_hash(actual) == item['templateHash'], 'Controller changed while pausing: '+name)
         if item['kind'] == 'Deployment':
             if actual['spec'].get('replicas') != 0:
                 require(actual['spec'].get('replicas', 1) == item['replicas'], 'Replica count changed: '+name)
@@ -304,21 +326,29 @@ def pause(c, kube, release, schema, *, ack):
             require(selector.get(SELECTOR) in (None, record['nonce']), 'Foreign maintenance selector')
             if selector.get(SELECTOR) is None:
                 patch_spec(c, kube, actual, {'template': {'spec': {'nodeSelector': {SELECTOR: record['nonce']}}}})
-    deadline = time.monotonic() + 600
-    while writers(c, kube, record):
-        require(time.monotonic() < deadline, 'Timed out waiting for old application Pods; maintenance remains active')
-        time.sleep(2)
+
+    for edge in (True, False):
+        batch = [(name, name) for name in record['paused'] if is_gateway(name) == edge]
+        parallel_step(batch, stop, 'Pausing:')
+    with step('Drain application pods'):
+        deadline = time.monotonic() + 600
+        while remaining := writers(c, kube, record):
+            require(time.monotonic() < deadline, 'Timed out waiting for old application Pods; maintenance remains active')
+            log(f'Draining {len(remaining)} pods')
+            time.sleep(2)
     assert_fenced(c, kube, record)
-    obj, record = read(c, kube)
+    obj, saved = read(c, kube)
+    require(saved == record, 'Maintenance marker changed during pause')
     record['phase'] = 'paused'
     write(c, kube, record, obj)
     print('Application writers paused. YugabyteDB, Redis, RabbitMQ and storage remain running.')
     return record
 
 
+@step('Resume application writers')
 def resume(c, kube, release, schema):
     obj, record = read(c, kube)
-    require(record and record['phase'] in ('pausing', 'paused', 'contract-complete'),
+    require(record and not record.get('isolationUniverse') and record['phase'] in ('pausing', 'paused', 'contract-complete'),
             'No resumable maintenance operation; interrupted release/contract must be inspected or retried')
     require(record['release'] == release and record['schema'] == schema,
             'Release/schema changed; refusing to resume saved controllers')
@@ -368,9 +398,12 @@ def resume(c, kube, release, schema):
         wait_controller(c, kube, value)
 
     for index, batch in enumerate(batches, 1):
-        print(f'Resume wave {index}/{len(batches)} ({len(batch)} controllers): '+', '.join(batch), flush=True)
-        parallel_step(((name, name) for name in batch), restore, 'Resuming:')
-        parallel_step(((name, name) for name in batch), wait, 'Waiting for:')
+        monitor = getattr(kube, 'monitor', None)
+        with step(f'Resume wave {index}/{len(batches)} ({len(batch)} controllers)'):
+            if monitor:
+                monitor.start_wave(batch)
+            parallel_step(((name, name) for name in batch), restore, 'Resuming:')
+            parallel_step(((name, name) for name in batch), wait, 'Waiting for:', monitor=monitor)
     kube.run('-n', c['namespace'], 'delete', 'configmap/'+NAME, '--wait=true')
     print('Saved application controllers resumed; no database or volume was reset.')
 

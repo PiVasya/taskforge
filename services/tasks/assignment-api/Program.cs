@@ -55,7 +55,7 @@ builder.Services.AddHttpClient("interactive-attempt-owner")
 builder.Services.AddSingleton<OperationDispatch>();
 builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Transfer.GraphTransferWorker>();
 builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Sql.SqlValidationDispatcher>();
-builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
 builder.Services.AddDbContext<TasksDbContext>((sp, options) =>
 {
     options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
@@ -140,6 +140,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
-    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 4);
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 1);
     app.Run();
 }

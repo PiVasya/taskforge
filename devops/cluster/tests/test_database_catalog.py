@@ -92,6 +92,19 @@ class CatalogTests(unittest.TestCase):
              patch.multiple(dc.maintenance, read=lambda *args: (None, self.record), assert_fenced=lambda *args: None):
             dc.operate(CFG, object(), action)
 
+    def test_isolation_forbids_apply_and_requires_rollback_for_same_universe(self):
+        self.run_action('apply')
+        self.record['isolationUniverse'] = 'another-db'
+        with self.assertRaisesRegex(ValueError, 'Only rollback'):
+            self.run_action('rollback')
+        self.record['isolationUniverse'] = 'same-db'
+        with self.assertRaisesRegex(ValueError, 'Only rollback'):
+            self.run_action('apply')
+        with patch.object(dc, 'wait_recovery') as wait:
+            self.run_action('rollback')
+            wait.assert_called_once()
+        self.assertEqual(self.profiles, [OLD]*3)
+
     def test_hash_and_flags(self):
         new = db.values(self.c, NEW)
         self.assertEqual(new['gflags']['tserver'].pop(db.PRELOAD_FLAG), db.PRELOAD_CATALOGS)

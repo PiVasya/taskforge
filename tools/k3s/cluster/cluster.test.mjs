@@ -387,3 +387,18 @@ test('three independent file stores retain source disk, isolate filer and use a 
   assert.ok(selector.matchExpressions.some(x=>x.key===fileStoreLabel&&x.operator==='DoesNotExist'));
  }
 });
+
+test('only changed image or effective startup configuration rolls API pods',()=>{
+ const first=buildClusterManifests(config(),images);
+ const next=buildClusterManifests({...config(),releaseId:'r-next'},
+  {...images,'tasks-api':images['tasks-api'].replace('a'.repeat(40),'b'.repeat(40))});
+ const item=(m,name)=>m.apps.find(o=>o.metadata.name===name&&o.spec.template);
+ const revision=o=>o.spec.template.metadata.labels['taskforge.io/release'];
+ assert.notEqual(revision(item(first,'tasks-api')),revision(item(next,'tasks-api')));
+ for(const name of ['identity-api','education-api','rating-worker']){
+  assert.deepEqual(item(first,name).spec.template,item(next,name).spec.template);
+  assert.equal(item(next,name).metadata.labels['taskforge.io/release'],'r-next');
+ }
+ const configChange=buildClusterManifests({...config(),minecraftEnabled:false},images);
+ assert.notEqual(revision(item(first,'identity-api')),revision(item(configChange,'identity-api')));
+});

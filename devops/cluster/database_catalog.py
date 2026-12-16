@@ -11,6 +11,8 @@ import time
 from backup import target as db
 from config import require
 import maintenance
+from deploy_progress import step, parallel
+from rollout_watch import wait_recovery
 
 IMAGE = 'yugabytedb/yugabyte:2026.1.2.0-b137'
 ORIGINAL, NATIVE = db.BASE_PROFILE, db.NATIVE_PROFILE
@@ -75,6 +77,7 @@ def manifest(c, raw, profile, partition):
     return docs, checksum
 
 
+@step('Verify Helm changes')
 def prepare(c, directory, source, target, ts):
     require(shutil.which('helm'), 'Helm is required')
     d = c['database']
@@ -137,6 +140,7 @@ def inventory(c, kube):
     return ts, pods
 
 
+@step('RF3 health and placement')
 def healthy(c, kube, universe):
     require(db.verify_cluster(c, catalog_change=True) == universe, 'Database identity changed')
     db.verify_service(c)
@@ -178,6 +182,7 @@ def sample(c, i, node):
     return report
 
 
+@step('Measure fresh YSQL sessions')
 def measure(c, i, node):
     reports = [sample(c, i, node) for _ in range(3)]
     result = {key: statistics.median(row[key] for row in reports) for key in reports[0]}
@@ -277,20 +282,21 @@ def transition(c, kube, state, current, pods, pin, job, target, chart, checksum,
         verify_step(c, current, pin, job, pods)
     start = current[1]-1 if current[0] == target else 2
     for part in range(start, -1, -1):
-        fence(c, kube, nonce)
-        require(db.get_state(c)['data'] == data and installed(c) == current,
-                'Concurrent change to pinned state or Helm release')
-        ts, live = healthy(c, kube, universe)
-        require(live == pods and settled(ts, live, current[1]), 'Cluster changed before the next step')
-        for i, profile in enumerate(expected(current, pin, job)):
-            db.verify_catalog_flags(c, i, profile)
-        print(f"Updating TServer {part} on {pods['tserver', part][1]} -> {target}", flush=True)
-        helm(c, 'upgrade', c['database']['release'], str(chart), '--reset-values', '--no-hooks',
-             '--timeout', '10m', '--values', '-', data=json.dumps(step_values(c, target, part)))
-        current = installed(c)
-        require(current == (target, part), 'Unexpected Helm result. Inspect database-catalog status')
-        pods = wait_step(c, kube, universe, part, checksum, pods)
-        verify_step(c, current, pin, job, pods)
+        with step(f"Catalog {target} / TServer {part} / {pods['tserver', part][1]}"):
+            fence(c, kube, nonce)
+            require(db.get_state(c)['data'] == data and installed(c) == current,
+                    'Concurrent change to pinned state or Helm release')
+            ts, live = healthy(c, kube, universe)
+            require(live == pods and settled(ts, live, current[1]), 'Cluster changed before the next step')
+            for i, profile in enumerate(expected(current, pin, job)):
+                db.verify_catalog_flags(c, i, profile)
+            print(f"Updating TServer {part} on {pods['tserver', part][1]} -> {target}", flush=True)
+            helm(c, 'upgrade', c['database']['release'], str(chart), '--reset-values', '--no-hooks',
+                 '--timeout', '10m', '--values', '-', data=json.dumps(step_values(c, target, part)))
+            current = installed(c)
+            require(current == (target, part), 'Unexpected Helm result. Inspect database-catalog status')
+            pods = wait_step(c, kube, universe, part, checksum, pods)
+            verify_step(c, current, pin, job, pods)
     fence(c, kube, nonce)
     require(installed(c) == (target, 0), 'Helm has not finished the requested transition')
     ts, live = healthy(c, kube, universe)
@@ -314,6 +320,18 @@ def transition(c, kube, state, current, pods, pin, job, target, chart, checksum,
     print('PASS: database catalog profile '+target+'. Run tf maintenance resume.', flush=True)
 
 
+@step('Verify recovery before resuming applications')
+def verify_recovery(config, kube, universe):
+    c = db.load_config(config)
+    state = db.get_state(c)
+    require(state and state['data'].get('phase') == 'ready' and state['data'].get('universeUuid') == universe
+            and db.checked_profile(c, state) == ORIGINAL and installed(c) == (ORIGINAL, 0),
+            'Finish database-catalog rollback on the isolated database before resume')
+    ts, pods = healthy(c, kube, universe)
+    require(settled(ts, pods, 0), 'TServer rollout is not settled')
+    parallel(range(3), lambda i: db.verify_catalog_flags(c, i, ORIGINAL))
+
+
 def operate(config, kube, action):
     c = db.load_config(config)
     require(shutil.which('helm'), 'Helm is required')
@@ -331,6 +349,13 @@ def operate(config, kube, action):
         for i in range(3):
             print(f"TServer {i}: {db.catalog_flags(c, i)}", flush=True)
         return
+    _, marker = maintenance.read(c, kube)
+    if (marker or {}).get('isolationUniverse'):
+        require(action == 'rollback' and marker['isolationUniverse'] == state['data']['universeUuid'],
+                'Only rollback of the isolated database is permitted')
+        fence(c, kube, marker['nonce'])
+        with step('Waiting for stable TServers after isolation'):
+            wait_recovery(c, kube)
     require(not job or action in ('apply', 'rollback'), 'Resume the pending transition or roll back first')
     ts, pods = healthy(c, kube, state['data']['universeUuid'])
     require(settled(ts, pods, current[1]), 'TServer rollout is not settled. Wait and retry')

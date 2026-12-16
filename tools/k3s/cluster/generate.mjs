@@ -473,7 +473,6 @@ export function buildClusterManifests(config,imageMap){
   pod.nodeSelector={...(pod.nodeSelector||{}),'taskforge.io/cluster-id':config.clusterId};
   if(config.imagePullSecret)pod.imagePullSecrets=[{name:config.imagePullSecret}];
   object.spec.template.metadata.labels[workload]=object.metadata.name;
-  if(object.spec.template.metadata.labels['taskforge.io/release'])object.spec.template.metadata.labels['taskforge.io/release']=config.releaseId;
   // Secret-backed environment variables are read only at Pod startup. Roll
   // the affected APIs even when only the pool configuration changed, without
   // restarting the database or unrelated workloads. Bump this marker on any
@@ -487,6 +486,14 @@ export function buildClusterManifests(config,imageMap){
     assert(imageMap[name],'Application image not in release map: '+name);container.image=imageMap[name];
    }
    container.imagePullPolicy='IfNotPresent';
+  }
+  // An unrelated image must not change this Pod template. Preserve release
+  // identity on Jobs and controller metadata. Include config read at startup.
+  const template=object.spec.template, labels=template.metadata.labels;
+  if(labels['taskforge.io/release']){
+   delete labels['taskforge.io/release'];
+   labels['taskforge.io/release']=object.kind==='Job'?config.releaseId:
+    'p'+createHash('sha256').update(JSON.stringify([template,appConfig.data])).digest('hex').slice(0,16);
   }
  }
  return files;

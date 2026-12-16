@@ -22,6 +22,7 @@ import uuid
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
 sys.path.insert(0, str(HERE.parent))
+from deploy_progress import step, parallel
 from ysql_security import (SERVICES, NAME, HEX, RELATIONS, require, db_name,
                            role_name, hba_rules, init_credentials,
                            read_credentials, scram_verifier, ident, lit,
@@ -365,8 +366,7 @@ def verify_cluster(c, *, initial=False, allow_restore=False, catalog_change=Fals
             and len({r[0] for r in servers}) == len(servers), 'Unexpected tablet-server membership')
     require(sql(c, 'yugabyte', 'SELECT count(*) FROM yb_servers();') == str(len(db_nodes(c))), 'YSQL tablet-server count differs from configured database nodes')
     if not catalog_change and profile == NATIVE_PROFILE:
-        for i in range(len(db_nodes(c))):
-            verify_catalog_flags(c, i, profile)
+        parallel(range(len(db_nodes(c))), lambda i: verify_catalog_flags(c, i, profile))
     return universe
 
 
@@ -436,7 +436,7 @@ def follower_wait_policy(c):
     all replica selection/failure paths are local. Runtime flags can reset on
     process restart; re-run this check after a tablet-server replacement.
     """
-    for i in range(len(db_nodes(c))):
+    def reconcile(i):
         name = pod(c, 'tserver', i)
         args = ('-n', c['dbNamespace'], 'exec', name, '-c', 'yb-tserver', '--')
         def current():
@@ -451,9 +451,10 @@ def follower_wait_policy(c):
                     'set_flag', FOLLOWER_WAIT_FLAG, 'false', label='Follower safe-time runtime setting on '+name)
         require(current() == 'false', 'Follower safe-time flag did not apply on '+name)
         print('PASS: follower safe-time waiting enabled on '+name, flush=True)
+    parallel(range(len(db_nodes(c))), reconcile)
 
 
-def role_status(c, service, verifier):
+def role_status(c, service, verifier, ordinal=0):
     role = role_name(service)
     query = f"""SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname={lit(role)}) THEN 'absent'
     WHEN EXISTS (SELECT 1 FROM pg_authid a WHERE rolname={lit(role)} AND rolcanlogin AND rolinherit
@@ -461,7 +462,7 @@ def role_status(c, service, verifier):
       AND rolpassword={lit(verifier)} AND rolconnlimit=-1 AND rolvaliduntil IS NULL
       AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=a.oid OR roleid=a.oid))
     THEN 'matches' ELSE 'conflict' END;"""
-    return sql(c, 'yugabyte', query)
+    return sql(c, 'yugabyte', query, ordinal=ordinal)
 
 
 def relation_history(c, service, rows, *, query=None):
@@ -471,74 +472,162 @@ def relation_history(c, service, rows, *, query=None):
     return []
 
 
+def service_reads(c, title, action):
+    # One connection at a time per TServer, including on a slow remote node.
+    width = min(len(db_nodes(c)), 3)
+    def shard(i):
+        result = {}
+        with step(f'{title} / {pod(c, "tserver", i)}'):
+            for service in SERVICES[i::width]:
+                with step(f'{title} / ts-{i} / {service}'):
+                    result[service] = action(service, i)
+        return result
+    groups = parallel(range(width), shard)
+    return {service: groups[i % width][service] for i, service in enumerate(SERVICES)}
+
+
+def database_names(c):
+    names = ','.join(lit(db_name(s)) for s in SERVICES)
+    raw = sql(c, 'yugabyte', f"SELECT coalesce(json_agg(datname),'[]'::json) FROM pg_database WHERE datname IN ({names});")
+    result = json.loads(raw)
+    require(isinstance(result, list) and set(result) <= {db_name(s) for s in SERVICES},
+            'Invalid database inventory')
+    return set(result)
+
+
 def schema_status(c):
-    """Read-only inspection of actual applied EF migrations and owner inventory."""
-    verify_cluster(c)
+    """Use one ysqlsh session per database for both inventory and EF history."""
+    with step('Schema / verify cluster'):
+        verify_cluster(c)
     expected, tables = catalog(ROOT), target_tables(ROOT)
-    result = {}
-    for service in SERVICES:
-        if sql(c, 'yugabyte', f"SELECT count(*) FROM pg_database WHERE datname={lit(db_name(service))};") == '0':
-            result[service] = 'empty'
-            continue
-        rows = json.loads(sql(c, db_name(service), RELATIONS))
-        history = relation_history(c, service, rows)
-        result[service] = classify(service, rows, history, expected[service], tables[service])
-        if result[service] == 'deferred':
-            verify_retired_shape(lambda q: sql(c, db_name(service), q))
-    return result
+    names = database_names(c)
+    def inspect(service, ordinal):
+        if db_name(service) not in names:
+            return 'empty'
+        def query(q):
+            return sql(c, db_name(service), q, ordinal=ordinal)
+        # Use the client-side condition so an empty database never tries to
+        # parse a reference to a nonexistent history relation.
+        raw = query(RELATIONS + r"""
+SELECT to_regclass('public."__EFMigrationsHistory"') IS NOT NULL AS tf_history \gset
+\if :tf_history
+""" + HISTORY_SQL + r"""
+\else
+SELECT '[]';
+\endif
+""")
+        # json_agg of records may include newlines between rows.
+        inventory, history = raw.rsplit('\n', 1)
+        rows, ids = json.loads(inventory), json.loads(history)
+        require(isinstance(ids, list) and isinstance(rows, list), 'Malformed schema inventory')
+        status = classify(service, rows, ids, expected[service], tables[service])
+        if status == 'deferred':
+            verify_retired_shape(query)
+        return status
+    return service_reads(c, 'Schema', inspect)
 
 
 def provision(c, credentials):
     verify_cluster(c)
     tables, expected = target_tables(ROOT), catalog(ROOT)
-    # Read every existing database and role before any DDL. Unknown ownership
-    # and credential mismatches never become an implicit password rotation.
-    states, plans, exists = {}, {}, {}
-    for service in SERVICES:
-        states[service] = role_status(c, service, scram_verifier(credentials[service]))
-        require(states[service] in ('absent', 'matches'), 'Credential or privilege conflict for '+role_name(service))
-        exists[service] = sql(c, 'yugabyte', f"SELECT count(*) FROM pg_database WHERE datname={lit(db_name(service))};") == '1'
-        if exists[service]:
-            extra = sql(c, db_name(service), "SELECT count(*) FROM pg_namespace n WHERE n.nspname NOT IN ('public','information_schema') AND n.nspname NOT LIKE 'pg_%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_namespace'::regclass AND d.objid=n.oid AND d.deptype='e');")
+    names = database_names(c)
+    # Complete the full privilege and ownership preflight before doing any DDL.
+    def inspect(service, ordinal):
+        state = role_status(c, service, scram_verifier(credentials[service]), ordinal)
+        require(state in ('absent', 'matches'), 'Credential or privilege conflict for '+role_name(service))
+        def query(q):
+            return sql(c, db_name(service), q, ordinal=ordinal)
+        allowed, rows = tables[service], []
+        if db_name(service) in names:
+            extra, inventory = query("""SELECT count(*) FROM pg_namespace n WHERE n.nspname NOT IN ('public','information_schema') AND n.nspname NOT LIKE 'pg_%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_namespace'::regclass AND d.objid=n.oid AND d.deptype='e');
+""" + RELATIONS).split('\n', 1)
             require(extra == '0', 'Unexpected schema in '+service)
-            rows = json.loads(sql(c, db_name(service), RELATIONS))
-            # The target map stays strict. Admit an old relation only when the
-            # reviewed EF contract is exactly the next unapplied migration.
+            rows = json.loads(inventory)
             from schema_transition import CONTRACTS
             retired = CONTRACTS.get(service, {}).get('retiredTables', [])
-            allowed = tables[service]
             if any(r['name'] in retired for r in rows):
-                allowed = effective_tables(service, rows, relation_history(c, service, rows), expected[service], allowed)
-                verify_retired_shape(lambda q: sql(c, db_name(service), q))
-            plans[service] = ownership_plan(service, rows, allowed)
-        else:
-            plans[service] = ownership_plan(service, [], tables[service])
-    for service in SERVICES:
-        if states[service] == 'absent':
-            sql(c, 'yugabyte', f"CREATE ROLE {role_name(service)} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD {lit(scram_verifier(credentials[service]))};")
-        if not exists[service]:
-            sql(c, 'yugabyte', f'CREATE DATABASE {db_name(service)};')
-        for statement in plans[service]:
-            sql(c, db_name(service), statement)
+                history = relation_history(c, service, rows, query=query)
+                allowed = effective_tables(service, rows, history, expected[service], allowed)
+                verify_retired_shape(query)
+        return state, ownership_plan(service, rows, allowed)
+    plans = service_reads(c, 'Role preflight', inspect)
+    # Keep catalog mutations ordered. Send complete per-DB plans over one
+    # stdin stream with ON_ERROR_STOP rather than opening a session per grant.
+    for service, (state, statements) in plans.items():
+        with step('Privileges / '+service):
+            if state == 'absent':
+                sql(c, 'yugabyte', f"CREATE ROLE {role_name(service)} LOGIN INHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD {lit(scram_verifier(credentials[service]))};")
+            if db_name(service) not in names:
+                sql(c, 'yugabyte', f'CREATE DATABASE {db_name(service)};')
+            if statements:
+                sql(c, db_name(service), '\n'.join(statements))
     print('Prepared 11 isolated database roles without changing existing passwords.')
 
 
+# Run all existing positive and negative checks locally in each TServer.
+# The static script and service names are public. Only stdin carries passwords.
+# Never give the child ysqlsh access to the next service's stdin or echo stderr.
+AUTH_CHECK = r"""
+set -eu
+export PGSSLMODE=disable PGCONNECT_TIMEOUT=10
+export PGPASSFILE=/dev/null
+check() {
+    PGPASSWORD="$1" ysqlsh -X -w -h 127.0.0.1 -p 5433 -U "$role" -d "$2" \
+        -v ON_ERROR_STOP=1 -Atq -c "$3" </dev/null
+}
+while [ "$#" -gt 0 ]; do
+    role=$1
+    database=$2
+    other=$3
+    shift 3
+    IFS= read -r password
+    result=$(check "$password" "$database" 'SELECT current_user, current_database();' 2>/dev/null) || exit 21
+    [ "$result" = "$role|$database" ] || exit 21
+    for bad in '' 'invalid-password-for-authentication-check'; do
+        if error=$(check "$bad" "$database" 'SELECT 1;' 2>&1); then exit 22; fi
+        case "$error" in
+            *"password authentication failed"*|*"no password supplied"*) ;;
+            *) exit 22 ;;
+        esac
+    done
+    if error=$(check "$password" "$other" 'SELECT 1;' 2>&1); then exit 23; fi
+    case "$error" in
+        *"pg_hba.conf"*|*"permission denied for database"*) ;;
+        *) exit 23 ;;
+    esac
+    printf '%s\n' "$role"
+done
+"""
+
+
 def verify_auth(c, credentials):
-    for i in range(len(db_nodes(c))):
-        flags = kubectl(c, '-n', c['dbNamespace'], 'exec', pod(c, 'tserver', i), '-c', 'yb-tserver', '--',
-                        'grep', '-E', '^--(ysql_enable_auth|ysql_hba_conf_csv)=', '/tmp/yugabyte/tserver/conf/server.conf').splitlines()
-        require('--ysql_enable_auth=true' in flags and '--ysql_hba_conf_csv='+','.join(active_hba()) in flags, 'Unexpected active HBA configuration')
-        for index, service in enumerate(SERVICES):
-            password = credentials[service]['password']
-            require(sql(c, db_name(service), 'SELECT current_user, current_database();', service=service, password=password, ordinal=i)
-                    == role_name(service)+'|'+db_name(service), 'Service login failed: '+service)
-            for bad in ('', 'invalid-password-for-authentication-check'):
-                res = sql(c, db_name(service), 'SELECT 1;', service=service, password=bad, ordinal=i, allow_failure=True)
-                require(res.returncode != 0 and ('password authentication failed' in res.stderr or 'no password supplied' in res.stderr), 'Password rejection not verified: '+service)
-            other = SERVICES[(index+1) % len(SERVICES)]
-            res = sql(c, db_name(other), 'SELECT 1;', service=service, password=password, ordinal=i, allow_failure=True)
-            require(res.returncode != 0 and ('pg_hba.conf' in res.stderr or 'permission denied for database' in res.stderr), 'Cross-database denial not verified: '+service)
-        print(f'PASS: tablet server {i}: 11 roles, passwords and database isolation')
+    roles, args, lines = [], [], []
+    for index, service in enumerate(SERVICES):
+        role = role_name(service)
+        password = credentials[service]['password']
+        require(HEX.fullmatch(password), 'Invalid application credential')
+        roles.append(role)
+        args.extend([role, db_name(service), db_name(SERVICES[(index+1) % len(SERVICES)])])
+        lines.append(password)
+    def verify(i):
+        name = pod(c, 'tserver', i)
+        with step('Auth / '+name):
+            target = ('-n', c['dbNamespace'], 'exec', name, '-c', 'yb-tserver', '--')
+            flags = kubectl(c, *target, 'grep', '-E', '^--(ysql_enable_auth|ysql_hba_conf_csv)=',
+                            '/tmp/yugabyte/tserver/conf/server.conf').splitlines()
+            require('--ysql_enable_auth=true' in flags and '--ysql_hba_conf_csv='+','.join(active_hba()) in flags,
+                    'Unexpected active HBA configuration on '+name)
+            result = kubectl(c, '-n', c['dbNamespace'], 'exec', '-i', name, '-c', 'yb-tserver', '--',
+                             'sh', '-ec', AUTH_CHECK, 'tf-auth', *args, data='\n'.join(lines)+'\n',
+                             timeout=300, allow_failure=True)
+            passed = result.stdout.splitlines()
+            if result.returncode or passed != roles:
+                failed = SERVICES[len(passed)] if len(passed) < len(roles) else 'unknown'
+                reason = {21: 'Service login failed', 22: 'Password rejection not verified',
+                          23: 'Cross-database denial not verified'}.get(result.returncode, 'Incomplete authentication check')
+                raise ValueError(f'{reason}: {name} / {failed}')
+            print(f'PASS: tablet server {i}: 11 roles, passwords and database isolation', flush=True)
+    parallel(range(len(db_nodes(c))), verify)
 
 
 def connections(c, credentials, *, legacy_pool_limits=False):
@@ -633,13 +722,18 @@ def ensure(c, credential_file):
         universe = verify_cluster(c, initial=True)
         data = dict(state['data'], phase='ready', universeUuid=universe)
         save_state(c, data, state)
-    verify_cluster(c)
-    kubectl(c, 'apply', '-f', '-', data=json.dumps(resources(c)), label='Private database Service and policy')
-    provision(c, credentials)
-    verify_service(c)
-    verify_auth(c, credentials)
-    follower_wait_policy(c)
-    publish(c, credentials, verified=True)
+    with step('RF3 and private YSQL service'):
+        verify_cluster(c)
+        kubectl(c, 'apply', '-f', '-', data=json.dumps(resources(c)), label='Private database Service and policy')
+    with step('Database roles and ownership'):
+        provision(c, credentials)
+    with step('Local YSQL endpoints and logins'):
+        verify_service(c)
+        verify_auth(c, credentials)
+    with step('Follower policy'):
+        follower_wait_policy(c)
+    with step('Verify and publish DB connections'):
+        publish(c, credentials, verified=True)
 
 
 def main():

@@ -182,6 +182,19 @@ class ParallelStartupTests(unittest.TestCase):
         self.assertFalse(any(e[:2]==('create','Job') for e in self.k.events))
         self.assertIsNone(self.k.get('configmap', maintenance.NAME, self.ns))
 
+    def test_reenter_after_partial_resume_preserves_original_replica_counts(self):
+        original = self.pause()
+        def interrupted(*args, **kw):
+            raise ValueError('interrupted')
+        with patch.object(maintenance, 'wait_controller', side_effect=interrupted), self.assertRaises(ValueError):
+            maintenance.resume(self.c, self.k, self.release, self.schema)
+        self.assertTrue(self.active('tasks-api'))
+        saved = self.pause()
+        self.assertEqual(original, saved)
+        maintenance.assert_fenced(self.c, self.k, saved)
+        self.assertFalse(self.active('tasks-api'))
+        self.assertEqual(saved['paused']['rating-worker']['replicas'], 1)
+
     def test_resume_wait_rejects_unscheduled_daemonset(self):
         self.pause()
         self.k.objects[('daemonset','tasks-api',self.ns)]['status']['desiredNumberScheduled'] = 0

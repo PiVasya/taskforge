@@ -8,6 +8,9 @@ import copy
 import csv
 import importlib.util
 import json
+import os
+import subprocess
+import threading
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -187,11 +190,82 @@ class SingleCluster(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'did not apply'):
                 m.follower_wait_policy(self.c)
 
-    def test_network_failure_is_not_accepted_as_bad_password_proof(self):
+    def run_auth(self, mode):
+        # Exercise the actual in-pod shell and stdin protocol without a cluster.
         flags = '--ysql_enable_auth=true\n--ysql_hba_conf_csv='+','.join(m.active_hba())
-        results = ['tf_identity|taskforge_k3s_identity', SimpleNamespace(returncode=1, stderr='connection refused')]
-        with patch.object(m, 'kubectl', return_value=flags), patch.object(m, 'sql', side_effect=results):
-            with self.assertRaisesRegex(ValueError, 'Password rejection not verified'): m.verify_auth(self.c, self.creds)
+        barrier = threading.Barrier(3, timeout=5)
+        with tempfile.TemporaryDirectory() as folder:
+            stub = Path(folder)/'ysqlsh'
+            stub.write_text(r"""#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -U) role=$2 ;;
+      -d) db=$2 ;;
+    esac
+    shift
+done
+if read -r stolen; then exit 90; fi
+echo "$role" >> "$AUDIT"
+case "$PGPASSWORD" in
+    ''|invalid-*)
+        if [ "$MODE" = network ]; then echo "connection refused" >&2; exit 1; fi
+        if [ "$MODE" = insecure ]; then exit 0; fi
+        echo 'password authentication failed' >&2
+        exit 1 ;;
+esac
+[ "$PGPASSWORD" = "$(cat "$ROOT/$role")" ] || exit 91
+if [ "$db" != "taskforge_k3s_${role#tf_}" ]; then
+    if [ "$MODE" = cross ]; then exit 0; fi
+    echo 'permission denied for database' >&2
+    exit 1
+fi
+echo "$role|$db"
+""")
+            stub.chmod(0o700)
+            for service in m.SERVICES:
+                (Path(folder)/m.role_name(service)).write_text(self.creds[service]['password'])
+            def execute(c, *args, **kw):
+                if 'grep' in args:
+                    return flags
+                self.assertTrue(all(v['password'] not in str(args) for v in self.creds.values()))
+                name = args[args.index('-i')+1]
+                barrier.wait()
+                result = subprocess.run(args[args.index('--')+1:], input=kw['data'], capture_output=True,
+                                        text=True, timeout=10, env=dict(os.environ, MODE=mode, ROOT=folder,
+                                        AUDIT=folder+'/'+name, PATH=folder+':'+os.environ['PATH']))
+                return result
+            with patch.object(m, 'kubectl', side_effect=execute) as calls:
+                m.verify_auth(self.c, self.creds)
+                self.assertEqual(calls.call_count, 6)
+                for i in range(3):
+                    self.assertEqual((Path(folder)/m.pod(self.c,'tserver',i)).read_text().splitlines(),
+                                     [m.role_name(v) for v in m.SERVICES for _ in range(4)])
+
+    def test_network_failure_is_not_accepted_as_bad_password_proof(self):
+        for mode, reason in [('network','Password rejection'), ('insecure','Password rejection'),
+                             ('cross', 'Cross-database denial')]:
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, reason):
+                self.run_auth(mode)
+
+    def test_all_auth_checks_over_three_parallel_stdin_streams(self):
+        self.run_auth('ok')
+
+    def test_schema_reads_once_per_db_with_one_worker_per_tserver(self):
+        calls = []
+        def sql(c, database, query, **kw):
+            if database == 'yugabyte':
+                return json.dumps([m.db_name(s) for s in m.SERVICES])
+            calls.append((database, kw['ordinal']))
+            self.assertIn(m.HISTORY_SQL, query)
+            return '[{"name":"a"},\n{"name":"b"}]\n["migration"]'
+        def classify(service, rows, history, expected, tables):
+            self.assertEqual((len(rows), history), (2, ['migration']))
+            return 'current'
+        with patch.object(m, 'verify_cluster'), patch.object(m, 'sql', side_effect=sql), \
+             patch.object(m, 'classify', side_effect=classify):
+            self.assertEqual(list(m.schema_status(self.c)), list(m.SERVICES))
+        self.assertCountEqual(calls, [(m.db_name(s), i%3) for i,s in enumerate(m.SERVICES)])
 
     def test_publish_checks_auth_before_creating_secret(self):
         with patch.object(m, 'verify_cluster', return_value='universe'), patch.object(m, 'verify_service'), \

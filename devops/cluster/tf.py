@@ -31,6 +31,8 @@ DATABASE = ROOT / 'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py'
 sys.path.insert(0, str(DATABASE.parent.parent))
 from schema_transition import CONTRACTS, CATALOG, catalog, validate_contract_source
 from ysql_security import SERVICES
+from deploy_progress import parallel, start_ns, step
+from rollout_watch import RolloutWatch
 import maintenance
 import storage
 STAGES = ('01-infra.json.yaml', '02-migrations.json.yaml', '03-apis.json.yaml', '04-web.json.yaml')
@@ -63,17 +65,42 @@ def environment(c):
     # A cached local-lab export must not alter a single-cluster deployment.
     env = {k: v for k, v in os.environ.items() if not k.startswith('TASKFORGE_')}
     env['KUBECONFIG'] = c['kubeconfig']
+    env['TF_OPERATOR_START_NS'] = start_ns()
     return env
 
 
 class Kube:
     def __init__(self, c):
         self.c = c
+        self.monitor = RolloutWatch(c, self)
+
+    def rollout(self, command, timeout):
+        # Only the local, read-only kubectl observer is cancelled on DB failure.
+        deadline = time.monotonic() + timeout
+        with subprocess.Popen(command, text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=environment(self.c)) as proc:
+            try:
+                while not self.monitor.stop.is_set():
+                    try:
+                        stdout, stderr = proc.communicate(timeout=1)
+                        if proc.returncode:
+                            print(stderr.strip(), file=sys.stderr)
+                            raise ValueError('kubectl rollout status failed')
+                        return stdout.strip()
+                    except subprocess.TimeoutExpired:
+                        require(time.monotonic() < deadline, 'Rollout timed out')
+                raise ValueError('Stopped waiting after TServer health failure')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.communicate()
 
     def run(self, *args, data=None, timeout=60, silent=False, request_timeout='20s'):
         # Never pass credentials as argv or let kubectl echo submitted secrets.
-        result = subprocess.run(['kubectl', '--kubeconfig', self.c['kubeconfig'], '--request-timeout=' + request_timeout,
-                                 *args], input=json.dumps(data) if data is not None else None,
+        command = ['kubectl', '--kubeconfig', self.c['kubeconfig'], '--request-timeout=' + request_timeout, *args]
+        if args[2:4] == ('rollout', 'status') and self.monitor.baseline is not None:
+            return self.rollout(command, timeout)
+        result = subprocess.run(command, input=json.dumps(data) if data is not None else None,
                                 text=True, capture_output=True, timeout=timeout, env=environment(self.c))
         if result.returncode:
             if not silent and data is None:
@@ -267,6 +294,7 @@ def adopt_seed(c, state, kube, expected_uid, expected_ca, proof_dir, legacy_name
     print('Reviewed seed registered. Join only separately prepared agents; no workloads or data were removed.')
 
 
+@step('Cluster binding and nodes')
 def guard(c, state, kube, initialize=False, allow_unbound=False):
     private_file(Path(c['kubeconfig']))
     context = json.loads(kube.run('config', 'view', '--minify', '-o', 'json'))
@@ -301,6 +329,7 @@ def guard(c, state, kube, initialize=False, allow_unbound=False):
     return nodes
 
 
+@step('API endpoints')
 def live_api_access(c, kube):
     service = kube.get('service', 'kubernetes', 'default')
     require(service['spec'].get('type', 'ClusterIP') == 'ClusterIP', 'Unexpected Kubernetes Service type')
@@ -419,6 +448,7 @@ def retire_redis(c, state, kube):
     print('Retired shared Redis deployment, Service, PVC and credential removed.', flush=True)
 
 
+@step('Service secrets')
 def ensure_secrets(c, state, kube):
     path = state / 'application-credentials.json'
     if not path.exists():
@@ -487,6 +517,7 @@ def render_application(c, images_path, out, kube=None):
     return config
 
 
+@step('Render and validate')
 def render(c, images_path, out, kube=None):
     config = render_application(c, images_path, out, kube)
     subprocess.run([sys.executable, str(DATABASE), 'render', str(write_render_config(c, out)), str(out / 'database')], check=True, env=environment(c))
@@ -499,11 +530,15 @@ def write_render_config(c, out):
     return path
 
 
+@step('Node labels')
 def reconcile_labels(c, kube):
-    for node in c['nodes']:
-        kube.run('label', 'node', node['name'], *[f'{k}={v}' for k, v in node_labels(c, node).items()], '--overwrite')
+    def update(node):
+        with step('Labels / '+node['name']):
+            kube.run('label', 'node', node['name'], *[f'{k}={v}' for k, v in node_labels(c, node).items()], '--overwrite')
+    parallel(c['nodes'], update)
 
 
+@step('Registry access')
 def check_pull_secret(c, kube):
     name = c.get('imagePullSecret')
     if not name:
@@ -525,17 +560,27 @@ def apply_stage(c, kube, path, *, maintenance_record=None):
     apply_values(c, kube, resources(path), maintenance_record=maintenance_record)
 
 
-def apply_values(c, kube, values, *, maintenance_record=None):
+def apply_values(c, kube, values, *, maintenance_record=None, checked=False, wave=False):
     if not values:
         return
-    for value in values:
-        check_object_owner(c, kube, value)
-    kube.apply({'apiVersion': 'v1', 'kind': 'List', 'items': values})
+    if not checked:
+        with step(f'Ownership / {len(values)} resources'):
+            parallel(values, lambda value: check_object_owner(c, kube, value), limit=6)
+    # Only disjoint application controllers may be applied concurrently.
+    # Shared configuration, RBAC, network and persistent resources keep order.
+    def apply(group):
+        with step(f'Apply {len(group)} resources / '+group[0]['metadata']['name']):
+            kube.apply({'apiVersion': 'v1', 'kind': 'List', 'items': group})
+    if wave:
+        parallel([values[i::3] for i in range(min(3, len(values)))], apply)
+    else:
+        apply(values)
     controllers = [value for value in values if value['kind'] in maintenance.CONTROLLERS]
     items = [(value['kind'].lower()+'/'+value['metadata']['name'], value) for value in controllers]
     if maintenance_record:
         maintenance.parallel_step(items, lambda value: maintenance.unpause_updated(c, kube, value, maintenance_record), 'Activating:')
-    maintenance.parallel_step(items, lambda value: maintenance.wait_controller(c, kube, value), 'Waiting for:')
+    maintenance.parallel_step(items, lambda value: maintenance.wait_controller(c, kube, value), 'Waiting for:',
+                              monitor=getattr(kube, 'monitor', None) if wave else None)
 
 
 def application_startup_plan(values):
@@ -552,19 +597,24 @@ def application_startup_plan(values):
     return [[by_name[name] for name in batch] for batch in maintenance.startup_batches(by_name)]
 
 
+@step('Application rollout')
 def apply_application(c, kube, values, *, maintenance_record=None):
     batches = application_startup_plan(values)
-    # Fail on a foreign object before starting any application wave. Establish
-    # Service DNS, configuration and RBAC first; then launch each wave as a List.
-    for value in values:
-        check_object_owner(c, kube, value)
-    apply_values(c, kube, [value for value in values if value['kind'] not in maintenance.CONTROLLERS])
+    with step(f'Application ownership / {len(values)} resources'):
+        parallel(values, lambda value: check_object_owner(c, kube, value), limit=6)
+    monitor = getattr(kube, 'monitor', None)
+    if monitor:
+        monitor.check()
+    apply_values(c, kube, [v for v in values if v['kind'] not in maintenance.CONTROLLERS], checked=True)
     for index, batch in enumerate(batches, 1):
-        print(f'Application wave {index}/{len(batches)} ({len(batch)} controllers): '+
-              ', '.join(value['metadata']['name'] for value in batch), flush=True)
-        apply_values(c, kube, batch, maintenance_record=maintenance_record)
+        with step(f'Application wave {index}/{len(batches)} ({len(batch)} controllers)'):
+            if monitor:
+                monitor.start_wave(v['metadata']['name'] for v in batch)
+            # Refresh ownership when a preceding rollout may have taken minutes.
+            apply_values(c, kube, batch, maintenance_record=maintenance_record, checked=index == 1, wave=True)
 
 
+@step('Migrations')
 def migrate(c, kube, path, *, selected=None):
     # Release-specific Jobs run once in ONE cluster. A completed Job is retained,
     # never deleted on every API-node deployment. Failed Jobs require inspection.
@@ -574,18 +624,20 @@ def migrate(c, kube, path, *, selected=None):
         if selected is not None and app not in selected:
             continue
         name = value['metadata']['name']
-        old = check_object_owner(c, kube, value)
-        if old:
-            require(not old.get('status', {}).get('failed'), 'Migration Job failed; inspect before retrying: ' + name)
-            if old.get('status', {}).get('succeeded'):
-                print('Already migrated: ' + name, flush=True)
-                continue
-        else:
-            kube.create(value)
-        print('Migrating: ' + name, flush=True)
-        kube.run('-n', c['namespace'], 'wait', '--for=condition=complete', 'job/' + name, '--timeout=900s', timeout=920, request_timeout='0')
+        with step('Migration / '+name):
+            old = check_object_owner(c, kube, value)
+            if old:
+                require(not old.get('status', {}).get('failed'), 'Migration Job failed; inspect before retrying: ' + name)
+                if old.get('status', {}).get('succeeded'):
+                    print('Already migrated: ' + name, flush=True)
+                    continue
+            else:
+                kube.create(value)
+            print('Migrating: ' + name, flush=True)
+            kube.run('-n', c['namespace'], 'wait', '--for=condition=complete', 'job/' + name, '--timeout=900s', timeout=920, request_timeout='0')
 
 
+@step('Prune retired workloads')
 def prune_workloads(c, kube, directory):
     desired = {(v['kind'], v['metadata']['name']) for path in STAGES for v in resources(directory / path)
                if v['kind'] in ('Deployment', 'DaemonSet')}
@@ -597,6 +649,7 @@ def prune_workloads(c, kube, directory):
             kube.run('-n', c['namespace'], 'delete', '/'.join(identity), '--wait=true', timeout=120)
 
 
+@step('Read EF schema')
 def read_schema(c, config_path):
     raw = subprocess.check_output([sys.executable, str(DATABASE), 'schema-status', str(config_path)], env=environment(c))
     status = json.loads(raw)
@@ -628,6 +681,7 @@ def release_record(c, kube):
     return None
 
 
+@step('Save verified release')
 def save_release(c, kube, images, pending):
     record = {'releaseId': release_id(images), 'images': images,
               'schemaContractsPending': {s: CONTRACTS[s]['migration'] for s in pending}}
@@ -636,6 +690,7 @@ def save_release(c, kube, images, pending):
                 'annotations': {CLUSTER_LABEL: c['clusterId']}}, 'data': {'release.json': json.dumps(record, sort_keys=True)}})
 
 
+@step('Migration plan')
 def schema_plan(c, kube, directory, status, *, existing_release):
     jobs = resources(directory / STAGES[1])
     apps = {job['metadata']['labels']['app'] for job in jobs}
@@ -677,6 +732,7 @@ def require_same_backup(record, identity):
             'Retry must use the same backup policy and verified backup (if required)')
 
 
+@step('tf up')
 def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data_loss=False, retire_shared_redis=False, replicate_files=False):
     for name in ('kubectl', 'helm', 'node', 'openssl'):
         require(shutil.which(name), 'Missing operator tool: ' + name)
@@ -693,23 +749,25 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         guard(c, state, kube, allow_unbound=True)
         live_api_access(c, kube)
         check_pull_secret(c, kube)
-        prior = release_record(c, kube) if kube.get('namespace', c['namespace']) else None
-        marker, maintenance_record = (maintenance.read(c, kube) if kube.get('namespace', c['namespace']) else (None, None))
-        if kube.get('namespace', c['namespace']):
-            no_active_jobs(c, kube)
-        infra_values = resources(directory / STAGES[0])
-        replication = storage.preflight(c, kube, infra_values, prior, maintenance_record, replicate_files)
-        local_cache = any(v['kind']=='Service' and v['metadata']['name']=='node-cache-redis' for v in resources(directory/STAGES[0]))
-        legacy_redis = retired_redis(c, kube) if local_cache and prior else []
-        if local_cache:
-            require(not retire_shared_redis or maintenance_record, '--retire-shared-redis requires active drained maintenance')
-            from schema_transition import validate_redis_migrations
-            validate_redis_migrations(ROOT)
-        if legacy_redis:
-            require(retire_shared_redis and maintenance_record, 'Shared Redis replacement requires drained maintenance and --retire-shared-redis (old sessions/tickets are discarded)')
-            if maintenance_record['phase'] == 'paused':
-                require(all(images.get(s+'-api') != prior['images'].get(s+'-api') for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')),
-                        'Every active API must use a new compatible image before retiring shared Redis')
+        with step('Release inventory and storage preflight'):
+            prior = release_record(c, kube) if kube.get('namespace', c['namespace']) else None
+            marker, maintenance_record = (maintenance.read(c, kube) if kube.get('namespace', c['namespace']) else (None, None))
+            require(not (maintenance_record or {}).get('isolationUniverse'), 'Finish emergency isolation before up')
+            if kube.get('namespace', c['namespace']):
+                no_active_jobs(c, kube)
+            infra_values = resources(directory / STAGES[0])
+            replication = storage.preflight(c, kube, infra_values, prior, maintenance_record, replicate_files)
+            local_cache = any(v['kind']=='Service' and v['metadata']['name']=='node-cache-redis' for v in resources(directory/STAGES[0]))
+            legacy_redis = retired_redis(c, kube) if local_cache and prior else []
+            if local_cache:
+                require(not retire_shared_redis or maintenance_record, '--retire-shared-redis requires active drained maintenance')
+                from schema_transition import validate_redis_migrations
+                validate_redis_migrations(ROOT)
+            if legacy_redis:
+                require(retire_shared_redis and maintenance_record, 'Shared Redis replacement requires drained maintenance and --retire-shared-redis (old sessions/tickets are discarded)')
+                if maintenance_record['phase'] == 'paused':
+                    require(all(images.get(s+'-api') != prior['images'].get(s+'-api') for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')),
+                            'Every active API must use a new compatible image before retiring shared Redis')
         db = kube.get('configmap', 'taskforge-yugabyte-state', c['dbNamespace']) if kube.get('namespace', c['dbNamespace']) else None
         before = None
         if db:
@@ -761,15 +819,17 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         guard(c, state, kube, initialize=True)
         reconcile_labels(c, kube)
         ensure_secrets(c, state, kube)
-        subprocess.run([sys.executable, str(DATABASE), 'ensure', str(config_path), str(state / 'db-credentials.json')],
-                       check=True, env=environment(c))
+        with step('RF3 database preparation'):
+            subprocess.run([sys.executable, str(DATABASE), 'ensure', str(config_path), str(state / 'db-credentials.json')],
+                           check=True, env=environment(c))
         actual = read_schema(c, config_path)
         require(before is None or actual == before, 'Database schema changed during release preparation')
         selected, pending = schema_plan(c, kube, directory, actual, existing_release=prior)
-        if replication:
-            apply_stage(c, kube, directory / STAGES[0])
-        else:
-            storage.bootstrap(c, kube, infra_values, lambda values: apply_values(c, kube, values))
+        with step('Infrastructure rollout'):
+            if replication:
+                apply_stage(c, kube, directory / STAGES[0])
+            else:
+                storage.bootstrap(c, kube, infra_values, lambda values: apply_values(c, kube, values))
         if selected:
             migrate(c, kube, directory / STAGES[1], selected=selected)
         if pending:
@@ -777,14 +837,17 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
             print('Retaining old tables. Updating application code without applying these migrations.', flush=True)
         apply_application(c, kube, application_values, maintenance_record=maintenance_record)
         prune_workloads(c, kube, directory)
-        subprocess.run([sys.executable, str(DATABASE), 'verify', str(config_path), str(state / 'db-credentials.json')],
-                       check=True, env=environment(c))
+        with step('Verify RF3 and logins'):
+            subprocess.run([sys.executable, str(DATABASE), 'verify', str(config_path), str(state / 'db-credentials.json')],
+                           check=True, env=environment(c))
         final = read_schema(c, config_path)
         expected = dict(actual)
         for s in SERVICES:
             if s+'-api' in selected:
                 expected[s] = 'current'
         require(final == expected, 'Unexpected schema state after release; do not mark release complete')
+        if getattr(kube, 'monitor', None):
+            kube.monitor.check()
         if local_cache and retire_shared_redis:
             retire_redis(c, state, kube)
         save_release(c, kube, images, pending)
@@ -796,13 +859,14 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
     print('Functional user journeys and node-loss recovery remain separate live checks.')
 
 
+@step('tf schema-finalize')
 def schema_finalize(c, config_path, state, images_path, backup_path=None, *, accept_test_data_loss=False):
     import backup
     images = image_map(images_path)
     kube = Kube(c)
     guard(c, state, kube, initialize=False)
     marker, record = maintenance.read(c, kube)
-    require(record and record['phase'] in ('paused', 'contracting'), 'Enter drained maintenance before finalizing a schema contract')
+    require(record and not record.get('isolationUniverse') and record['phase'] in ('paused', 'contracting'), 'Enter drained maintenance before finalizing a schema contract')
     prior = release_record(c, kube)
     require('additive' not in record['schema'].values(), 'Deploy the additive Redis replacement before finalizing a destructive contract')
     pending = {service: CONTRACTS[service]['migration'] for service in SERVICES if record['schema'][service] == 'deferred'}
@@ -870,10 +934,12 @@ def registry_digest(repository, reference):
     return repository + '@' + digest
 
 
+@step('tf release')
 def resolve_release(c, config_path, images_path):
     resolver = ROOT / 'infrastructure/k8s/taskforge-yugabyte/local/resolve-release-images.py'
     require((ROOT / '.git').exists() and resolver.exists(), 'Resolve releases from the current source Git checkout, then export to taskforge-deploy')
-    raw = subprocess.check_output([sys.executable, str(resolver), 'all-api'], cwd=ROOT, env=environment(c))
+    with step('Resolve compatible CI images'):
+        raw = subprocess.check_output([sys.executable, str(resolver), 'all-api'], cwd=ROOT, env=environment(c))
     images = {name: 'ghcr.io/pivasya/taskforge-k3s-lab/' + name + ':' + sha for name, sha in json.loads(raw).items()}
     image_tmp = images_path.with_name('.images-' + secrets.token_hex(8))
     json_new(image_tmp, images)
@@ -885,7 +951,8 @@ def resolve_release(c, config_path, images_path):
         changed = False
         for engine, tag in (('postgres', '18-bookworm'), ('mysql', 'sha256:f7a8e140a7d6d1e6e0c99eeb0489c50a186ee4ac44ff55323a176529b9a43d33')):
             if 'sha256:' + '0' * 64 in original['sqlImages'][engine]:
-                original['sqlImages'][engine] = registry_digest(engine, tag)
+                with step('Resolve SQL runtime / '+engine):
+                    original['sqlImages'][engine] = registry_digest(engine, tag)
                 changed = True
         if changed:
             temp = config_path.with_name('.cluster-' + secrets.token_hex(8))
@@ -906,13 +973,14 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
     # A misplaced config, kubeconfig, lock, credential file or rendered Secret
     # must not enter a published deploy bundle, even from a dirty source tree.
     paths = ['devops/cluster/' + name for name in
-             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py', 'storage.py', 'database_catalog.py')]
+             ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py', 'storage.py', 'database_catalog.py', 'rollout_watch.py')]
     paths += ['tools/k3s/manifest.mjs', 'tools/k3s/local/generate.mjs', 'tools/k3s/cluster/generate.mjs',
              'infrastructure/sql/postgres-init/10-sandbox-guard.sh', 'infrastructure/sql/mysql-init/10-sandbox-guard.sh',
              'infrastructure/k8s/taskforge-yugabyte/local/rabbitmq-volume-guard.sh',
              'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py',
              'infrastructure/k8s/taskforge-yugabyte/cluster/migrate.py',
              'infrastructure/k8s/taskforge-yugabyte/cluster/README.md',
+             'infrastructure/k8s/taskforge-yugabyte/deploy_progress.py',
              'infrastructure/k8s/taskforge-yugabyte/ysql_security.py',
              'infrastructure/k8s/taskforge-yugabyte/schema_transition.py',
              'infrastructure/k8s/taskforge-yugabyte/distributed/manage.py',
@@ -1136,6 +1204,47 @@ def open_site(c):
                     '--address=127.0.0.1', 'service/local-gateway', f'{port}:8080'], check=True, env=environment(c))
 
 
+def handle_maintenance(c, config_path, kube, action, ack):
+    marker, record = maintenance.read(c, kube)
+    if action == 'status':
+        print('Maintenance: '+(record['phase'] if record else 'inactive')+
+              (' (emergency isolation)' if (record or {}).get('isolationUniverse') else ''))
+        return
+    prior = release_record(c, kube)
+    if action == 'isolate':
+        # No SQL here. The CLI has already verified kubeconfig, cluster UID,
+        # node membership, namespace ownership and the operator lock.
+        state = kube.get('configmap', 'taskforge-yugabyte-state', c['dbNamespace'])
+        require(state and owned(c, state), 'Missing or foreign database state')
+        data = state['data']
+        require(data.get('phase') == 'ready' and data.get('universeUuid')
+                and data.get('restoreState') != 'in-progress' and not data.get('catalogChange'),
+                'Expected a pinned database without active restore or catalog transition')
+        maintenance.pause(c, kube, prior, None, ack=ack, isolation=data['universeUuid'])
+        return
+    require(action in ('enter', 'resume'), 'Invalid maintenance action')
+    if action == 'enter':
+        maintenance.pause(c, kube, prior, read_schema(c, config_path), ack=ack)
+        return
+    require(not ack, '--ack drained is only for maintenance enter or isolate')
+    if (record or {}).get('isolationUniverse'):
+        import database_catalog
+        require(record['phase'] == 'paused' and record['release'] == prior,
+                'Finish isolation first and preserve the installed release')
+        maintenance.assert_fenced(c, kube, record)
+        database_catalog.verify_recovery(config_path, kube, record['isolationUniverse'])
+        schema = read_schema(c, config_path)
+        require(all(v == 'current' for v in schema.values()) and not prior.get('schemaContractsPending'),
+                'Emergency recovery requires a fully current schema and no pending contract')
+        maintenance.assert_fenced(c, kube, record)
+        record.pop('isolationUniverse')
+        record['schema'] = schema
+        maintenance.write(c, kube, record, marker)
+    else:
+        schema = read_schema(c, config_path)
+    maintenance.resume(c, kube, prior, schema)
+
+
 def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1170,7 +1279,7 @@ def main(argv=None):
     commands.add_parser('database-read-policy', help='reapply and verify follower safe-time runtime settings without a database restart')
     commands.add_parser('schema-status', help='read actual EF history and schema compatibility without changing the cluster')
     maintain = commands.add_parser('maintenance', help='explicitly pause or resume owned application writers')
-    maintain.add_argument('action', choices=('enter', 'resume', 'status'))
+    maintain.add_argument('action', choices=('enter', 'isolate', 'resume', 'status'))
     maintain.add_argument('--ack', choices=('drained',))
     dump = commands.add_parser('database-backup', help='export all 11 service databases under the active maintenance fence')
     dump.add_argument('output', type=Path)
@@ -1265,15 +1374,8 @@ def main(argv=None):
         elif args.command == 'maintenance':
             kube = Kube(c)
             guard(c, state, kube, initialize=False)
-            if args.action == 'status':
-                _, record = maintenance.read(c, kube)
-                print('Maintenance: '+(record['phase'] if record else 'inactive'))
-            else:
-                prior, schema = release_record(c, kube), read_schema(c, args.config)
-                if args.action == 'enter': maintenance.pause(c, kube, prior, schema, ack=args.ack)
-                else:
-                    require(not args.ack, '--ack drained is only for maintenance enter')
-                    maintenance.resume(c, kube, prior, schema)
+            with step('tf maintenance '+args.action):
+                handle_maintenance(c, args.config, kube, args.action, args.ack)
         elif args.command == 'database-backup':
             import backup
             kube = Kube(c)
@@ -1289,7 +1391,8 @@ def main(argv=None):
             import database_catalog
             kube = Kube(c)
             guard(c, state, kube, initialize=False)
-            database_catalog.operate(args.config, kube, args.action)
+            with step('tf database-catalog '+args.action):
+                database_catalog.operate(args.config, kube, args.action)
         elif args.command == 'database-read-policy':
             guard(c, state, Kube(c), initialize=False)
             subprocess.check_call([sys.executable, str(DATABASE), 'follower-policy', str(args.config)], env=environment(c))

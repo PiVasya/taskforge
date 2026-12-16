@@ -55,7 +55,7 @@ builder.Services.AddSingleton<IHostedService>(sp => sp.GetRequiredService<AiAcce
 builder.Services.AddSingleton<IdentityAuthRateLimiter>();
 builder.Services.AddScoped<PasswordRecoveryState>();
 builder.Services.AddHttpClient("password-recovery-delivery", client => client.Timeout = TimeSpan.FromSeconds(12));
-builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 4));
+builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
 builder.Services.AddDbContext<IdentityDbContext>((sp, options) =>
 {
     options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
@@ -132,6 +132,6 @@ if (builder.Configuration.GetValue("Database:MigrationJobOnly", false))
 }
 else
 {
-    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 4);
+    await PersistentDatabasePool.WarmAsync(app.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 1);
     app.Run();
 }

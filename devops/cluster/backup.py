@@ -68,7 +68,7 @@ def check_fence(c, kube, record):
 
 
 def export(c, kube, credential_file, out, record):
-    require(record and record['phase'] == 'paused', 'Enter maintenance and finish stopping writers before backup')
+    require(record and not record.get('isolationUniverse') and record['phase'] == 'paused', 'Enter maintenance and finish stopping writers before backup')
     universe = target.verify_cluster(c)
     check_fence(c, kube, record)
     require(target.schema_status(c) == record['schema'], 'Schema changed since maintenance started')
