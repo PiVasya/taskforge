@@ -134,6 +134,8 @@ def values(c):
                 'max_logical_replication_workers': '32',
                 'max_active_replication_origins': '32',
                 'track_commit_timestamp': 'on',
+                # PostgreSQL 18.6+ requires an explicit allowlist for logical decoding.
+                'output_plugin_libraries': 'pgoutput,test_decoding,spock_output',
                 'spock.enable_ddl_replication': 'on',
                 'spock.include_ddl_repset': 'on',
                 'spock.conflict_resolution': 'last_update_wins',

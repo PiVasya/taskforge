@@ -67,6 +67,12 @@ def main() -> int:
         require(parameters.get("wal_level") == "logical", "logical WAL must be enabled")
         require(parameters.get("spock.enable_ddl_replication") == "on",
                 "Spock DDL replication must be enabled")
+        output_plugins = {
+            item.strip()
+            for item in parameters.get("output_plugin_libraries", "").split(",")
+        }
+        require({"pgoutput", "test_decoding", "spock_output"} <= output_plugins,
+                "PostgreSQL 18.6+ must allow the Spock logical decoding output plugin")
         cluster_names.append(f'{pg_edge["appName"]}-{node["name"]}')
 
     spec = policy["spec"]

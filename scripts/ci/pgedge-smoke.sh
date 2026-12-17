@@ -46,6 +46,7 @@ start_database() {
       -c shared_preload_libraries=spock \
       -c wal_level=logical \
       -c track_commit_timestamp=on \
+      -c output_plugin_libraries='pgoutput,test_decoding,spock_output' \
       -c max_worker_processes=64 \
       -c max_wal_senders=32 \
       -c max_replication_slots=32 \

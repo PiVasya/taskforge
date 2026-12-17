@@ -83,6 +83,7 @@ for ordinal in 1 2 3; do
       -c listen_addresses='*' \
       -c wal_level=logical \
       -c track_commit_timestamp=on \
+      -c output_plugin_libraries='pgoutput,test_decoding,spock_output' \
       -c max_worker_processes=32 \
       -c max_wal_senders=16 \
       -c max_replication_slots=16 \
