@@ -32,11 +32,11 @@ def check():
     extra = [str(p) for name in legacy if (p := ROOT/name).exists()]
     assert not extra, f'Legacy files will break CI or compromise isolation: {extra}'
     for name in [
-        'infrastructure/k8s/taskforge-yugabyte/db/create-k3s-lab-databases.sql',
-        'infrastructure/k8s/taskforge-yugabyte/db/create-databases.sql',
+        'infrastructure/k8s/pgedge/cluster/manage.py',
+        'scripts/ci/pgedge-smoke.sh',
         'tools/k3s/local/generate.mjs',
     ]:
-        assert (ROOT/name).is_file(), f'Missing K3s/YSQL source: {name}'
+        assert (ROOT/name).is_file(), f'Missing K3s/pgEdge source: {name}'
     # The GitHub graph is an explicit release gate, not a collection of independent builds.
     release_gate = 'needs: [changes, k3s-manifests, dotnet-build, stateful-api-tests, frontend, runtime-tests, pgedge-migrations]'
     assert release_gate in text, 'Image publication must depend on source, API/SQL/Redis behavior, React, SQL/runners and pgEdge gates'
@@ -44,12 +44,12 @@ def check():
     assert 'bash scripts/tests/stateful-api.sh' in text, 'Stateful API integration gate is missing'
     # Keep all Redis test fixtures on the same official image family. Service
     # container pulls occur before any job step (including docker login).
-    ci_redis = 'public.ecr.aws/docker/library/redis:7.4-alpine'
-    assert re.search(r'^      redis:\n(?:        #[^\n]*\n)*        image: '+re.escape(ci_redis)+r'$', text, re.M), 'CI Redis must use Docker ECR Public'
+    ci_redis = 'redis:7.4-alpine'
+    assert re.search(r'^      redis:\n(?:        #[^\n]*\n)*        image: '+re.escape(ci_redis)+r'$', text, re.M), 'CI must use the official Redis image'
     for fixture in ('scripts/tests/stateful-api.sh', 'scripts/tests/redis.sh'):
         fixture_text = (ROOT / fixture).read_text(encoding='utf-8')
         assert ci_redis in fixture_text, f'{fixture}: Redis image source differs from CI'
-        assert not re.search(r'(?<![\w/])redis:7\.4-alpine\b', fixture_text), f'{fixture}: legacy Docker Hub test pull'
+        assert 'public.ecr.aws/docker/library/redis:7.4-alpine' not in fixture_text, f'{fixture}: throttled ECR Public Redis image'
     for stage in ('start', 'create', 'migrate', 'verify', 'diagnose', 'cleanup'):
         assert f'bash scripts/ci/pgedge-smoke.sh {stage}' in text, f'Missing pgEdge stage: {stage}'
     assert 'bash scripts/ci/pgedge-mesh-smoke.sh' in text, 'Three-primary Spock replication smoke test is missing'

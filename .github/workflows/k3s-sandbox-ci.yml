@@ -201,9 +201,9 @@ jobs:
     timeout-minutes: 25
     services:
       redis:
-        # Service images are pulled before steps; use Docker's official ECR
-        # Public repository to avoid Docker Hub authentication throttling.
-        image: public.ecr.aws/docker/library/redis:7.4-alpine
+        # ECR Public throttles anonymous pulls when this workflow starts
+        # several service containers together. Use the official Redis image.
+        image: redis:7.4-alpine
         ports:
           - 6379/tcp
         options: >-

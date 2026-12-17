@@ -65,7 +65,7 @@ pg="$(docker create --label taskforge.test=stateful-api \
 docker start "$pg" >/dev/null
 redis="$(docker create --label taskforge.test=stateful-api \
   -p 127.0.0.1::6379 --memory 128m --memory-swap 128m --cpus 1 --pids-limit 64 \
-  --tmpfs /data:rw,size=32m public.ecr.aws/docker/library/redis:7.4-alpine redis-server --save '' --appendonly no)"
+  --tmpfs /data:rw,size=32m redis:7.4-alpine redis-server --save '' --appendonly no)"
 docker start "$redis" >/dev/null
 rabbit_test_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 rabbit="$(docker create --label taskforge.test=stateful-api \

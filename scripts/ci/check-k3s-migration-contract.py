@@ -1,62 +1,69 @@
 #!/usr/bin/env python3
-"""Check that K3s/YSQL schema mutations are restricted to isolated one-off Jobs."""
+"""Check pgEdge startup guards and isolated one-off schema migration Jobs."""
 from pathlib import Path
 import sys
 
-root=Path(__file__).resolve().parents[2]
-paths=[
- 'services/identity/api',
- 'services/education/api',
- 'services/tasks/assignment-api',
- 'services/solutions/api',
- 'services/execution/api',
- 'services/ai/api',
- 'services/support/api',
- 'services/minecraft/api',
- 'services/files/api',
- 'services/notifications/api',
- 'services/observability/api',
+root = Path(__file__).resolve().parents[2]
+services = [
+    'services/identity/api',
+    'services/education/api',
+    'services/tasks/assignment-api',
+    'services/solutions/api',
+    'services/execution/api',
+    'services/ai/api',
+    'services/support/api',
+    'services/minecraft/api',
+    'services/files/api',
+    'services/notifications/api',
+    'services/observability/api',
 ]
+
 try:
- for d in paths:
-  source=(root/d/'Program.cs').read_text(encoding='utf-8')
-  special=(root/d/'Data/SingleJobYugabyteHistoryRepository.cs').read_text(encoding='utf-8')
-  assert source.count('options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,')==1, d
-  before=source.split('options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,',1)[0]
-  assert 'builder.Configuration.GetValue("Database:RequireYugabyte", false)' in before[-340:], d
-  assert 'builder.Configuration.GetValue("Database:MigrationJobOnly", false)' in before[-340:], d
-  assert 'NpgsqlHistoryRepository' in special and 'IMigrationsDatabaseLock' in special, d
-  assert 'LOCK TABLE' not in special and 'ACCESS EXCLUSIVE' not in special.split('public sealed class',1)[-1], d
-  assert 'MigrateAsync()' in source, d
-  print('OK: dedicated YSQL migration Job only:',d)
- workflow=(root/'.github/workflows/k3s-sandbox-ci.yml').read_text(encoding='utf-8')
- assert 'python3 scripts/ci/check-ef-migrations.py --targets all' in workflow, 'CI must block unscaffolded EF model changes before migration'
- assert workflow.index('Reject pending schema changes before touching YugabyteDB') < workflow.index('Initialize disposable YugabyteDB and validate YSQL connectivity'), 'EF preflight must run before starting disposable database'
- job_source=(root/'tools/k3s/manifest.mjs').read_text(encoding='utf-8')
- assert "boolEnv('Database__MigrationJobOnly',migration)" in job_source
- assert "boolEnv('Database__RequireYugabyte',true)" in job_source
- local=(root/'infrastructure/k8s/taskforge-yugabyte/local/run-local.sh').read_text(encoding='utf-8')
- assert 'Applying migration Job: $job' in local
- assert 'kubectl -n taskforge-k3s-lab wait --for=condition=complete "job/$job"' in local
- assert '02-migrations.json.yaml"\nfor db' not in local
- # Migration jobs must not depend on a live Redis backplane or its namespace;
- # runtime API replicas still require those settings in multi-node mode.
- signalr=(root/'services/shared/Cluster/DistributedSignalR.cs').read_text(encoding='utf-8')
- migration_guard='if (configuration.GetValue("Database:MigrationJobOnly", false)) return builder;'
- runtime_guard='if (!configuration.GetValue("Cluster:MultiNode", false)) return builder;'
- namespace_guard='var ns = configuration["Cluster:Namespace"]?.Trim();'
- redis_guard='var redis = configuration.GetConnectionString("Redis")'
- assert signalr.index(migration_guard)<signalr.index(runtime_guard)<signalr.index(namespace_guard)<signalr.index(redis_guard), 'Migration-only SignalR bypass must precede runtime validation'
- assert 'builder.AddStackExchangeRedis(redis' in signalr
- assert 'Multi-node SignalR requires Cluster__Namespace' in signalr
- assert 'Multi-node SignalR requires a shared Redis connection' in signalr
- manifest=(root/'tools/k3s/manifest.mjs').read_text(encoding='utf-8')
- assert "{name:'Cluster__Namespace',value:options.namespace}" in manifest, 'Every multi-node pod requires a namespace'
- assert 'env:configEnv(service,migration,options)' in manifest
- localgen=(root/'tools/k3s/local/generate.mjs').read_text(encoding='utf-8')
- assert 'Cluster__Namespace:LOCAL_NAMESPACE' in localgen, 'Local K3s ConfigMap requires a namespace'
- print('OK: migration Jobs bypass SignalR/Redis; API pods retain strict isolated Redis channel namespaces')
- print('OK: single-run jobs, sequential local application, no unsafe API auto migrations')
-except Exception as e:
- print('FAIL:',e,file=sys.stderr)
- sys.exit(1)
+    for service in services:
+        source = (root / service / 'Program.cs').read_text(encoding='utf-8')
+        assert 'Database:RequirePgEdge' in source, service
+        assert "extname = 'spock'" in source, service
+        assert 'TaskForge requires PostgreSQL with the pgEdge Spock extension.' in source, service
+        assert source.count('await db.Database.MigrateAsync();') == 1, service
+        assert 'Database:MigrateOnStartup' in source, service
+        assert 'Database:MigrationJobOnly' in source, service
+        assert 'MigrationJobOnly requires MigrateOnStartup=true and EnsureCreated=false.' in source, service
+        assert 'Database:RequireYugabyte' not in source, service
+        print('OK: pgEdge startup guard and one-off migration mode:', service)
+
+    workflow = (root / '.github/workflows/k3s-sandbox-ci.yml').read_text(encoding='utf-8')
+    assert 'python3 scripts/ci/check-ef-migrations.py --targets all' in workflow, \
+        'CI must block unscaffolded EF model changes before migration'
+    preflight = workflow.index('Reject pending schema changes before touching pgEdge')
+    mesh = workflow.index('Verify bidirectional replication across three pgEdge primaries')
+    startup = workflow.index('Start disposable pgEdge PostgreSQL 18 with Spock')
+    assert preflight < mesh < startup, 'EF preflight and replication verification must precede schema changes'
+    assert "Database__RequirePgEdge: 'true'" in workflow
+    assert "Database__MigrationJobOnly: 'true'" in workflow
+
+    manifest = (root / 'tools/k3s/manifest.mjs').read_text(encoding='utf-8')
+    assert "boolEnv('Database__MigrationJobOnly',migration)" in manifest
+    assert "boolEnv('Database__MigrateOnStartup',migration)" in manifest
+    assert "boolEnv('Database__EnsureCreated',false)" in manifest
+    assert 'env:configEnv(service,migration,options)' in manifest
+
+    signalr = (root / 'services/shared/Cluster/DistributedSignalR.cs').read_text(encoding='utf-8')
+    migration_guard = 'if (configuration.GetValue("Database:MigrationJobOnly", false)) return builder;'
+    runtime_guard = 'if (!configuration.GetValue("Cluster:MultiNode", false)) return builder;'
+    namespace_guard = 'var ns = configuration["Cluster:Namespace"]?.Trim();'
+    redis_guard = 'var redis = configuration.GetConnectionString("Redis")'
+    assert signalr.index(migration_guard) < signalr.index(runtime_guard) < signalr.index(namespace_guard) < signalr.index(redis_guard), \
+        'Migration-only SignalR bypass must precede runtime validation'
+    assert 'builder.AddStackExchangeRedis(redis' in signalr
+    assert 'Multi-node SignalR requires Cluster__Namespace' in signalr
+    assert 'Multi-node SignalR requires a shared Redis connection' in signalr
+    assert "{name:'Cluster__Namespace',value:options.namespace}" in manifest, \
+        'Every multi-node pod requires a namespace'
+    assert 'Cluster__Namespace:LOCAL_NAMESPACE' in (root / 'tools/k3s/local/generate.mjs').read_text(encoding='utf-8'), \
+        'Local K3s ConfigMap requires a namespace'
+
+    print('OK: migration Jobs bypass SignalR/Redis; runtime APIs retain isolated Redis channel namespaces')
+    print('OK: all service migrations require pgEdge Spock and run through isolated Jobs')
+except Exception as exc:
+    print('FAIL:', exc, file=sys.stderr)
+    sys.exit(1)
