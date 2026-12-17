@@ -350,8 +350,11 @@ def install_pgedge(c, credentials):
     if current['data'].get('pgEdgeReady') == 'true':
         require(helm_release_exists(c, c['database']['release'], c['dbNamespace']), 'Recorded pgEdge release is missing')
     else:
-        require(not helm_release_exists(c, c['database']['release'], c['dbNamespace']),
-                'Unrecorded pgEdge Helm release exists; refusing to adopt it')
+        # A Helm wait timeout leaves a failed release after this manager has
+        # already recorded the installation state. Preflight established that
+        # no such release existed before that state was created, so retrying
+        # the same pinned upgrade resumes our installation without adopting
+        # an unrelated release or recreating PostgreSQL volumes.
         with tempfile.TemporaryDirectory(prefix='taskforge-pgedge-') as tmp:
             values_path = Path(tmp) / 'values.json'
             values_path.write_text(json.dumps(values(c)))
@@ -496,9 +499,17 @@ def ensure(c, credential_file):
         require(current.get('data', {}).get('phase') in ('installing', 'ready'), 'Unknown pgEdge state')
     else:
         inventory = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get',
-                                      'clusters.postgresql.cnpg.io,pods,pvc,services,secrets,configmaps', '-o', 'json'))
+                                      'pods,pvc,services,secrets,configmaps', '-o', 'json'))
         foreign = [o for o in inventory.get('items', [])
                    if not (o['kind'] == 'ConfigMap' and o['metadata']['name'] == 'kube-root-ca.crt')]
+        # A fresh cluster has no CloudNativePG API yet. Query custom resources
+        # only when the CRD exists instead of failing before operator installation.
+        crd = kubectl(c, 'get', 'crd', 'clusters.postgresql.cnpg.io',
+                      '--ignore-not-found', '-o', 'name')
+        if crd:
+            clusters = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get',
+                                          'clusters.postgresql.cnpg.io', '-o', 'json'))
+            foreign.extend(clusters.get('items', []))
         require(not foreign, 'Refusing pgEdge bootstrap in a non-empty database namespace')
         preflight_operator_ownership(c)
         save_state(c, {'phase': 'installing', 'configHash': config_hash,
