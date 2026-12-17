@@ -123,12 +123,12 @@ internal static partial class AssignmentApiEndpoints
                     return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Курс не найден или ещё не открыт по прогрессии.", code = "COURSE_NOT_AVAILABLE" });
 
                 var visibleIds = evaluation.VisibleAssignmentIds;
-                var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
+                var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
                     .Where(x => x.CourseId == courseId && visibleIds.Contains(x.Id))
                     .OrderBy(x => x.Sort)
                     .ThenBy(x => x.CreatedAt)
                     .ToListAsync(token), ct);
-                var dtoRows = await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, token), ct);
+                var dtoRows = await LocalDatabaseRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, token), ct);
                 return Microsoft.AspNetCore.Http.Results.Ok(dtoRows);
             }
 
@@ -341,13 +341,13 @@ internal static partial class AssignmentApiEndpoints
                     return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Курс не найден или ещё не открыт по прогрессии.", code = "COURSE_NOT_AVAILABLE" });
 
                 var visibleIds = evaluation.VisibleAssignmentIds;
-                var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
+                var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
                     .Where(x => evaluation.RequestedSubtreeCourseIds.Contains(x.CourseId) && visibleIds.Contains(x.Id))
                     .OrderBy(x => x.CourseId)
                     .ThenBy(x => x.Sort)
                     .ThenBy(x => x.CreatedAt)
                     .ToListAsync(token), ct);
-                var dtoRows = await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, token), ct);
+                var dtoRows = await LocalDatabaseRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildDtosAsync(db, rows, includeSensitive: false, evaluation.SolvedAssignmentIds, token), ct);
                 return Microsoft.AspNetCore.Http.Results.Ok(dtoRows);
             }
 
@@ -434,7 +434,7 @@ internal static partial class AssignmentApiEndpoints
             if (allowedIds.Length == 0)
                 return Microsoft.AspNetCore.Http.Results.Ok(Array.Empty<CourseAssignmentProgressDto>());
 
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
                 .Where(x => allowedIds.Contains(x.CourseId))
                 .Where(x => editableIds.Contains(x.CourseId)
                     || (x.IsVisible

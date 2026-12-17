@@ -77,7 +77,7 @@ internal static partial class IdentityApiEndpoints
         {
             var userId = TaskForgeRequestSecurity.UserId(http, cfg);
             if (!userId.HasValue) return Unauthorized("Сессия истекла. Войдите заново.");
-            return await YsqlDisplayRead.ReadAsync<IResult>(db, cfg, async token =>
+            return await LocalDatabaseRead.ReadAsync<IResult>(db, cfg, async token =>
             {
                 var user = await db.Users.AsNoTracking().SingleOrDefaultAsync(x => x.Id == userId.Value, token);
                 return user == null ? Unauthorized("Сессия истекла. Войдите заново.") : Microsoft.AspNetCore.Http.Results.Ok(ToProfile(user, await RolesForUser(db, user)));
@@ -159,7 +159,7 @@ internal static partial class IdentityApiEndpoints
         {
             var userId = TaskForgeRequestSecurity.UserId(http, cfg);
             if (!userId.HasValue) return Unauthorized("Сессия истекла. Войдите заново.");
-            var row = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.UiSettings.AsNoTracking()
+            var row = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.UiSettings.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.UserId == userId.Value, token), http.RequestAborted);
             return Microsoft.AspNetCore.Http.Results.Text(row?.DataJson ?? DefaultUiSettingsJson(), "application/json");
         });

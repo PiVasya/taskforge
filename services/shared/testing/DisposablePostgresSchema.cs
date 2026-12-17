@@ -5,7 +5,7 @@ using Microsoft.EntityFrameworkCore.Migrations;
 
 namespace TaskForge.Testing;
 
-/// <summary>Isolated model tables in an already disposable PostgreSQL/YSQL test database.</summary>
+/// <summary>Isolated model tables in an already disposable PostgreSQL test database.</summary>
 public sealed class DisposablePostgresSchema : IAsyncDisposable
 {
     private readonly DbContext db;
@@ -27,7 +27,7 @@ public sealed class DisposablePostgresSchema : IAsyncDisposable
             schema.created = true;
             await schema.ExecuteAsync($"SET search_path TO \"{schema.name}\"", ct);
 
-            // YSQL need not enable experimental transactional DDL for this test.
+            // PostgreSQL transactional DDL keeps this fixture isolated.
             // Use EF's generated commands separately without a transaction, and
             // clean up explicitly instead of assuming ROLLBACK undoes DDL.
             var model = db.GetService<IDesignTimeModel>().Model;

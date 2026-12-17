@@ -9,7 +9,7 @@ internal static class PersistentDatabasePool
 {
     internal static int RetainedConnections(IConfiguration config, int desired)
     {
-        if (!config.GetValue("Database:RequireYugabyte", false) ||
+        if (!config.GetValue("Database:RequirePgEdge", false) ||
             config.GetValue("Database:MigrationJobOnly", false) ||
             config.GetValue("Database:MigrateOnStartup", false) ||
             config.GetValue("Database:EnsureCreated", false)) return 0;
@@ -21,14 +21,22 @@ internal static class PersistentDatabasePool
     {
         var connectionString = config.GetConnectionString("DefaultConnection")
             ?? throw new InvalidOperationException("DefaultConnection is not configured.");
-        var builder = new NpgsqlDataSourceBuilder(connectionString);
+        var connection = new NpgsqlConnectionStringBuilder(connectionString);
+        if (config.GetValue("Database:RequirePgEdge", false))
+        {
+            var localHost = config["Database:LocalHost"];
+            if (string.IsNullOrWhiteSpace(localHost))
+                throw new InvalidOperationException("Database:LocalHost is required for the local pgEdge route.");
+            connection.Host = localHost;
+        }
+        var builder = new NpgsqlDataSourceBuilder(connection.ConnectionString);
         var retained = RetainedConnections(config, desired);
         if (retained > 0)
         {
             builder.ConnectionStringBuilder.MinPoolSize = retained;
             builder.ConnectionStringBuilder.ConnectionLifetime = 0;
-            // The TServer owns catalog preloading. Never replay application SQL
-            // on a physical open, a pool rent or a reconnection.
+            // Keep the node-local PostgreSQL pool warm. Opening a physical
+            // connection must not execute a second application SQL command.
             if (string.IsNullOrWhiteSpace(builder.ConnectionStringBuilder.ApplicationName))
             {
                 var service = typeof(PersistentDatabasePool).Assembly.GetName().Name ?? "TaskForge";
@@ -37,29 +45,8 @@ internal static class PersistentDatabasePool
                     .Where(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '/')
                     .Take(63).ToArray());
             }
-            builder.UsePhysicalConnectionInitializer(Initialize, InitializeAsync);
         }
         return builder.Build();
-    }
-
-    private static void RequireYugabyte(object? version)
-    {
-        if (version is not string text || !text.Contains("-YB-", StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("K3s requires YugabyteDB YSQL.");
-    }
-
-    private static void Initialize(NpgsqlConnection connection)
-    {
-        using (var guard = new NpgsqlCommand("SELECT version()", connection) { CommandTimeout = 30 })
-            RequireYugabyte(guard.ExecuteScalar());
-    }
-
-    private static async Task InitializeAsync(NpgsqlConnection connection)
-    {
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
-        var ct = deadline.Token;
-        await using (var guard = new NpgsqlCommand("SELECT version()", connection) { CommandTimeout = 30 })
-            RequireYugabyte(await guard.ExecuteScalarAsync(ct));
     }
 
     // Retain distinct physical sessions. Limit simultaneous authentication and

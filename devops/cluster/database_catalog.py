@@ -1,4 +1,5 @@
-"""Controlled catalog-only transition of an already pinned, fully replicated RF3 release."""
+"""Controlled catalog and TServer memory transition of an already pinned, fully replicated RF3 release."""
+from concurrent.futures import ThreadPoolExecutor, wait, ALL_COMPLETED
 import json
 from pathlib import Path
 import re
@@ -16,6 +17,8 @@ from rollout_watch import wait_recovery
 
 IMAGE = 'yugabytedb/yugabyte:2026.1.2.0-b137'
 ORIGINAL, NATIVE = db.BASE_PROFILE, db.NATIVE_PROFILE
+MEMORY = db.MEMORY_PROFILE
+GIB = 1024**3
 
 
 def step_values(c, profile, partition):
@@ -37,7 +40,7 @@ def installed(c):
             and rows[0]['status'] == 'deployed' and rows[0]['chart'] == 'yugabyte-2026.1.2'
             and rows[0]['app_version'] == IMAGE.split(':')[1], 'Expected the deployed, pinned Yugabyte Helm release')
     actual = json.loads(helm(c, 'get', 'values', name, '-o', 'json'))
-    for profile in (ORIGINAL, NATIVE):
+    for profile in db.PROFILES:
         for partition in range(3):
             if actual == step_values(c, profile, partition):
                 return profile, partition
@@ -45,7 +48,7 @@ def installed(c):
 
 
 def manifest(c, raw, profile, partition):
-    """Compare rendered resources, allowing only the single flag, rollout partition and its checksum."""
+    """Compare rendered resources, allowing only catalog flag, TServer memory, rollout partition and checksum."""
     try:
         import yaml
     except ImportError:
@@ -65,16 +68,33 @@ def manifest(c, raw, profile, partition):
     lines = secret['server.conf.template'].splitlines()
     flag = '--'+db.PRELOAD_FLAG+'='
     found = [line for line in lines if line.startswith(flag)]
-    require(found == ([flag+db.PRELOAD_CATALOGS] if profile == NATIVE else []),
+    require(found == ([flag+db.PRELOAD_CATALOGS] if profile in db.PRELOAD_PROFILES else []),
             'Chart did not render the requested catalog policy')
-    secret['server.conf.template'] = [line for line in lines if not line.startswith(flag)]
+    mem_flag = '--memory_limit_hard_bytes='
+    memory_lines = [line for line in lines if line.startswith(mem_flag)]
+    require(len(memory_lines) == 1 and re.fullmatch(r'[0-9]+', memory_lines[0][len(mem_flag):]),
+            'Missing or invalid TServer memory_limit_hard_bytes')
+    hard_bytes = int(memory_lines[0][len(mem_flag):])
+    limit_bytes = (4 if profile in db.LARGE_PROFILES else 2) * GIB
+    require(0 < hard_bytes <= limit_bytes, 'TServer process memory flag exceeds container limit')
+    secret['server.conf.template'] = [mem_flag+'<validated>' if line.startswith(mem_flag) else line
+                                     for line in lines if not line.startswith(flag)]
     spec = docs['StatefulSet', prefix+'-yb-tserver']['spec']
+    containers = spec['template']['spec']['containers']
+    selected = [v for v in containers if v['name'] == 'yb-tserver']
+    require(len(selected) == 1, 'Expected one yb-tserver container')
+    resources = selected[0]['resources']
+    expected_resources = db.values(c, profile)['resource']['tserver']
+    require(all(resources[field]['memory'] == expected_resources[field]['memory']
+                for field in ('requests', 'limits')), 'Unexpected TServer memory values')
+    for field in ('requests', 'limits'):
+        resources[field].pop('memory')
     strategy = spec['updateStrategy']
     require(strategy['type'] == 'RollingUpdate' and strategy['rollingUpdate'].pop('partition') == partition,
             'Chart does not support a partitioned TServer update')
     checksum = spec['template']['metadata']['annotations'].pop('checksum/gflags')
     require(re.fullmatch('[a-f0-9]{64}', str(checksum)), 'Unexpected TServer configuration checksum')
-    return docs, checksum
+    return docs, checksum, hard_bytes, limit_bytes
 
 
 @step('Verify Helm changes')
@@ -85,7 +105,7 @@ def prepare(c, directory, source, target, ts):
     helm(c, 'pull', 'yugabyte', '--repo', 'https://charts.yugabyte.com', '--version', d['chartVersion'],
          '--destination', directory)
     require(chart.is_file(), 'Pinned database chart unavailable')
-    original, old_sum = manifest(c, helm(c, 'get', 'manifest', d['release']), *source)
+    original, old_sum, old_mem, old_limit = manifest(c, helm(c, 'get', 'manifest', d['release']), *source)
     require(ts['spec']['template']['metadata']['annotations']['checksum/gflags'] == old_sum,
             'Live TServer configuration does not match the Helm release')
     checksums = {}
@@ -93,8 +113,13 @@ def prepare(c, directory, source, target, ts):
         raw = helm(c, 'template', d['release'], str(chart), '--is-upgrade', '--no-hooks',
                    '--api-versions', 'policy/v1/PodDisruptionBudget', '--kube-version', c['k3sVersion'].split('+')[0], '--values', '-',
                    data=json.dumps(step_values(c, target, part)))
-        rendered, new_sum = manifest(c, raw, target, part)
-        require(rendered == original and (new_sum == old_sum) == (target == source[0]),
+        rendered, new_sum, new_mem, new_limit = manifest(c, raw, target, part)
+        # Allow rounding by at most one byte when the chart derives a ratio.
+        require(abs(new_mem * old_limit - old_mem * new_limit) <= max(old_limit, new_limit),
+                'Unexpected change to TServer memory limit ratio')
+        same_policy = ((target in db.PRELOAD_PROFILES) == (source[0] in db.PRELOAD_PROFILES)
+                       and old_mem == new_mem)
+        require(rendered == original and (new_sum == old_sum) == same_policy,
                 'Unexpected manifest changes outside TServer catalog policy or unchanged checksum')
         checksums[part] = new_sum
     require(len(set(checksums.values())) == 1, 'Partition change also changes the TServer template')
@@ -234,16 +259,80 @@ def expected(current, pin, job):
         return [pin]*3
     source = tuple(job['source'])
     start = job['profiles']
-    require(job['target'] in (ORIGINAL, NATIVE) and len(start) == 3
-            and all(item in (ORIGINAL, NATIVE) for item in start)
+    require(job['target'] in db.PROFILES and len(start) == 3
+            and all(item in db.PROFILES for item in start)
             and (current == source or current[0] == job['target']), 'Unexpected catalog transition state')
     if current == source:
         return start
     return [current[0] if i >= current[1] else start[i] for i in range(3)]
 
 
-def verify_step(c, current, pin, job, pods):
-    for i, profile in enumerate(expected(current, pin, job)):
+def check_memory_profiles(c, kube, profiles):
+    for i, profile in enumerate(profiles):
+        item = kube.get('pod', db.pod(c, 'tserver', i), c['dbNamespace'])
+        require(item, 'Missing TServer '+str(i))
+        db.require_tserver_memory(c, item, profile)
+
+
+def memory_sample(c, kube, ordinal, node, *, active=False, minimum=3*GIB):
+    stats = json.loads(kube.run('get', '--raw', f'/api/v1/nodes/{node}/proxy/stats/summary',
+                                request_timeout='15s', timeout=20))
+    available = stats['node']['memory']['availableBytes']
+    matches = [container['memory'] for pod in stats['pods']
+               if pod['podRef']['namespace'] == c['dbNamespace']
+               and pod['podRef']['name'] == db.pod(c, 'tserver', ordinal)
+               for container in pod.get('containers', []) if container['name'] == 'yb-tserver']
+    require(len(matches) == 1 and type(available) is int, 'Missing TServer kubelet memory metrics: '+node)
+    usage = matches[0]['usageBytes']
+    working = matches[0]['workingSetBytes']
+    require(type(usage) is int and type(working) is int and min(available, usage, working) >= 0,
+            'Invalid memory metrics: '+node)
+    print(f'Memory {node}: available={available/GIB:.2f}GiB TServer usage={usage/GIB:.2f}GiB working={working/GIB:.2f}GiB', flush=True)
+    require(available >= minimum, 'Insufficient node memory reserve: '+node)
+    if active:
+        require(usage < 4*GIB*0.85, 'TServer exceeds 85% of 4GiB: '+node)
+    return usage
+
+
+def capacity_check(c, kube, pods, profiles, *, expand_only=False):
+    for i, profile in enumerate(profiles):
+        if expand_only and profile in db.LARGE_PROFILES:
+            continue
+        extra = 0 if profile in db.LARGE_PROFILES else 2*GIB
+        memory_sample(c, kube, i, pods['tserver', i][1], minimum=3*GIB+extra)
+
+
+@step('Concurrent YSQL connection memory canary')
+def session_canary(c, kube, i, pods, credentials):
+    node = pods['tserver', i][1]
+    services = [s for s in db.SERVICES if s != 'minecraft' or c.get('minecraftEnabled')]
+    if node == c['storageNode']:
+        services.append('solutions')  # rating-worker has its own pool
+    def connect(service):
+        # Same login and version check as an API physical connection. Hold the
+        # session briefly; no application rows, mutations or query warmup.
+        result = db.sql(c, db.db_name(service),
+                        "SELECT version(); SELECT pg_sleep(20);", service=service,
+                        password=credentials[service]['password'], ordinal=i)
+        require('-YB-' in result, 'Canary YSQL connection failed: '+service)
+    with ThreadPoolExecutor(max_workers=len(services)) as executor:
+        futures = [executor.submit(connect, service) for service in services]
+        pending = set(futures)
+        peak = 0
+        while pending:
+            peak = max(peak, memory_sample(c, kube, i, node, active=True))
+            _, pending = wait(pending, timeout=2, return_when=ALL_COMPLETED)
+        for future in futures:
+            future.result()
+    peak = max(peak, memory_sample(c, kube, i, node, active=True))
+    require(inventory(c, kube)[1] == pods, 'Database restart during memory canary')
+    print(f'PASS: {node} {len(services)} concurrent session attempts, sampled peak={peak/GIB:.2f}GiB', flush=True)
+
+
+def verify_step(c, kube, current, pin, job, pods, credentials):
+    profiles = expected(current, pin, job)
+    check_memory_profiles(c, kube, profiles)
+    for i, profile in enumerate(profiles):
         db.verify_catalog_flags(c, i, profile)
     if job and current[0] == job['target']:
         i = current[1]
@@ -257,6 +346,7 @@ def verify_step(c, current, pin, job, pods):
                     'Total fresh session time regressed. Do not resume. Run tf database-catalog rollback')
             require(now['query_ms'] < 1000 or now['query_ms'] < before['query_ms'] * 0.75,
                     'Cold query still slow. Do not resume. Run tf database-catalog rollback')
+            session_canary(c, kube, i, pods, credentials)
 
 
 def transition(c, kube, state, current, pods, pin, job, target, chart, checksum, credentials):
@@ -268,7 +358,7 @@ def transition(c, kube, state, current, pods, pin, job, target, chart, checksum,
     universe = data['universeUuid']
     require(not job or job['nonce'] == nonce, 'Different maintenance window')
     if not job or job['target'] != target:
-        require(not job or target == ORIGINAL, 'Finish the existing rollback first')
+        require(not job or target in (ORIGINAL, MEMORY), 'Finish the existing rollback first')
         before = []
         if target == NATIVE:
             before = [measure(c, i, pods['tserver', i][1]) for i in range(3)]
@@ -279,7 +369,7 @@ def transition(c, kube, state, current, pods, pin, job, target, chart, checksum,
     else:
         # A previous process may have exited after Helm changed the partition
         # but before it checked the new server. Never skip that measurement.
-        verify_step(c, current, pin, job, pods)
+        verify_step(c, kube, current, pin, job, pods, credentials)
     start = current[1]-1 if current[0] == target else 2
     for part in range(start, -1, -1):
         with step(f"Catalog {target} / TServer {part} / {pods['tserver', part][1]}"):
@@ -296,7 +386,7 @@ def transition(c, kube, state, current, pods, pin, job, target, chart, checksum,
             current = installed(c)
             require(current == (target, part), 'Unexpected Helm result. Inspect database-catalog status')
             pods = wait_step(c, kube, universe, part, checksum, pods)
-            verify_step(c, current, pin, job, pods)
+            verify_step(c, kube, current, pin, job, pods, credentials)
     fence(c, kube, nonce)
     require(installed(c) == (target, 0), 'Helm has not finished the requested transition')
     ts, live = healthy(c, kube, universe)
@@ -312,8 +402,8 @@ def transition(c, kube, state, current, pods, pin, job, target, chart, checksum,
     require(latest['data'] == data, 'Database state changed before commit')
     final = dict(data, valuesHash=db.values_hash(c, target))
     final.pop('catalogChange')
-    if target == NATIVE:
-        final['catalogProfile'] = NATIVE
+    if target != ORIGINAL:
+        final['catalogProfile'] = target
     else:
         final.pop('catalogProfile', None)
     db.save_state(c, final, latest)
@@ -325,11 +415,12 @@ def verify_recovery(config, kube, universe):
     c = db.load_config(config)
     state = db.get_state(c)
     require(state and state['data'].get('phase') == 'ready' and state['data'].get('universeUuid') == universe
-            and db.checked_profile(c, state) == ORIGINAL and installed(c) == (ORIGINAL, 0),
+            and db.checked_profile(c, state) in (ORIGINAL, MEMORY)
+            and installed(c) == (db.checked_profile(c, state), 0),
             'Finish database-catalog rollback on the isolated database before resume')
     ts, pods = healthy(c, kube, universe)
     require(settled(ts, pods, 0), 'TServer rollout is not settled')
-    parallel(range(3), lambda i: db.verify_catalog_flags(c, i, ORIGINAL))
+    parallel(range(3), lambda i: db.verify_catalog_flags(c, i, db.checked_profile(c, state)))
 
 
 def operate(config, kube, action):
@@ -347,12 +438,16 @@ def operate(config, kube, action):
     print(f"Helm profile={current[0]}, partition={current[1]}", flush=True)
     if action == 'status':
         for i in range(3):
-            print(f"TServer {i}: {db.catalog_flags(c, i)}", flush=True)
+            item = kube.get('pod', db.pod(c, 'tserver', i), c['dbNamespace'])
+            require(item, 'Missing TServer '+str(i))
+            resources = next(v.get('resources', {}) for v in item['spec']['containers'] if v['name']=='yb-tserver')
+            print(f"TServer {i} on {item['spec']['nodeName']}: {resources} {db.catalog_flags(c, i)}", flush=True)
         return
     _, marker = maintenance.read(c, kube)
     if (marker or {}).get('isolationUniverse'):
         require(action == 'rollback' and marker['isolationUniverse'] == state['data']['universeUuid'],
                 'Only rollback of the isolated database is permitted')
+    if action == 'rollback' and marker and marker['phase'] == 'paused':
         fence(c, kube, marker['nonce'])
         with step('Waiting for stable TServers after isolation'):
             wait_recovery(c, kube)
@@ -360,20 +455,37 @@ def operate(config, kube, action):
     ts, pods = healthy(c, kube, state['data']['universeUuid'])
     require(settled(ts, pods, current[1]), 'TServer rollout is not settled. Wait and retry')
     profiles = expected(current, pin, job)
+    check_memory_profiles(c, kube, profiles)
     for i, profile in enumerate(profiles):
         db.verify_catalog_flags(c, i, profile)
+    if action == 'observe':
+        require(not job and pin in db.LARGE_PROFILES, 'Observe requires a completed 4Gi profile')
+        for _ in range(13):
+            for i in range(3):
+                memory_sample(c, kube, i, pods['tserver', i][1], active=True)
+            require(inventory(c, kube)[1] == pods, 'Database restart during observation')
+            if _ != 12:
+                time.sleep(5)
+        print('PASS: observed stable TServers for at least 60 seconds.')
+        return
     if action == 'measure':
         for i in range(3):
             measure(c, i, pods['tserver', i][1])
         return
-    target = ORIGINAL if action == 'rollback' else NATIVE
+    # Once expanded, rollback of catalog caches keeps the larger memory budget.
+    expanded = any(p in db.LARGE_PROFILES for p in (pin, current[0], *profiles))
+    target = (MEMORY if expanded else ORIGINAL) if action == 'rollback' else NATIVE
+    if action in ('plan', 'apply'):
+        capacity_check(c, kube, pods, profiles)
+    elif action == 'rollback' and expanded and any(p not in db.LARGE_PROFILES for p in profiles):
+        capacity_check(c, kube, pods, profiles, expand_only=True)
     if not job and target == pin:
         print('Already verified: '+pin)
         return
     with tempfile.TemporaryDirectory(prefix='tf-catalog-') as tmp:
         chart, checksum = prepare(c, tmp, current, target, ts)
         if action == 'plan':
-            print('PLAN ONLY: one TServer at a time (2,1,0), no master or PVC changes. '+db.PRELOAD_CATALOGS)
+            print('PLAN ONLY: one TServer at a time (2,1,0), TServer RAM 4GiB, no master or PVC changes. '+db.PRELOAD_CATALOGS)
             return
         require(action in ('apply', 'rollback'), 'Invalid operation')
         credentials = db.read_credentials(Path(config).parent/'db-credentials.json')

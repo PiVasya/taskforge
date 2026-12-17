@@ -137,7 +137,7 @@ internal static class CourseMapProgressionService
         var requestedSubtreeCourseIds = BuildSubtreeCourseIds(requestedCourseId, tree.Courses);
         requestedSubtreeCourseIds.IntersectWith(accessibleCourseIds);
 
-        var assignmentRows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
+        var assignmentRows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
             .Where(x => accessibleCourseIds.Contains(x.CourseId)
                 && (bypassStudentVisibility || (x.IsVisible
                     && (x.Type != SqlTaskTypes.SqlTest

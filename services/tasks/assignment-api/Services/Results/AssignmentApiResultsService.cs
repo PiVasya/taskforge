@@ -23,7 +23,7 @@ internal static class AssignmentApiResultsService
     private static async Task<Guid[]?> CourseAssignments(Guid? courseId, TasksDbContext db, IConfiguration cfg, CancellationToken ct)
     {
         if (!courseId.HasValue) return null;
-        return await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => x.CourseId == courseId.Value)
+        return await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => x.CourseId == courseId.Value)
             .Select(x => x.Id).ToArrayAsync(token), ct);
     }
 
@@ -67,7 +67,7 @@ internal static class AssignmentApiResultsService
         var rows = await SubmittedAsync(kind, userId, courseId, assignmentId, days,
             skip, global::System.Math.Clamp(take <= 0 ? 50 : take, 1, 200), db, clients, cfg, ct);
         var assignmentIds = rows.Select(x => x.TaskAssignmentId).Distinct().ToArray();
-        var map = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => assignmentIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, token), ct);
+        var map = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => assignmentIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, token), ct);
         return rows.Select(x =>
         {
             map.TryGetValue(x.TaskAssignmentId, out var a);

@@ -207,7 +207,7 @@ internal static partial class AssignmentApiEndpoints
         app.MapPost("/api/internal/assignments/history-metadata", async (AssignmentIdsRequest request, TasksDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
             var ids = (request.AssignmentIds ?? Array.Empty<Guid>()).Where(x => x != Guid.Empty).Distinct().Take(200).ToArray();
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
                 .Where(x => ids.Contains(x.Id)).Select(x => new { x.Id, x.CourseId, x.Title }).ToListAsync(token), ct);
             return Microsoft.AspNetCore.Http.Results.Ok(rows);
         });
@@ -219,7 +219,7 @@ internal static partial class AssignmentApiEndpoints
 
             // Assignment metadata is used for rating calculations. Do not cache it here:
             // an admin can change assignment.rating and the user's displayed rating must update immediately.
-            var assignments = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => ids.Contains(x.Id)).ToListAsync(token), ct, displayOnly == true);
+            var assignments = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => ids.Contains(x.Id)).ToListAsync(token), ct, displayOnly == true);
             var existingCourses = await LoadRatingCourseIdsAsync(assignments.Select(x => x.CourseId), clients, cfg, ct, displayOnly == true);
             if (existingCourses is null)
                 return Microsoft.AspNetCore.Http.Results.Json(new { code = "RATING_COURSE_CATALOG_UNAVAILABLE" }, statusCode: 503);
@@ -233,7 +233,7 @@ internal static partial class AssignmentApiEndpoints
             CancellationToken ct) =>
         {
             if (userId == Guid.Empty) return Microsoft.AspNetCore.Http.Results.BadRequest();
-            var stats = YsqlDisplayRead.Enabled(cfg)
+            var stats = LocalDatabaseRead.Enabled(cfg)
                 ? await TaskForge.Tasks.Api.Services.Results.PublicTaskStatisticsService.LoadAsync(clients, cfg, userId, ct)
                 : await TaskForgeCache.GetOrSetAsync(
                 cache, cfg, loggers.CreateLogger("TaskForge.PublicTaskStatistics"),
@@ -247,7 +247,7 @@ internal static partial class AssignmentApiEndpoints
             var owned = await InteractiveAttemptClient.LoadAllAsync(clients, cfg,
                 new InteractiveAttemptClient.AttemptSearch(UserId: userId, SubmittedOnly: true), ct, displayOnly: true);
             var ids = owned.Select(x => x.TaskAssignmentId).Distinct().ToArray();
-            var assignments = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => ids.Contains(x.Id))
+            var assignments = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => ids.Contains(x.Id))
                 .ToDictionaryAsync(x => x.Id, token), ct);
             var attempts = owned.Where(x => assignments.ContainsKey(x.TaskAssignmentId))
                 .Select(x => new { x.Kind, x.Passed, x.TaskAssignmentId,
@@ -290,7 +290,7 @@ internal static partial class AssignmentApiEndpoints
             var owned = await InteractiveAttemptClient.LoadAllAsync(clients, cfg,
                 new InteractiveAttemptClient.AttemptSearch(Since: from, Until: to, SubmittedOnly: true), ct, displayOnly: true);
             var ids = owned.Select(x => x.TaskAssignmentId).Distinct().ToArray();
-            var assignments = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => ids.Contains(x.Id))
+            var assignments = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().Where(x => ids.Contains(x.Id))
                 .ToDictionaryAsync(x => x.Id, token), ct);
             var attempts = owned.Where(x => assignments.ContainsKey(x.TaskAssignmentId)).Select(attempt =>
             {

@@ -6,7 +6,7 @@ using Microsoft.EntityFrameworkCore;
 namespace TaskForge.Realtime;
 
 /// <summary>
-/// Durable, region-independent admin SSE. YugabyteDB is the data source; no Redis,
+/// Durable, region-independent admin SSE. PostgreSQL is the data source; no Redis,
 /// in-memory event backlog, or broker subscription. Each API reads ONLY its own DB.
 /// </summary>
 public static class AdminSolutionFeedSse
@@ -77,7 +77,7 @@ public static class AdminSolutionFeedSse
             while (!ct.IsCancellationRequested)
             {
                 // Never wait on an in-memory queue. A disconnected region simply
-                // resumes reading committed rows from YugabyteDB after reconnection.
+                // resumes reading committed rows from PostgreSQL after reconnection.
                 var from = highWatermark - CommitOverlap;
                 var query = db.Set<AdminSolutionFeedEntry>().AsNoTracking()
                     .Where(x => x.OccurredAtUtc >= from)

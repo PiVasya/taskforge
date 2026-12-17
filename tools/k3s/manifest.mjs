@@ -25,7 +25,6 @@ const configEnv=(service,migration,options)=>[
   // Generate this explicitly so a missing/incorrect ConfigMap cannot cross-wire
   // separate installations or crash the API on startup.
   {name:'Cluster__Namespace',value:options.namespace},
-  boolEnv('Database__RequireYugabyte',true),
   boolEnv('Database__MigrateOnStartup',migration),
   boolEnv('Database__MigrationJobOnly',migration),
   boolEnv('Database__EnsureCreated',false),

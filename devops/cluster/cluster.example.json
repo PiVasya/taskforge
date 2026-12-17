@@ -20,7 +20,7 @@
     {"name": "taskforge-176", "vpnAddress": "10.80.0.2", "sshHost": "pivasya@10.80.0.2", "roles": {"server": true, "fullApi": true, "compute": true, "database": true}},
     {"name": "fedora", "vpnAddress": "10.80.0.4", "sshHost": "pivasya@10.80.0.4", "roles": {"server": true, "fullApi": true, "compute": true, "database": true}}
   ],
-  "database": {"mode": "new", "release": "tf-yugabyte-v2", "prefix": "taskforge-v2-yb", "chartVersion": "2026.1.2", "storageClass": "local-path", "masterStorage": "10Gi", "tserverStorage": "50Gi"},
+  "database": {"engine": "pgedge", "mode": "new", "release": "taskforge-pg", "appName": "taskforge-pg", "chartVersion": "1.2.0", "cnpgChartVersion": "0.30.0", "certManagerVersion": "v1.21.3", "storageClass": "local-path", "storage": "50Gi"},
   "sqlImages": {
     "postgres": "postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000",
     "mysql": "mysql@sha256:0000000000000000000000000000000000000000000000000000000000000000"

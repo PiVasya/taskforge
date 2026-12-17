@@ -20,10 +20,10 @@ internal static partial class AssignmentApiEndpoints
             http.Response.Headers.CacheControl = "no-store";
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "sql-test", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
-            var root = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.SqlAssignmentSpecs.AsNoTracking().SingleOrDefaultAsync(x => x.AssignmentId == assignmentId, token), ct);
+            var root = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.SqlAssignmentSpecs.AsNoTracking().SingleOrDefaultAsync(x => x.AssignmentId == assignmentId, token), ct);
             if (root?.PublishedVersionId is null)
                 return Results.Conflict(new { code = "SQL_NOT_PUBLISHED", message = "SQL-задание ещё не опубликовано." });
-            var payload = await YsqlDisplayRead.ReadAsync(db, cfg, token => sql.ReadAsync(db, assignmentId, root.PublishedVersionId.Value, token), ct);
+            var payload = await LocalDatabaseRead.ReadAsync(db, cfg, token => sql.ReadAsync(db, assignmentId, root.PublishedVersionId.Value, token), ct);
             return payload.HasValue ? Results.Json(payload.Value, JsonOptions())
                 : Results.Conflict(new { code = "SQL_NOT_PUBLISHED" });
         });
@@ -34,7 +34,7 @@ internal static partial class AssignmentApiEndpoints
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "sql-test", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
             var solved = await IsSolvedForCurrentUserAsync(loaded.Assignment!, http, cfg, db, clients, ct);
-            return Results.Json(await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildSolveShellAsync(db, loaded.Assignment!, loaded.IncludeSensitive, solved, "/api/sql-assignments", token), ct, !loaded.IncludeSensitive), JsonOptions());
+            return Results.Json(await LocalDatabaseRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildSolveShellAsync(db, loaded.Assignment!, loaded.IncludeSensitive, solved, "/api/sql-assignments", token), ct, !loaded.IncludeSensitive), JsonOptions());
         });
 
         app.MapGet("/api/sql-assignments/{assignmentId:guid}/statement", async (
@@ -42,7 +42,7 @@ internal static partial class AssignmentApiEndpoints
         {
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "sql-test", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
-            return Results.Json(await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildStatementAsync(db, loaded.Assignment!, loaded.IncludeSensitive, token), ct, !loaded.IncludeSensitive), JsonOptions());
+            return Results.Json(await LocalDatabaseRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildStatementAsync(db, loaded.Assignment!, loaded.IncludeSensitive, token), ct, !loaded.IncludeSensitive), JsonOptions());
         });
 
         app.MapGet("/api/sql-assignments/{assignmentId:guid}/tests", async (
@@ -50,7 +50,7 @@ internal static partial class AssignmentApiEndpoints
         {
             var loaded = await RequireTypedAssignmentForRuntimeAsync(assignmentId, "sql-test", http, cfg, db, clients, ct);
             if (loaded.Error is not null) return loaded.Error;
-            return Results.Json(await YsqlDisplayRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildTestsAsync(db, loaded.Assignment!, loaded.IncludeSensitive, token), ct, !loaded.IncludeSensitive), JsonOptions());
+            return Results.Json(await LocalDatabaseRead.ReadAsync(db, cfg, token => AssignmentTypedReadService.BuildTestsAsync(db, loaded.Assignment!, loaded.IncludeSensitive, token), ct, !loaded.IncludeSensitive), JsonOptions());
         });
 
 

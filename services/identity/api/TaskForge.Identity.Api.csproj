@@ -29,7 +29,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../shared/Database/PersistentDatabasePool.cs" Link="Shared/Database/PersistentDatabasePool.cs" />
-    <Compile Include="../../shared/Database/YsqlDisplayRead.cs" Link="Shared/Database/YsqlDisplayRead.cs" />
+    <Compile Include="../../shared/Database/LocalDatabaseRead.cs" Link="Shared/Database/LocalDatabaseRead.cs" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="../../shared/Security/NodeSessionValidation.cs" Link="Shared/Security/NodeSessionValidation.cs" />

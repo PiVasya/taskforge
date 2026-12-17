@@ -92,8 +92,30 @@ def validate(raw):
             'storageNode requires a local database TServer for rating-worker')
     db = c['database']
     require(db.get('mode') in ('new', 'existing'), 'database.mode must be new or existing')
-    require(db['chartVersion'] == '2026.1.2', 'Use the reviewed Yugabyte chart 2026.1.2')
-    require(NAME.fullmatch(db['release']) and NAME.fullmatch(db['prefix']), 'Invalid Yugabyte release or prefix')
+    engine = db.get('engine')
+    require(engine in ('yugabyte', 'pgedge'), 'database.engine must be yugabyte or pgedge')
+    db['engine'] = engine
+    if engine == 'pgedge':
+        require(type(db.get('release')) is str and NAME.fullmatch(db['release']), 'Invalid pgEdge Helm release')
+        require(type(db.get('appName')) is str and NAME.fullmatch(db['appName']) and len(db['appName']) <= 26,
+                'database.appName must be a DNS name up to 26 characters')
+        require(db.get('chartVersion') == '1.2.0', 'Use the reviewed pgEdge chart 1.2.0')
+        require(db.get('cnpgChartVersion') == '0.30.0', 'Use the reviewed CloudNativePG chart 0.30.0')
+        require(db.get('certManagerVersion') == 'v1.21.3', 'Use the reviewed cert-manager v1.21.3')
+        require(NAME.fullmatch(db.get('storageClass', '')),
+                'Invalid PostgreSQL storageClass')
+        require(re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', db.get('storage', '')),
+                'Invalid PostgreSQL storage size')
+        require(sum(node['roles']['database'] for node in c['nodes']) == 3,
+                'pgEdge requires exactly three PostgreSQL primary nodes')
+    else:
+        require(db['chartVersion'] == '2026.1.2', 'Use the reviewed Yugabyte chart 2026.1.2')
+        require(NAME.fullmatch(db['release']) and NAME.fullmatch(db['prefix']), 'Invalid Yugabyte release or prefix')
+        for key in ('storageClass',):
+            require(isinstance(db[key], str) and NAME.fullmatch(db[key]), 'Invalid database '+key)
+        require(len(db['prefix']) <= 43, 'Yugabyte chart truncates longer prefixes')
+        for key in ('masterStorage', 'tserverStorage'):
+            require(isinstance(db[key], str) and re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', db[key]), 'Invalid database '+key)
     for runtime in ('postgres', 'mysql'):
         require(re.fullmatch(r'(?:docker.io/library/)?' + runtime + r'@sha256:[0-9a-f]{64}', c['sqlImages'][runtime]),
                 f'sqlImages.{runtime} must contain a registry digest')

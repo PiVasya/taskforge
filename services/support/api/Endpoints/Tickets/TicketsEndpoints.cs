@@ -197,7 +197,7 @@ internal static partial class SupportApiEndpoints
             var to = toUtc ?? DateTimeOffset.UtcNow;
             var from = fromUtc ?? to.AddDays(-days);
 
-            var (messages, tickets, adminMessages, userMessages, allByTicket, ticketIds) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            var (messages, tickets, adminMessages, userMessages, allByTicket, ticketIds) = await LocalDatabaseRead.ReadAsync(db, cfg, async token =>
             {
                 var messagesRow = await db.Messages.AsNoTracking()
                     .Where(x => x.CreatedAt >= from && x.CreatedAt <= to)

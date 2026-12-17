@@ -37,7 +37,7 @@ internal static partial class SolutionsApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "INVALID_HISTORY_FILTER" });
             var limit = System.Math.Clamp(take, 1, 200);
             var since = days is > 0 ? DateTimeOffset.UtcNow.AddDays(-days.Value) : DateTimeOffset.MinValue;
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token =>
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token =>
                 SolutionHistoryService.ReadAsync(db, uid.Value, tab, since, position, limit, token), ct);
             var more = rows.Count > limit;
             if (more) rows.RemoveAt(rows.Count - 1);

@@ -108,7 +108,7 @@ public sealed class SqlResultDeliveryTests
         {
             await started.Task.WaitAsync(stop.Token);
             // Same persisted row can be locked while HTTP is waiting. The
-            // sender holds only its coordination lease, not a YSQL transaction.
+            // sender holds only its coordination lease, not a PostgreSQL transaction.
             await using var db = fixture.Db();
             await using var tx = await db.Database.BeginTransactionAsync(stop.Token);
             await db.Database.ExecuteSqlRawAsync("SET LOCAL lock_timeout = '500ms'", stop.Token);

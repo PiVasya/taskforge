@@ -101,7 +101,12 @@ def active_hba():
 # Only database-catalog may transition an existing universe. Preserve the
 # original values byte-for-byte for installations without a profile marker.
 BASE_PROFILE = 'original'
-NATIVE_PROFILE = 'catalog-v1'
+LEGACY_PROFILE = 'catalog-v1'
+MEMORY_PROFILE = 'memory-4gi-v1'
+NATIVE_PROFILE = 'catalog-v2'
+PROFILES = (BASE_PROFILE, LEGACY_PROFILE, MEMORY_PROFILE, NATIVE_PROFILE)
+PRELOAD_PROFILES = (LEGACY_PROFILE, NATIVE_PROFILE)
+LARGE_PROFILES = (MEMORY_PROFILE, NATIVE_PROFILE)
 PRELOAD_FLAG = 'ysql_catalog_preload_additional_table_list'
 PRELOAD_CATALOGS = 'pg_amop,pg_operator,pg_proc,pg_cast,pg_aggregate'
 
@@ -130,8 +135,11 @@ def values(c, profile=BASE_PROFILE):
             'podAntiAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': [{
                 'labelSelector': {'matchLabels': {'app.kubernetes.io/name': 'yb-'+component, 'release': d['release']}},
                 'topologyKey': 'kubernetes.io/hostname'}]}}}
-    require(profile in (BASE_PROFILE, NATIVE_PROFILE), 'Unknown YSQL catalog profile')
-    if profile == NATIVE_PROFILE:
+    require(profile in PROFILES, 'Unknown YSQL catalog profile')
+    if profile in LARGE_PROFILES:
+        for field in ('requests', 'limits'):
+            result['resource']['tserver'][field]['memory'] = '4Gi'
+    if profile in PRELOAD_PROFILES:
         result['gflags']['tserver'][PRELOAD_FLAG] = PRELOAD_CATALOGS
     return result
 
@@ -177,7 +185,9 @@ def render(c, output):
     out = Path(output)
     out.mkdir(parents=True, exist_ok=True)
     for name, obj in (('helm-values.json', values(c)),
-                      ('helm-values-catalog-v1.json', values(c, NATIVE_PROFILE)),
+                      ('helm-values-catalog-v1.json', values(c, LEGACY_PROFILE)),
+                      ('helm-values-memory-4gi-v1.json', values(c, MEMORY_PROFILE)),
+                      ('helm-values-catalog-v2.json', values(c, NATIVE_PROFILE)),
                       ('resources.json', resources(c))):
         (out/name).write_text(json.dumps(obj, indent=2)+'\n')
     print('Rendered one RF3 release and one private YSQL endpoint; no cluster changes.')
@@ -272,6 +282,15 @@ def checked_profile(c, state, *, changing=False):
     return profile
 
 
+def require_tserver_memory(c, item, profile):
+    containers = [v for v in item['spec']['containers'] if v['name'] == 'yb-tserver']
+    require(len(containers) == 1, 'Expected one yb-tserver container')
+    actual = containers[0].get('resources', {})
+    expected = values(c, profile)['resource']['tserver']
+    require(all(actual.get(field, {}).get('memory') == expected[field]['memory']
+                for field in ('requests', 'limits')), 'Unexpected TServer memory: '+item['metadata']['name'])
+
+
 def catalog_flags(c, ordinal):
     raw = kubectl(c, '-n', c['dbNamespace'], 'exec', pod(c, 'tserver', ordinal), '-c', 'yb-tserver', '--',
                   'curl', '--fail', '--silent', '--show-error', '--max-time', '10',
@@ -285,7 +304,7 @@ def catalog_flags(c, ordinal):
 
 def verify_catalog_flags(c, ordinal, profile):
     flags = catalog_flags(c, ordinal)
-    require(flags[PRELOAD_FLAG] == (PRELOAD_CATALOGS if profile == NATIVE_PROFILE else '')
+    require(flags[PRELOAD_FLAG] == (PRELOAD_CATALOGS if profile in PRELOAD_PROFILES else '')
             and flags['ysql_enable_read_request_caching'] == 'true'
             and flags['ysql_minimal_catalog_caches_preload'] == 'false'
             and flags['ysql_catalog_preload_additional_tables'] == 'false',
@@ -337,6 +356,9 @@ def verify_cluster(c, *, initial=False, allow_restore=False, catalog_change=Fals
                 and {p.get('spec', {}).get('nodeName') for p in items} <= db_nodes(c)
                 and all(any(x.get('type') == 'Ready' and x.get('status') == 'True' for x in p.get('status', {}).get('conditions', [])) for p in items),
                 'Expected Ready '+component+' pods on distinct configured database hosts')
+        if component == 'tserver' and not catalog_change and profile in LARGE_PROFILES:
+            for item in items:
+                require_tserver_memory(c, item, profile)
     config = json.loads(admin(c, 'get_universe_config'))
     universe = config.get('universeUuid') or config.get('clusterUuid')
     require(isinstance(universe, str) and str(uuid.UUID(universe)) == universe, 'Invalid universe identity')
@@ -365,7 +387,7 @@ def verify_cluster(c, *, initial=False, allow_restore=False, catalog_change=Fals
             and {r[1] for r in servers} == expected_servers
             and len({r[0] for r in servers}) == len(servers), 'Unexpected tablet-server membership')
     require(sql(c, 'yugabyte', 'SELECT count(*) FROM yb_servers();') == str(len(db_nodes(c))), 'YSQL tablet-server count differs from configured database nodes')
-    if not catalog_change and profile == NATIVE_PROFILE:
+    if not catalog_change and (profile in PRELOAD_PROFILES or profile in LARGE_PROFILES):
         parallel(range(len(db_nodes(c))), lambda i: verify_catalog_flags(c, i, profile))
     return universe
 
@@ -699,19 +721,21 @@ def ensure(c, credential_file):
         require(not foreign, 'Refusing database bootstrap in a non-empty namespace; use a reviewed data migration')
         if not Path(credential_file).expanduser().exists(): init_credentials(credential_file)
         credentials = read_credentials(credential_file)
-        save_state(c, {'phase': 'installing', 'valuesHash': values_hash(c), 'chartVersion': c['database']['chartVersion']})
+        save_state(c, {'phase': 'installing', 'valuesHash': values_hash(c, MEMORY_PROFILE),
+                       'catalogProfile': MEMORY_PROFILE, 'chartVersion': c['database']['chartVersion']})
         state = get_state(c)
     else:
         credentials = read_credentials(credential_file)
         checked_profile(c, state)
     require(state['data'].get('phase') in ('installing', 'ready'), 'Unknown database installation state')
     if state['data']['phase'] == 'installing':
-        require(checked_profile(c, state) == BASE_PROFILE, 'Bootstrap requires original database values')
+        profile = checked_profile(c, state)
+        require(profile in (BASE_PROFILE, MEMORY_PROFILE), 'Bootstrap requires non-preload database values')
         require(c['database']['mode'] == 'new', 'Resume initial bootstrap with the same explicitly new configuration')
         helm = shutil.which('helm')
         require(helm is not None, 'Helm is required for initial database installation')
         with tempfile.TemporaryDirectory(prefix='taskforge-yb-values-') as tmp:
-            file = Path(tmp)/'values.json'; file.write_text(json.dumps(values(c)))
+            file = Path(tmp)/'values.json'; file.write_text(json.dumps(values(c, profile)))
             # No --atomic: failed bootstrap must never delete the PVCs. An
             # interrupted initial installation may be resumed with the same values.
             print('Installing the owned single-cluster RF3 database; waiting for Ready pods.', flush=True)

@@ -21,7 +21,7 @@ internal static partial class EducationApiEndpoints
     {
         var userId = TaskForgeRequestSecurity.UserId(http, cfg);
         if (!userId.HasValue) return null;
-        var snapshot = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+        var snapshot = await LocalDatabaseRead.ReadAsync(db, cfg, async token =>
         {
             var rows = await db.Courses.AsNoTracking()
                 .OrderBy(x => x.ParentCourseId.HasValue).ThenBy(x => x.ParentCourseId)

@@ -44,7 +44,7 @@ internal static partial class SolutionsApiEndpoints
 
     private static DateTimeOffset DbNow()
     {
-        // Npgsql/YSQL persist timestamptz with microsecond precision. Never
+        // Npgsql/PostgreSQL persist timestamptz with microsecond precision. Never
         // return a timestamp with extra .NET ticks that fails the next CAS.
         var time = DateTimeOffset.UtcNow;
         return new DateTimeOffset(time.Ticks - time.Ticks % 10, TimeSpan.Zero);
@@ -77,7 +77,7 @@ internal static partial class SolutionsApiEndpoints
             Guid userId, SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
             if (userId == Guid.Empty) return Results.BadRequest(new { code = "USER_ID_REQUIRED" });
-            return Results.Ok(await YsqlDisplayRead.ReadAsync(db, cfg, token => PublicTaskStatisticsService.LoadAsync(db, userId, token), ct));
+            return Results.Ok(await LocalDatabaseRead.ReadAsync(db, cfg, token => PublicTaskStatisticsService.LoadAsync(db, userId, token), ct));
         });
 
         app.MapPost("/api/internal/task-attempts/search", async (
@@ -87,7 +87,7 @@ internal static partial class SolutionsApiEndpoints
                 filter.Skip < 0 || filter.Take is < 1 or > 2000)
                 return Results.BadRequest(new { code = "ATTEMPT_SEARCH_INVALID" });
             var q = InteractiveQuery(db, filter);
-            var result = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            var result = await LocalDatabaseRead.ReadAsync(db, cfg, async token =>
             {
                 var total = await q.LongCountAsync(token);
                 var ordered = filter.NewestFirst ? q.OrderByDescending(x => x.SubmittedAt ?? x.UpdatedAt).ThenByDescending(x => x.Id)

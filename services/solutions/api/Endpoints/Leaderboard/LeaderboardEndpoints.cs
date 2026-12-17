@@ -52,7 +52,7 @@ internal static partial class SolutionsApiEndpoints
 
             var courseScopeIds = await LoadCourseTreeIdsAsync(courseId, cfg, httpFactory, ct);
 
-            if (!await YsqlDisplayRead.ReadAsync(db, cfg, token => LeaderboardReadModelService.IsReadyAsync(db, token), ct))
+            if (!await LocalDatabaseRead.ReadAsync(db, cfg, token => LeaderboardReadModelService.IsReadyAsync(db, token), ct))
             {
                 return Microsoft.AspNetCore.Http.Results.Json(new
                 {
@@ -71,7 +71,7 @@ internal static partial class SolutionsApiEndpoints
                 if (!quotaResult.consumed) return QuotaExceeded(quotaResult.quota);
             }
 
-            var aggregated = await YsqlDisplayRead.ReadAsync(db, cfg, token =>
+            var aggregated = await LocalDatabaseRead.ReadAsync(db, cfg, token =>
                 LeaderboardReadModelService.LoadAsync(db, courseId, days, groupUserIds, courseScopeIds, token), ct);
             if (aggregated.Count == 0)
             {
@@ -95,7 +95,7 @@ internal static partial class SolutionsApiEndpoints
             var total = filtered.Count;
 
             var pageRows = filtered.Skip(offset).Take(size).ToList();
-            var badges = await YsqlDisplayRead.ReadAsync(db, cfg, token =>
+            var badges = await LocalDatabaseRead.ReadAsync(db, cfg, token =>
                 LoadBadgeMapAsync(db, pageRows.Select(x => x.Row.UserId), token), ct);
             var visible = pageRows
                 .Select((x, i) => new
@@ -132,7 +132,7 @@ internal static partial class SolutionsApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(visible);
         });
 
-        app.MapGet("/api/admin/leaderboard", async (SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) => Microsoft.AspNetCore.Http.Results.Ok(await YsqlDisplayRead.ReadAsync(db, cfg, token => db.UserRatings.AsNoTracking().OrderByDescending(x => x.TotalScore).ToListAsync(token), ct)));
+        app.MapGet("/api/admin/leaderboard", async (SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) => Microsoft.AspNetCore.Http.Results.Ok(await LocalDatabaseRead.ReadAsync(db, cfg, token => db.UserRatings.AsNoTracking().OrderByDescending(x => x.TotalScore).ToListAsync(token), ct)));
 
         return app;
     }

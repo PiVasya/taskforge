@@ -23,7 +23,7 @@
     <Compile Include="../../shared/Diagnostics/TaskForgeLatency.cs" Link="Shared/Diagnostics/TaskForgeLatency.cs" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="../../shared/Database/YsqlDisplayRead.cs" Link="Shared/Database/YsqlDisplayRead.cs" />
+    <Compile Include="../../shared/Database/LocalDatabaseRead.cs" Link="Shared/Database/LocalDatabaseRead.cs" />
     <Compile Include="../../shared/Database/PersistentDatabasePool.cs" Link="Shared/Database/PersistentDatabasePool.cs" />
   </ItemGroup>
   <ItemGroup>

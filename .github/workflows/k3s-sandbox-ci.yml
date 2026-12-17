@@ -362,8 +362,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  yugabyte-migrations:
-    name: 03 | YugabyteDB - schema & persistence
+  pgedge-migrations:
+    name: 03 | pgEdge - schema & persistence
     needs: k3s-manifests
     if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
     runs-on: ubuntu-24.04
@@ -371,7 +371,7 @@ jobs:
     env:
       ASPNETCORE_ENVIRONMENT: Development
       Cluster__MultiNode: 'true'
-      Database__RequireYugabyte: 'true'
+      Database__RequirePgEdge: 'true'
       Database__MigrationJobOnly: 'true'
       Database__MigrateOnStartup: 'true'
       Database__EnsureCreated: 'false'
@@ -383,63 +383,70 @@ jobs:
       InternalApi__Key: 'k3s-sandbox-ci-internal-key-do-not-deploy'
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
-      # Real EF model inspection, not a source-grep approximation. A PR with
-      # missing Tasks/Solutions migrations must never publish K3s images.
-      - name: Reject pending schema changes before touching YugabyteDB
+      - name: Verify the three-primary pgEdge render contract
+        run: python3 scripts/ci/test-pgedge-render.py
+      - name: Reject pending schema changes before touching pgEdge
         shell: bash
         run: python3 scripts/ci/check-ef-migrations.py --targets all
-      - name: Initialize disposable YugabyteDB and validate YSQL connectivity
+      - name: Verify bidirectional replication across three pgEdge primaries
         shell: bash
-        run: bash scripts/ci/yugabyte-smoke.sh start
+        run: bash scripts/ci/pgedge-mesh-smoke.sh
+      - name: Start disposable pgEdge PostgreSQL 18 with Spock
+        shell: bash
+        run: bash scripts/ci/pgedge-smoke.sh start
       - name: Initialize isolated service databases
         shell: bash
-        run: bash scripts/ci/yugabyte-smoke.sh create
-      - name: Apply EF Core migrations (all eleven service databases)
+        run: bash scripts/ci/pgedge-smoke.sh create
+      - name: Apply EF Core migrations to all eleven service databases
         shell: bash
-        run: bash scripts/ci/yugabyte-smoke.sh migrate
-      - name: Validate schema and read/write operations
+        run: bash scripts/ci/pgedge-smoke.sh migrate
+      - name: Validate PostgreSQL schemas and write/read operations
         shell: bash
-        run: bash scripts/ci/yugabyte-smoke.sh verify
-      - name: Verify YSQL locking and submission admission queries
+        run: bash scripts/ci/pgedge-smoke.sh verify
+      - name: Verify PostgreSQL locking and submission admission queries
         shell: bash
         run: |
-          run_ysql_gate() {
+          run_postgres_gate() {
             local service="$1" project="$2" report
-            export TASKFORGE_TEST_POSTGRES="Host=127.0.0.1;Port=15433;Database=taskforge_k3s_$service;Username=yugabyte;SSL Mode=Disable;Pooling=false"
-            report="${{ runner.temp }}/ysql-tests/$service/ysql.trx"
+            export TASKFORGE_TEST_POSTGRES="Host=127.0.0.1;Port=15432;Database=taskforge_k3s_$service;Username=postgres;Password=taskforge-pgedge-ci-only;SSL Mode=Disable;Pooling=false"
+            report="artifacts/ci/postgres-tests/$service/postgres.trx"
+            mkdir -p "$(dirname "$report")"
             rm -f -- "$report"
             dotnet test "$project" -c Release --filter 'Category=Ysql' \
-              --logger 'trx;LogFileName=ysql.trx' --results-directory "${{ runner.temp }}/ysql-tests/$service"
+              --logger 'trx;LogFileName=postgres.trx' --results-directory "$(dirname "$report")"
             python3 scripts/tests/require-executed-tests.py "$report"
           }
-          run_ysql_gate ai services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj
-          run_ysql_gate education services/education/api/tests/TaskForge.Education.Api.Tests/TaskForge.Education.Api.Tests.csproj
-          run_ysql_gate tasks services/tasks/assignment-api/tests/TaskForge.Tasks.Api.Tests/TaskForge.Tasks.Api.Tests.csproj
-          run_ysql_gate solutions services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
-      - name: Capture database diagnostics on failure
+          run_postgres_gate ai services/ai/api/tests/TaskForge.Ai.Api.Tests/TaskForge.Ai.Api.Tests.csproj
+          run_postgres_gate education services/education/api/tests/TaskForge.Education.Api.Tests/TaskForge.Education.Api.Tests.csproj
+          run_postgres_gate tasks services/tasks/assignment-api/tests/TaskForge.Tasks.Api.Tests/TaskForge.Tasks.Api.Tests.csproj
+          run_postgres_gate solutions services/solutions/api/tests/TaskForge.Solutions.Api.Tests/TaskForge.Solutions.Api.Tests.csproj
+      - name: Capture pgEdge diagnostics on failure
         if: failure()
         shell: bash
-        run: bash scripts/ci/yugabyte-smoke.sh diagnose
-      - name: Upload YugabyteDB diagnostics
+        run: bash scripts/ci/pgedge-smoke.sh diagnose
+      - name: Upload pgEdge diagnostics
         if: failure()
         uses: actions/upload-artifact@v6
         with:
-          name: taskforge-ysql-diagnostics
-          path: ${{ runner.temp }}/taskforge-ysql-diagnostics/
+          name: taskforge-pgedge-diagnostics
+          path: artifacts/ci/pgedge-diagnostics/
           if-no-files-found: warn
           retention-days: 14
-      - name: Destroy disposable database
+      - name: Destroy disposable pgEdge database
         if: always()
         shell: bash
-        run: bash scripts/ci/yugabyte-smoke.sh cleanup
+        run: bash scripts/ci/pgedge-smoke.sh cleanup
 
   publish-lab-images:
     name: 04 | GHCR release - ${{ matrix.name }}
-    needs: [changes, k3s-manifests, dotnet-build, stateful-api-tests, frontend, runtime-tests, yugabyte-migrations]
-    if: always() && needs.changes.result == 'success' && needs.k3s-manifests.result == 'success' && (needs.dotnet-build.result == 'success' || needs.dotnet-build.result == 'skipped') && needs.stateful-api-tests.result == 'success' && needs.frontend.result == 'success' && (needs.runtime-tests.result == 'success' || needs.runtime-tests.result == 'skipped') && needs.yugabyte-migrations.result == 'success' && needs.changes.outputs.count != '0' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
+    needs: [changes, k3s-manifests, dotnet-build, stateful-api-tests, frontend, runtime-tests, pgedge-migrations]
+    if: always() && needs.changes.result == 'success' && needs.k3s-manifests.result == 'success' && (needs.dotnet-build.result == 'success' || needs.dotnet-build.result == 'skipped') && needs.stateful-api-tests.result == 'success' && needs.frontend.result == 'success' && (needs.runtime-tests.result == 'success' || needs.runtime-tests.result == 'skipped') && needs.pgedge-migrations.result == 'success' && needs.changes.outputs.count != '0' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -483,7 +490,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=Isolated local K3s/YugabyteDB sandbox (NOT production)
+            org.opencontainers.image.description=Isolated local K3s/pgEdge PostgreSQL sandbox (NOT production)
       - name: Record published artifact
         if: success()
         run: |

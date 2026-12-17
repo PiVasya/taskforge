@@ -23,7 +23,7 @@ internal static partial class AssignmentApiEndpoints
         IHttpClientFactory clients,
         CancellationToken ct)
     {
-        var assignment = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == assignmentId, token), ct);
+        var assignment = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking().FirstOrDefaultAsync(x => x.Id == assignmentId, token), ct);
         if (assignment is null)
             return new(null, false, Results.NotFound(new { message = "Задание не найдено.", code = "ASSIGNMENT_NOT_FOUND" }));
 
@@ -36,7 +36,7 @@ internal static partial class AssignmentApiEndpoints
         var access = await AssignmentSubmissionAccessService.LoadAsync(assignment, userId.Value, db, clients, cfg, ct, forRead: true);
         var includeSensitive = access.CanEdit;
         if (!includeSensitive && (!access.CanView || (assignment.Type == "sql-test"
-                && !await YsqlDisplayRead.ReadAsync(db, cfg, token => db.SqlAssignmentSpecs.AsNoTracking()
+                && !await LocalDatabaseRead.ReadAsync(db, cfg, token => db.SqlAssignmentSpecs.AsNoTracking()
                     .AnyAsync(x => x.AssignmentId == assignment.Id && x.PublishedVersionId != null, token), ct))))
             return new(null, false, Results.NotFound(new { message = "Задание не найдено.", code = "ASSIGNMENT_NOT_FOUND" }));
 

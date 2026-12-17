@@ -2,9 +2,18 @@
 
 Целевая схема: **один Kubernetes API, один scheduler, один kubeconfig и общий
 набор Nodes**. Все машины входят в один кластер через существующий WireGuard.
-YugabyteDB также находится внутри этого кластера, в отдельном namespace.
+Целевая БД — pgEdge: три отдельных PostgreSQL primary, закреплённых за тремя
+full-API нодами, с двунаправленной репликацией Spock. Каждый API и migration Job
+подключается к primary своей физической ноды.
 Идентификаторы `pc/site-b/site-c` и переключение трёх kubeconfig сохраняются
 только у инструмента экспорта уже работающей старой RF3.
+
+**Статус переноса:** код менеджера pgEdge создаёт только новый пустой набор БД.
+Перенос содержимого из YugabyteDB и совместимые backup/restore/maintenance
+операции ещё не реализованы. Раздел ниже «Переход существующих pc / 91 / 176»
+описывает старый YB-план и не является инструкцией для pgEdge. Не запускайте
+его команды против целевой PostgreSQL-схемы. Актуальное состояние исходников:
+[devops/cluster/README.md](../../devops/cluster/README.md#целевая-база-pgedge).
 
 ## Обычное управление
 
@@ -40,7 +49,7 @@ VPN-адреса, идентификатор и UID кластера; сохра
 | 11 API, front, gateway | По экземпляру всего набора на каждой `fullApi` ноде через DaemonSets |
 | Исполнители кода, анализаторы, execution-worker, sql-worker | Отдельные Deployments на каждой выбранной `compute` ноде; общие Services, headless pools и очереди |
 | Node Agent | Один на физическую ноду, свой ServiceAccount и права изменения только её вычислительных Deployments |
-| YugabyteDB | 3 masters и tservers на DB-нодах, одна RF3 universe, клиентский YSQL Service с `internalTrafficPolicy: Local` |
+| pgEdge PostgreSQL | 3 CloudNativePG-кластера с одним primary на DB-ноде; 11 сервисных баз и полный Spock mesh |
 | Общий Redis, RabbitMQ, SeaweedFS | По одному persistent экземпляру на `storageNode` |
 | Tasks/top energy Redis | Независимый ephemeral Redis на каждой full-API ноде; строго локальный Service и отдельный Secret |
 | rating-worker | Один экземпляр: существующая семантика обработки потока сохранена |
@@ -55,8 +64,8 @@ VPN-адреса, идентификатор и UID кластера; сохра
 Новая compute-only машина добавляется в тот же inventory, затем подключается
 `tf bootstrap --node ИМЯ` и участвует в следующем `tf up`. У неё `fullApi=false`,
 `compute=true`; отдельный API-кластер, новые очереди и копия конфигурации БД не
-создаются. Добавление именно DB-ноды меняет конфигурацию Yugabyte и требует
-отдельного обслуживания БД: обычный app-up намеренно не расширяет её молча.
+создаются. Для pgEdge число DB-нод фиксировано на трёх; изменение инвентаря
+требует отдельного рассмотрения топологии и репликационных связей.
 
 Админская панель теперь читает namespace из ответа Observability и показывает
 DaemonSet наряду с Deployment/StatefulSet. Статистика агента относится к Pod

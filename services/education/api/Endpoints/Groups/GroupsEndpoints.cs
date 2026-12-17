@@ -103,9 +103,9 @@ internal static partial class EducationApiEndpoints
                 query = query.Where(x => access.GroupIds.Contains(x.Id)).OrderBy(x => x.Name);
             }
 
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => query.ToListAsync(token), ct);
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => query.ToListAsync(token), ct);
             var owners = access.RoleRank >= 800
-                ? await YsqlDisplayRead.ReadAsync(db, cfg, token => LoadGroupOwnerIdsAsync(rows.Select(x => x.Id), db, token), ct)
+                ? await LocalDatabaseRead.ReadAsync(db, cfg, token => LoadGroupOwnerIdsAsync(rows.Select(x => x.Id), db, token), ct)
                 : new Dictionary<Guid, Guid[]>();
             return Microsoft.AspNetCore.Http.Results.Ok(rows
                 .Select(x => ToGroupDto(x, ownerUserIds: owners.GetValueOrDefault(x.Id, Array.Empty<Guid>())))

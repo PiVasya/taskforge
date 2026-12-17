@@ -67,7 +67,7 @@ internal static class AssignmentSubmissionAccessService
         if (!basic.CanView || !RequiresProgression(context))
             return forRead ? basic with { CanEdit = false } : basic;
         var accessible = AccessibleCourseIds(context, userId);
-        var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
+        var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Assignments.AsNoTracking()
             .Where(x => accessible.Contains(x.CourseId) && x.IsVisible
                 && (x.Type != SqlTaskTypes.SqlTest
                     || db.SqlAssignmentSpecs.Any(spec => spec.AssignmentId == x.Id && spec.PublishedVersionId != null)))

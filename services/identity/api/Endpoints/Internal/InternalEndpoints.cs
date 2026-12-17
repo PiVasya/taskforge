@@ -74,7 +74,7 @@ internal static partial class IdentityApiEndpoints
 
             // One statement, including rank definitions. No password/profile columns.
             // Display snapshots are never authoritative for granting roles or exposing checks.
-            var snapshot = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Users.AsNoTracking()
+            var snapshot = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Users.AsNoTracking()
                 .Where(x => ids.Contains(x.Id))
                 .Select(x => new { Kind = 0, UserId = x.Id, Code = x.Role, Rank = (int?)null })
                 .Concat(db.UserFeatureRoles.AsNoTracking().Where(x => ids.Contains(x.UserId))

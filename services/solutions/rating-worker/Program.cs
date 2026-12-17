@@ -10,16 +10,15 @@ builder.Services.AddHttpClient();
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
 builder.Services.AddHostedService<Worker>();
 var host = builder.Build();
-// Refuse old PostgreSQL in the K3s rating worker before starting background jobs.
-if (builder.Configuration.GetValue("Database:RequireYugabyte", false))
+// Ensure the worker connects to PostgreSQL with Spock before starting jobs.
+if (builder.Configuration.GetValue("Database:RequirePgEdge", false))
 {
-    await using var ysqlConnection = host.Services.GetRequiredService<NpgsqlDataSource>().CreateConnection();
-    await ysqlConnection.OpenAsync();
-    await using var ysqlCheck = ysqlConnection.CreateCommand();
-    ysqlCheck.CommandText = "SELECT version()";
-    var ysqlVersion = (await ysqlCheck.ExecuteScalarAsync())?.ToString();
-    if (ysqlVersion is null || !ysqlVersion.Contains("-YB-", global::System.StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("K3s rating worker requires YugabyteDB YSQL.");
+    await using var databaseConnection = host.Services.GetRequiredService<NpgsqlDataSource>().CreateConnection();
+    await databaseConnection.OpenAsync();
+    await using var databaseCheck = databaseConnection.CreateCommand();
+    databaseCheck.CommandText = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'spock')";
+    if (await databaseCheck.ExecuteScalarAsync() is not true)
+        throw new InvalidOperationException("TaskForge requires PostgreSQL with the pgEdge Spock extension.");
 }
 await PersistentDatabasePool.WarmAsync(host.Services.GetRequiredService<NpgsqlDataSource>(), builder.Configuration, 1);
 host.Run();

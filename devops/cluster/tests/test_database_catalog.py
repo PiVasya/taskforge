@@ -12,21 +12,22 @@ from test_deploy import HERE, tf
 import database_catalog as dc
 
 db = dc.db
-OLD, NEW = dc.ORIGINAL, dc.NATIVE
+OLD, NEW, MEM = dc.ORIGINAL, dc.NATIVE, dc.MEMORY
 CFG = HERE/'cluster.example.json'
 
 
 def chart(c, mode, part, storage='50Gi'):
     prefix = c['database']['prefix']
-    lines = '--ysql_enable_auth=true\n'
-    if mode == NEW:
+    lines = '--ysql_enable_auth=true\n--memory_limit_hard_bytes=' + str((4 if mode in db.LARGE_PROFILES else 2) * dc.GIB) + '\n'
+    if mode in db.PRELOAD_PROFILES:
         lines += '--'+db.PRELOAD_FLAG+'='+db.PRELOAD_CATALOGS+'\n'
     docs = [
         {'kind': 'Secret', 'metadata': {'name': prefix+'-tserver-gflags'},
          'stringData': {'server.conf.template': lines}},
         {'kind': 'StatefulSet', 'metadata': {'name': prefix+'-yb-tserver'},
          'spec': {'updateStrategy': {'type': 'RollingUpdate', 'rollingUpdate': {'partition': part}},
-                  'template': {'metadata': {'annotations': {'checksum/gflags': ('b' if mode == NEW else 'a')*64}}},
+                  'template': {'metadata': {'annotations': {'checksum/gflags': ('b' if mode in db.PRELOAD_PROFILES else 'a')*64}},
+                               'spec': {'containers': [{'name': 'yb-tserver', 'resources': db.values(c, mode)['resource']['tserver']}]} },
                   'storage': storage}}]
     return '\n---\n'.join(map(json.dumps, docs))
 
@@ -59,7 +60,8 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn('--install', args)
         self.assertNotIn('--force', args)
         body = json.loads(data)
-        mode = NEW if db.PRELOAD_FLAG in body['gflags']['tserver'] else OLD
+        mode = next(profile for profile in db.PROFILES
+                    if body == dc.step_values(self.c, profile, body.get('partition', {}).get('tserver',0)))
         part = body.get('partition', {}).get('tserver', 0)
         self.assertEqual(body, dc.step_values(self.c, mode, part))
         self.assertIn('catalogChange', self.state['data'])
@@ -77,18 +79,22 @@ class CatalogTests(unittest.TestCase):
 
     def probe(self, c, i, node):
         self.assertEqual(node, 'node'+str(i))
-        if self.profiles[i] == OLD or self.slow:
+        if self.profiles[i] not in db.PRELOAD_PROFILES or self.slow:
             return dict(catalog_reads=203, query_ms=7000, session_ms=7500)
         return dict(catalog_reads=8, query_ms=140, session_ms=710)
 
     def run_action(self, action):
-        with patch.object(dc.shutil, 'which', return_value='helm'), patch.multiple(db, get_state=lambda c: copy.deepcopy(self.state), save_state=self.save,
+        from unittest.mock import Mock
+        from contextlib import nullcontext
+        wait = nullcontext() if isinstance(dc.wait_recovery, Mock) else patch.object(dc, 'wait_recovery')
+        with wait, patch.object(dc.shutil, 'which', return_value='helm'), patch.multiple(db, get_state=lambda c: copy.deepcopy(self.state), save_state=self.save,
                             verify_catalog_flags=lambda c, i, p: self.assertEqual(p, self.profiles[i]),
                             read_credentials=lambda path: {}, verify_auth=lambda *args: None,
                             follower_wait_policy=lambda c: None), \
              patch.multiple(dc, healthy=self.fake_health, inventory=self.fake_health, helm=self.upgrade,
                             installed=lambda c: self.current, sample=self.probe,
-                            prepare=lambda c, d, src, dest, ts: ('chart.tgz', dest)), \
+                            prepare=lambda c, d, src, dest, ts: ('chart.tgz', dest),
+                            capacity_check=lambda *args, **kw: None, session_canary=lambda *args: None, check_memory_profiles=lambda *args: None), \
              patch.multiple(dc.maintenance, read=lambda *args: (None, self.record), assert_fenced=lambda *args: None):
             dc.operate(CFG, object(), action)
 
@@ -103,12 +109,15 @@ class CatalogTests(unittest.TestCase):
         with patch.object(dc, 'wait_recovery') as wait:
             self.run_action('rollback')
             wait.assert_called_once()
-        self.assertEqual(self.profiles, [OLD]*3)
+        self.assertEqual(self.profiles, [MEM]*3)
 
     def test_hash_and_flags(self):
         new = db.values(self.c, NEW)
         self.assertEqual(new['gflags']['tserver'].pop(db.PRELOAD_FLAG), db.PRELOAD_CATALOGS)
-        self.assertEqual(new, db.values(self.c))
+        self.assertEqual(new, db.values(self.c, MEM))
+        self.assertEqual(new['resource']['tserver']['limits']['memory'], '4Gi')
+        self.assertEqual(db.values(self.c, OLD)['resource']['tserver']['limits']['memory'], '2Gi')
+        self.assertEqual(db.values(self.c, db.LEGACY_PROFILE)['resource']['tserver']['limits']['memory'], '2Gi')
         self.assertEqual(db.checked_profile(self.c, self.state), OLD)
         self.state['data']['catalogProfile'] = NEW
         with self.assertRaises(ValueError):
@@ -128,8 +137,8 @@ class CatalogTests(unittest.TestCase):
         self.run_action('apply')
         self.assertEqual(db.checked_profile(self.c, self.state), NEW)
         self.run_action('rollback')
-        self.assertEqual(db.checked_profile(self.c, self.state), OLD)
-        self.assertEqual(self.events, [(mode, i) for mode in (NEW, OLD) for i in (2, 1, 0)])
+        self.assertEqual(db.checked_profile(self.c, self.state), MEM)
+        self.assertEqual(self.events, [(mode, i) for mode in (NEW, MEM) for i in (2, 1, 0)])
         self.assertEqual(self.state['data']['other'], 'preserve')
 
     def test_failed_canary_blocks_startup_then_reverts(self):
@@ -140,8 +149,8 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'transition'):
             db.checked_profile(self.c, self.state)
         self.run_action('rollback')
-        self.assertEqual(db.checked_profile(self.c, self.state), OLD)
-        self.assertEqual(self.profiles, [OLD]*3)
+        self.assertEqual(db.checked_profile(self.c, self.state), MEM)
+        self.assertEqual(self.profiles, [MEM]*3)
 
     def test_resume_rechecks_last_replacement_and_same_fence(self):
         self.crash = 1
@@ -169,6 +178,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_manifest_guard_and_storage_drift(self):
         mode = '50Gi'
+        corrupt_memory = False
         def fake(c, cmd, *args, data=None):
             if cmd == 'pull':
                 (Path(args[-1])/'yugabyte-2026.1.2.tgz').touch()
@@ -176,7 +186,8 @@ class CatalogTests(unittest.TestCase):
                 return chart(c, OLD, 0)
             else:
                 self.assertEqual(cmd, 'template')
-                return chart(c, NEW, json.loads(data).get('partition', {}).get('tserver', 0), mode)
+                result = chart(c, NEW, json.loads(data).get('partition', {}).get('tserver', 0), mode)
+                return result.replace(str(4*dc.GIB), str(3*dc.GIB), 1) if corrupt_memory else result
         # Keep the repository test suite stdlib-only. The operator uses PyYAML
         # on real manifests. These fixtures are JSON documents (a YAML subset).
         decoder = SimpleNamespace(safe_load_all=lambda s: map(json.loads, s.split('\n---\n')), YAMLError=ValueError)
@@ -184,9 +195,74 @@ class CatalogTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(dc.shutil, 'which', return_value='helm'), \
              patch.object(dc, 'helm', fake), patch.dict(sys.modules, {'yaml': decoder}):
             self.assertEqual(dc.prepare(self.c, tmp, (OLD, 0), NEW, ts)[1], 'b'*64)
+            corrupt_memory = True
+            with self.assertRaisesRegex(ValueError, 'memory limit ratio'):
+                dc.prepare(self.c, tmp, (OLD, 0), NEW, ts)
+            corrupt_memory = False
             mode = '100Gi'
             with self.assertRaisesRegex(ValueError, 'Unexpected manifest'):
                 dc.prepare(self.c, tmp, (OLD, 0), NEW, ts)
+
+    def test_memory_flag_must_be_present_valid_and_match_budget(self):
+        decoder = SimpleNamespace(safe_load_all=lambda s: map(json.loads, s.split('\n---\n')), YAMLError=ValueError)
+        with patch.dict(sys.modules, {'yaml': decoder}):
+            a = chart(self.c, OLD, 0)
+            b = chart(self.c, NEW, 2)
+            old, _, old_mem, old_limit = dc.manifest(self.c, a, OLD, 0)
+            new, _, new_mem, new_limit = dc.manifest(self.c, b, NEW, 2)
+            self.assertEqual(old, new)
+            self.assertEqual((old_mem, old_limit), (2*dc.GIB, 2*dc.GIB))
+            self.assertEqual((new_mem, new_limit), (4*dc.GIB, 4*dc.GIB))
+            for invalid in ('0', str(5*dc.GIB), 'not-a-number'):
+                broken = b.replace(str(4*dc.GIB), invalid, 1)
+                with self.assertRaises(ValueError):
+                    dc.manifest(self.c, broken, NEW, 2)
+            with self.assertRaises(ValueError):
+                dc.manifest(self.c, b.replace('--memory_limit_hard_bytes=', '--other='), NEW, 2)
+
+    def test_memory_reserve_and_limit_guards(self):
+        node = 'node2'
+        def stats(available, usage):
+            return json.dumps({'node': {'memory': {'availableBytes': available*dc.GIB}},
+                               'pods': [{'podRef': {'namespace': self.c['dbNamespace'],
+                                                    'name': db.pod(self.c,'tserver',2)},
+                                         'containers': [{'name':'yb-tserver','memory':
+                                             {'usageBytes': usage*dc.GIB,'workingSetBytes':dc.GIB}}]}]})
+        kube = SimpleNamespace(run=lambda *args, **kw: stats(7, 2))
+        dc.memory_sample(self.c, kube, 2, node, minimum=5*dc.GIB)
+        kube.run = lambda *args, **kw: stats(4, 2)
+        with self.assertRaisesRegex(ValueError, 'reserve'):
+            dc.memory_sample(self.c, kube, 2, node, minimum=5*dc.GIB)
+        kube.run = lambda *args, **kw: stats(5, 4)
+        with self.assertRaisesRegex(ValueError, '85%'):
+            dc.memory_sample(self.c, kube, 2, node, active=True)
+
+    def test_canary_opens_independent_role_connections_concurrently(self):
+        import threading
+        self.c['minecraftEnabled'] = False
+        count = len(db.SERVICES)-1
+        barrier = threading.Barrier(count, timeout=3)
+        seen = []
+        creds = {service: {'password':'fixture'} for service in db.SERVICES}
+        def sql(c, database, query, **kw):
+            self.assertEqual(kw['ordinal'], 2)
+            self.assertEqual(database, db.db_name(kw['service']))
+            seen.append(kw['service'])
+            barrier.wait()
+            return 'test-YB-version'
+        with patch.object(db, 'sql', side_effect=sql), \
+             patch.object(dc, 'memory_sample', return_value=2*dc.GIB), \
+             patch.object(dc, 'inventory', return_value=(None,self.pods)):
+            dc.session_canary(self.c, object(), 2, self.pods, creds)
+        self.assertCountEqual(seen, [s for s in db.SERVICES if s!='minecraft'])
+
+    def test_memory_pin_checks_actual_container_limit(self):
+        item = {'metadata':{'name':'fixture'},'spec':{'containers':[{'name':'yb-tserver',
+                    'resources':db.values(self.c, NEW)['resource']['tserver']}]}}
+        db.require_tserver_memory(self.c, item, NEW)
+        item['spec']['containers'][0]['resources']['limits']['memory']='2Gi'
+        with self.assertRaisesRegex(ValueError,'Unexpected TServer memory'):
+            db.require_tserver_memory(self.c, item, NEW)
 
     def test_incomplete_replication_blocks_progress(self):
         rows = 'uuid address state role\nid '+db.pod(self.c, 'master', 1)+'.svc:7100 ALIVE LEADER'

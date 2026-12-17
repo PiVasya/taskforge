@@ -77,7 +77,7 @@ internal static partial class ObservabilityApiEndpoints
 
             if (userId.HasValue) dbQuery = dbQuery.Where(x => x.UserId == userId);
 
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => dbQuery.OrderByDescending(x => x.CreatedAt).ToListAsync(token), ct);
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => dbQuery.OrderByDescending(x => x.CreatedAt).ToListAsync(token), ct);
             var users = await LoadUserSummariesAsync(rows.Select(x => x.UserId).Where(x => x.HasValue).Select(x => x!.Value), cfg, httpFactory, ct);
 
             var items = rows.Select(x => ToActivityItem(x, x.UserId.HasValue ? users.GetValueOrDefault(x.UserId.Value) : null)).ToList();

@@ -24,7 +24,7 @@ internal static partial class NotificationsApiEndpoints
             var query = db.Notifications.AsNoTracking().Where(x => x.UserId == effectiveUserId);
             if (unreadOnly) query = query.Where(x => !x.IsRead);
 
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => query
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => query
                 .OrderByDescending(x => x.CreatedAt)
                 .Take(System.Math.Clamp(take, 1, 500))
                 .ToListAsync(token), http.RequestAborted, effectiveUserId == currentUserId.Value);

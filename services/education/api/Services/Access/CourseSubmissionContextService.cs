@@ -22,7 +22,7 @@ internal static class CourseSubmissionContextService
     {
         if (courseId == Guid.Empty || userId == Guid.Empty) return null;
 
-        var snapshot = await YsqlDisplayRead.ReadAsync<(List<Course> Courses, CourseMap? Map, Guid[] Groups)?>(db, cfg, async token =>
+        var snapshot = await LocalDatabaseRead.ReadAsync<(List<Course> Courses, CourseMap? Map, Guid[] Groups)?>(db, cfg, async token =>
         {
             // A graphless course only needs its ancestors for fresh visibility.
             // UNION bounds malformed cycles. A graph may contain prerequisites in

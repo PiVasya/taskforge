@@ -27,8 +27,9 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 DEFAULT = Path.home() / '.config/taskforge-cluster/cluster.json'
 GENERATOR = ROOT / 'tools/k3s/cluster/generate.mjs'
-DATABASE = ROOT / 'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py'
-sys.path.insert(0, str(DATABASE.parent.parent))
+YUGABYTE_DATABASE = ROOT / 'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py'
+PGEDGE_DATABASE = ROOT / 'infrastructure/k8s/pgedge/cluster/manage.py'
+sys.path.insert(0, str(YUGABYTE_DATABASE.parent.parent))
 from schema_transition import CONTRACTS, CATALOG, catalog, validate_contract_source
 from ysql_security import SERVICES
 from deploy_progress import parallel, start_ns, step
@@ -36,6 +37,14 @@ from rollout_watch import RolloutWatch
 import maintenance
 import storage
 STAGES = ('01-infra.json.yaml', '02-migrations.json.yaml', '03-apis.json.yaml', '04-web.json.yaml')
+
+
+def database_manager(c):
+    return PGEDGE_DATABASE if c['database']['engine'] == 'pgedge' else YUGABYTE_DATABASE
+
+
+def database_state_name(c):
+    return 'taskforge-pgedge-state' if c['database']['engine'] == 'pgedge' else 'taskforge-yugabyte-state'
 
 
 def private_file(path):
@@ -520,7 +529,7 @@ def render_application(c, images_path, out, kube=None):
 @step('Render and validate')
 def render(c, images_path, out, kube=None):
     config = render_application(c, images_path, out, kube)
-    subprocess.run([sys.executable, str(DATABASE), 'render', str(write_render_config(c, out)), str(out / 'database')], check=True, env=environment(c))
+    subprocess.run([sys.executable, str(database_manager(c)), 'render', str(write_render_config(c, out)), str(out / 'database')], check=True, env=environment(c))
     return config
 
 
@@ -651,7 +660,7 @@ def prune_workloads(c, kube, directory):
 
 @step('Read EF schema')
 def read_schema(c, config_path):
-    raw = subprocess.check_output([sys.executable, str(DATABASE), 'schema-status', str(config_path)], env=environment(c))
+    raw = subprocess.check_output([sys.executable, str(database_manager(c)), 'schema-status', str(config_path)], env=environment(c))
     status = json.loads(raw)
     require(isinstance(status, dict) and set(status) == set(SERVICES)
             and all(value in ('empty', 'current', 'deferred', 'additive') for value in status.values()),
@@ -768,7 +777,7 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
                 if maintenance_record['phase'] == 'paused':
                     require(all(images.get(s+'-api') != prior['images'].get(s+'-api') for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')),
                             'Every active API must use a new compatible image before retiring shared Redis')
-        db = kube.get('configmap', 'taskforge-yugabyte-state', c['dbNamespace']) if kube.get('namespace', c['dbNamespace']) else None
+        db = kube.get('configmap', database_state_name(c), c['dbNamespace']) if kube.get('namespace', c['dbNamespace']) else None
         before = None
         if db:
             require(owned(c, db), 'Database state belongs to another installation')
@@ -791,6 +800,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         require(bool(backup_path is not None or accept_test_data_loss) == bool(maintenance_record),
                 'Active maintenance requires --backup PATH or --accept-test-data-loss; neither option is valid without the maintenance fence')
         if maintenance_record:
+            require(c['database']['engine'] == 'yugabyte',
+                    'Database maintenance and backup orchestration is not migrated to PostgreSQL yet; do not run it against pgEdge')
             import backup
             require(before is not None and all(before[s] == old or maintenance_record['phase']=='updating' and old=='additive' and before[s]=='current' for s,old in maintenance_record['schema'].items()) and not any(
                 before[s] == 'empty' for s in SERVICES if s != 'minecraft' or c.get('minecraftEnabled')),
@@ -819,8 +830,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
         guard(c, state, kube, initialize=True)
         reconcile_labels(c, kube)
         ensure_secrets(c, state, kube)
-        with step('RF3 database preparation'):
-            subprocess.run([sys.executable, str(DATABASE), 'ensure', str(config_path), str(state / 'db-credentials.json')],
+        with step('Three-primary PostgreSQL preparation' if c['database']['engine'] == 'pgedge' else 'RF3 database preparation'):
+            subprocess.run([sys.executable, str(database_manager(c)), 'ensure', str(config_path), str(state / 'db-credentials.json')],
                            check=True, env=environment(c))
         actual = read_schema(c, config_path)
         require(before is None or actual == before, 'Database schema changed during release preparation')
@@ -837,8 +848,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
             print('Retaining old tables. Updating application code without applying these migrations.', flush=True)
         apply_application(c, kube, application_values, maintenance_record=maintenance_record)
         prune_workloads(c, kube, directory)
-        with step('Verify RF3 and logins'):
-            subprocess.run([sys.executable, str(DATABASE), 'verify', str(config_path), str(state / 'db-credentials.json')],
+        with step('Verify PostgreSQL primaries and local logins' if c['database']['engine'] == 'pgedge' else 'Verify RF3 and logins'):
+            subprocess.run([sys.executable, str(database_manager(c)), 'verify', str(config_path), str(state / 'db-credentials.json')],
                            check=True, env=environment(c))
         final = read_schema(c, config_path)
         expected = dict(actual)
@@ -861,6 +872,8 @@ def up(c, config_path, state, images_path, *, backup_path=None, accept_test_data
 
 @step('tf schema-finalize')
 def schema_finalize(c, config_path, state, images_path, backup_path=None, *, accept_test_data_loss=False):
+    require(c['database']['engine'] == 'yugabyte',
+            'Yugabyte schema-finalize is unavailable for pgEdge; PostgreSQL maintenance tooling is a separate migration stage')
     import backup
     images = image_map(images_path)
     kube = Kube(c)
@@ -976,6 +989,7 @@ def export_bundle(c, config_path, images_path, destination, code_only=False):
              ('tf', 'tf.py', 'config.py', 'bootstrap.py', 'install-node.py', 'cluster.example.json', 'README.md', 'maintenance.py', 'backup.py', 'storage.py', 'database_catalog.py', 'rollout_watch.py')]
     paths += ['tools/k3s/manifest.mjs', 'tools/k3s/local/generate.mjs', 'tools/k3s/cluster/generate.mjs',
              'infrastructure/sql/postgres-init/10-sandbox-guard.sh', 'infrastructure/sql/mysql-init/10-sandbox-guard.sh',
+             'infrastructure/k8s/pgedge/cluster/manage.py',
              'infrastructure/k8s/taskforge-yugabyte/local/rabbitmq-volume-guard.sh',
              'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py',
              'infrastructure/k8s/taskforge-yugabyte/cluster/migrate.py',
@@ -1205,6 +1219,8 @@ def open_site(c):
 
 
 def handle_maintenance(c, config_path, kube, action, ack):
+    require(c['database']['engine'] == 'yugabyte' or action == 'status',
+            'Drained backup and schema maintenance has not yet been migrated to pgEdge')
     marker, record = maintenance.read(c, kube)
     if action == 'status':
         print('Maintenance: '+(record['phase'] if record else 'inactive')+
@@ -1214,13 +1230,22 @@ def handle_maintenance(c, config_path, kube, action, ack):
     if action == 'isolate':
         # No SQL here. The CLI has already verified kubeconfig, cluster UID,
         # node membership, namespace ownership and the operator lock.
-        state = kube.get('configmap', 'taskforge-yugabyte-state', c['dbNamespace'])
+        state = kube.get('configmap', database_state_name(c), c['dbNamespace'])
         require(state and owned(c, state), 'Missing or foreign database state')
         data = state['data']
         require(data.get('phase') == 'ready' and data.get('universeUuid')
                 and data.get('restoreState') != 'in-progress' and not data.get('catalogChange'),
                 'Expected a pinned database without active restore or catalog transition')
-        maintenance.pause(c, kube, prior, None, ack=ack, isolation=data['universeUuid'])
+        if record:
+            # Failed resume can leave a normal drained marker with active
+            # controllers. Reuse its saved inventory and known schema without SQL.
+            require(record['phase'] in ('pausing', 'paused') and
+                    record.get('isolationUniverse', data['universeUuid']) == data['universeUuid'],
+                    'Existing maintenance cannot be re-fenced by isolate')
+            maintenance.pause(c, kube, prior, record['schema'], ack=ack,
+                              isolation=record.get('isolationUniverse'))
+        else:
+            maintenance.pause(c, kube, prior, None, ack=ack, isolation=data['universeUuid'])
         return
     require(action in ('enter', 'resume'), 'Invalid maintenance action')
     if action == 'enter':
@@ -1274,8 +1299,8 @@ def main(argv=None):
     commands.add_parser('files-status', help='inspect persistent file stores, local endpoints and sync workers')
     commands.add_parser('files-check', help='explicit full S3 object/byte comparison; no object writes or deletes')
     commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
-    catalogs = commands.add_parser('database-catalog', help='inspect or roll out native YSQL catalog preloading')
-    catalogs.add_argument('action', choices=('status', 'plan', 'measure', 'apply', 'rollback'))
+    catalogs = commands.add_parser('database-catalog', help='Yugabyte-only native YSQL catalog management')
+    catalogs.add_argument('action', choices=('status', 'plan', 'measure', 'observe', 'apply', 'rollback'))
     commands.add_parser('database-read-policy', help='reapply and verify follower safe-time runtime settings without a database restart')
     commands.add_parser('schema-status', help='read actual EF history and schema compatibility without changing the cluster')
     maintain = commands.add_parser('maintenance', help='explicitly pause or resume owned application writers')
@@ -1289,8 +1314,8 @@ def main(argv=None):
     finalize_backup = finalize.add_mutually_exclusive_group(required=True)
     finalize_backup.add_argument('--backup', type=Path)
     finalize_backup.add_argument('--accept-test-data-loss', action='store_true', help='skip backup only for a disposable test cluster; old quota data will be lost')
-    commands.add_parser('database-init', help='prepare only the owned RF3 database before an explicit data restore')
-    restore = commands.add_parser('database-restore', help='restore an inspected backup into the empty owned RF3 target')
+    commands.add_parser('database-init', help='prepare the selected database engine without starting application workloads')
+    restore = commands.add_parser('database-restore', help='restore a Yugabyte backup into the empty owned target')
     restore.add_argument('backup', type=Path)
     restore.add_argument('--ack', required=True, choices=('empty-target-writers-stopped',))
     bootstrap = commands.add_parser('bootstrap', help='install/join only clean hosts; never merge current clusters')
@@ -1377,25 +1402,29 @@ def main(argv=None):
             with step('tf maintenance '+args.action):
                 handle_maintenance(c, args.config, kube, args.action, args.ack)
         elif args.command == 'database-backup':
+            require(c['database']['engine'] == 'yugabyte', 'Database backup is not migrated to PostgreSQL yet')
             import backup
             kube = Kube(c)
             guard(c, state, kube, initialize=False)
             _, record = maintenance.read(c, kube)
             backup.export(c, kube, state/'db-credentials.json', args.output, record)
         elif args.command == 'database-rehearse':
+            require(c['database']['engine'] == 'yugabyte', 'Yugabyte backup rehearsal is unavailable for pgEdge')
             import backup
             backup.rehearse(args.backup)
         elif args.command == 'schema-finalize':
             schema_finalize(c, args.config, state, images, args.backup, accept_test_data_loss=args.accept_test_data_loss)
         elif args.command == 'database-catalog':
+            require(c['database']['engine'] == 'yugabyte', 'YSQL catalog management is unavailable for PostgreSQL')
             import database_catalog
             kube = Kube(c)
             guard(c, state, kube, initialize=False)
             with step('tf database-catalog '+args.action):
                 database_catalog.operate(args.config, kube, args.action)
         elif args.command == 'database-read-policy':
+            require(c['database']['engine'] == 'yugabyte', 'YSQL follower-read policy does not apply to PostgreSQL')
             guard(c, state, Kube(c), initialize=False)
-            subprocess.check_call([sys.executable, str(DATABASE), 'follower-policy', str(args.config)], env=environment(c))
+            subprocess.check_call([sys.executable, str(YUGABYTE_DATABASE), 'follower-policy', str(args.config)], env=environment(c))
         elif args.command == 'schema-status':
             guard(c, state, Kube(c), initialize=False)
             print(json.dumps(read_schema(c, args.config), indent=2))
@@ -1431,15 +1460,17 @@ def main(argv=None):
         elif args.command == 'open':
             guard(c, state, Kube(c), initialize=False)
         elif args.command in ('database-init', 'database-restore'):
+            require(args.command != 'database-restore' or c['database']['engine'] == 'yugabyte',
+                    'Yugabyte database restore is unavailable for pgEdge; no automatic cross-engine data import is performed')
             kube = Kube(c)
             guard(c, state, kube, initialize=args.command == 'database-init')
             if args.command == 'database-init':
                 require(not kube.get('configmap', maintenance.NAME, c['namespace']), 'Maintenance is active; do not reprovision the database')
                 reconcile_labels(c, kube)
-                subprocess.run([sys.executable, str(DATABASE), 'ensure', str(args.config), str(state / 'db-credentials.json')],
+                subprocess.run([sys.executable, str(database_manager(c)), 'ensure', str(args.config), str(state / 'db-credentials.json')],
                                check=True, env=environment(c))
             else:
-                subprocess.run([sys.executable, str(DATABASE.with_name('migrate.py')), 'restore', str(args.config),
+                subprocess.run([sys.executable, str(YUGABYTE_DATABASE.with_name('migrate.py')), 'restore', str(args.config),
                                 str(state / 'db-credentials.json'), str(args.backup.expanduser().resolve()), '--ack', args.ack],
                                check=True, env=environment(c))
         elif args.command == 'export':

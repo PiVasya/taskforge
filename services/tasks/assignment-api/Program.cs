@@ -59,10 +59,6 @@ builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Crea
 builder.Services.AddDbContext<TasksDbContext>((sp, options) =>
 {
     options.UseNpgsql(sp.GetRequiredService<NpgsqlDataSource>());
-    if (builder.Configuration.GetValue("Database:RequireYugabyte", false) &&
-        builder.Configuration.GetValue("Database:MigrationJobOnly", false))
-        options.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IHistoryRepository,
-            TaskForge.Yugabyte.SingleJobYugabyteHistoryRepository>();
 });
 builder.Services.AddScoped<TaskForge.Tasks.Api.Services.Access.CourseMapProjectionService>();
 builder.Services.AddSingleton<TaskForge.Tasks.Api.Services.Runtime.SqlPublicAssignmentReader>();
@@ -71,31 +67,24 @@ builder.Services.AddHostedService<TaskForge.Tasks.Api.Services.Analytics.Assignm
     sp.GetRequiredService<TaskForge.Tasks.Api.Services.Analytics.AssignmentAnalyticsCleanupQueue>());
 var app = builder.Build();
 
-// Explicit, opt-in protection for the new K3s environment: never silently send
-// its writes (or EF schema migrations) to the legacy PostgreSQL server.
-if (builder.Configuration.GetValue("Database:RequireYugabyte", false))
+// The cluster API reaches only its local pgEdge primary through the node-local Service.
+if (builder.Configuration.GetValue("Database:RequirePgEdge", false))
 {
-    using var ysqlGuardScope = app.Services.CreateScope();
-    var ysqlGuardDb = ysqlGuardScope.ServiceProvider.GetRequiredService<TasksDbContext>();
-    var ysqlGuardConnection = ysqlGuardDb.Database.GetDbConnection();
-    await ysqlGuardConnection.OpenAsync();
+    using var databaseGuardScope = app.Services.CreateScope();
+    var databaseGuard = databaseGuardScope.ServiceProvider.GetRequiredService<TasksDbContext>();
+    var databaseConnection = databaseGuard.Database.GetDbConnection();
+    await databaseConnection.OpenAsync();
     try
     {
-        await using var ysqlGuardCommand = ysqlGuardConnection.CreateCommand();
-        ysqlGuardCommand.CommandText = "SELECT version()";
-        var ysqlVersion = (await ysqlGuardCommand.ExecuteScalarAsync())?.ToString();
-        if (ysqlVersion is null || !ysqlVersion.Contains("-YB-", global::System.StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("K3s requires YugabyteDB YSQL, but the connected engine is not YugabyteDB.");
+        await using var databaseCommand = databaseConnection.CreateCommand();
+        databaseCommand.CommandText = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'spock')";
+        if (await databaseCommand.ExecuteScalarAsync() is not true)
+            throw new InvalidOperationException("TaskForge requires PostgreSQL with the pgEdge Spock extension.");
     }
     finally
     {
-        await ysqlGuardConnection.CloseAsync();
+        await databaseConnection.CloseAsync();
     }
-}
-
-using (var criticalServiceScope = app.Services.CreateScope())
-{
-    _ = criticalServiceScope.ServiceProvider.GetRequiredService<TaskForge.Tasks.Api.Services.Access.CourseMapProjectionService>();
 }
 
 app.UseTaskForgeDebugRequestLogging("tasks-api");

@@ -152,6 +152,31 @@ class SingleCluster(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'non-empty namespace'): m.ensure(self.c, '/unused/credentials')
             init.assert_not_called(); command.assert_not_called()
 
+    def test_fresh_bootstrap_pins_four_gib_without_preload(self):
+        c = copy.deepcopy(self.c)
+        c['database']['mode'] = 'new'
+        state = {'data': {}}
+        def save(config, data, existing=None):
+            state['data'] = dict(data)
+        def run(command, **kwargs):
+            v = json.loads(Path(command[command.index('--values')+1]).read_text())
+            self.assertEqual(v['resource']['tserver']['requests']['memory'], '4Gi')
+            self.assertEqual(v['resource']['tserver']['limits']['memory'], '4Gi')
+            self.assertNotIn(m.PRELOAD_FLAG, v['gflags']['tserver'])
+        with tempfile.TemporaryDirectory() as d:
+            creds = Path(d)/'credentials'; creds.touch()
+            with patch.object(m, 'verify_nodes'), patch.object(m, 'ensure_namespace'), patch.object(m, 'get_state', side_effect=[None, state]), \
+                 patch.object(m, 'kubectl', return_value='{"items":[]}'), patch.object(m, 'save_state', side_effect=save), \
+                 patch.object(m, 'read_credentials', return_value=self.creds), patch.object(m.shutil, 'which', return_value='helm'), \
+                 patch.object(m, 'run', side_effect=run) as command, patch.object(m, 'verify_cluster', return_value='universe'), \
+                 patch.object(m, 'provision'), patch.object(m, 'verify_service'), patch.object(m, 'verify_auth'), \
+                 patch.object(m, 'follower_wait_policy'), patch.object(m, 'publish'):
+                m.ensure(c, str(creds))
+                command.assert_called_once()
+        self.assertEqual(state['data']['catalogProfile'], m.MEMORY_PROFILE)
+        self.assertEqual(state['data']['phase'], 'ready')
+        self.assertEqual(state['data']['valuesHash'], m.values_hash(c, m.MEMORY_PROFILE))
+
     def test_ordinary_up_does_not_run_helm_or_rotate_credentials(self):
         state = {'data': {'phase': 'ready', 'valuesHash': m.values_hash(self.c)}}
         with patch.object(m, 'verify_nodes'), patch.object(m, 'ensure_namespace'), patch.object(m, 'get_state', return_value=state), \

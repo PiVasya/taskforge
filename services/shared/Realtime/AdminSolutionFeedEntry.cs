@@ -3,7 +3,7 @@ using Microsoft.EntityFrameworkCore;
 namespace TaskForge.Realtime;
 
 /// <summary>
-/// An append-only event committed in the SAME YugabyteDB transaction as the owning
+/// An append-only event committed in the SAME PostgreSQL transaction as the owning
 /// solution/attempt. Each owner has its own table; no cross-service database writes.
 /// This is not a cache and is never published through Redis Pub/Sub.
 /// </summary>

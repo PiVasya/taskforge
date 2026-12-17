@@ -36,7 +36,7 @@ internal static partial class SolutionsApiEndpoints
         {
             if (request.All == (request.UserIds != null) || request.UserIds is { Length: > 100 })
                 return HttpResults.BadRequest(new { code = "INVALID_RATING_DIRECTORY_REQUEST" });
-            if (!await YsqlDisplayRead.ReadAsync(db, cfg, token => LeaderboardReadModelService.IsReadyAsync(db, token), ct))
+            if (!await LocalDatabaseRead.ReadAsync(db, cfg, token => LeaderboardReadModelService.IsReadyAsync(db, token), ct))
                 return HttpResults.Ok(new { ready = false, items = Array.Empty<object>() });
             var q = db.UserRatings.AsNoTracking();
             if (!request.All)
@@ -44,7 +44,7 @@ internal static partial class SolutionsApiEndpoints
                 var ids = request.UserIds!;
                 q = q.Where(x => ids.Contains(x.UserId));
             }
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => q.Select(x => new { x.UserId, x.TotalScore, x.SolvedCount }).ToListAsync(token), ct);
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => q.Select(x => new { x.UserId, x.TotalScore, x.SolvedCount }).ToListAsync(token), ct);
             return HttpResults.Ok(new { ready = true, items = rows });
         });
 
@@ -329,7 +329,7 @@ internal static partial class SolutionsApiEndpoints
             // A statistics query must not materialize Code or ResultJson for
             // every submission in the date range. Large historical judge
             // results can be many megabytes each.
-            var (codeRows, imageRows) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            var (codeRows, imageRows) = await LocalDatabaseRead.ReadAsync(db, cfg, async token =>
             {
                 var codeRowsRow = await db.Submissions.AsNoTracking()
                     .Where(x => x.AssignmentId != Guid.Empty && x.CreatedAt >= from && x.CreatedAt <= to)
@@ -452,7 +452,7 @@ internal static partial class SolutionsApiEndpoints
                 return Microsoft.AspNetCore.Http.Results.Ok(new SolvedAssignmentsResponse(userId, Array.Empty<Guid>()));
             }
 
-            var solved = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Submissions.AsNoTracking()
+            var solved = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Submissions.AsNoTracking()
                 .Where(x => x.UserId == userId && ids.Contains(x.AssignmentId) && x.Status == "Accepted")
                 .Select(x => x.AssignmentId)
                 .Union(db.ImageSolutions.AsNoTracking()
@@ -471,8 +471,8 @@ internal static partial class SolutionsApiEndpoints
             Guid userId, SolutionsDbContext db, IDistributedCache cache, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
         {
             if (userId == Guid.Empty) return Microsoft.AspNetCore.Http.Results.BadRequest();
-            var statistics = YsqlDisplayRead.Enabled(cfg)
-                ? await YsqlDisplayRead.ReadAsync(db, cfg, token => UserPublicStatisticsService.LoadAsync(db, userId, token), ct)
+            var statistics = LocalDatabaseRead.Enabled(cfg)
+                ? await LocalDatabaseRead.ReadAsync(db, cfg, token => UserPublicStatisticsService.LoadAsync(db, userId, token), ct)
                 : await TaskForgeCache.GetOrSetAsync(
                 cache, cfg, logs.CreateLogger("TaskForge.PublicStatistics"),
                 TaskForgeCache.Key("public-user-statistics:v2", userId), TimeSpan.FromSeconds(60),
@@ -484,7 +484,7 @@ internal static partial class SolutionsApiEndpoints
 
         app.MapGet("/api/internal/users/{userId:guid}/activity-summary", async (Guid userId, SolutionsDbContext db, IConfiguration cfg, IHttpClientFactory httpFactory, CancellationToken ct) =>
         {
-            var (sqlSolutions, codeSolutions, imageSolutions, codeSolvedIds, sqlSolvedIds, imageSolvedIds) = await YsqlDisplayRead.ReadAsync(db, cfg, async token =>
+            var (sqlSolutions, codeSolutions, imageSolutions, codeSolvedIds, sqlSolvedIds, imageSolvedIds) = await LocalDatabaseRead.ReadAsync(db, cfg, async token =>
             {
                 var sqlSolutionsRow = await db.Submissions.AsNoTracking()
                     .CountAsync(x => x.UserId == userId

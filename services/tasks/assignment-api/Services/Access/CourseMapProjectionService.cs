@@ -666,7 +666,7 @@ internal sealed class CourseMapProjectionService
             return null;
         }
         // A 30-second historical snapshot must not accumulate another 60-second TTL.
-        if (YsqlDisplayRead.Enabled(_cfg)) return await BuildSnapshotAsync(meta, ct);
+        if (LocalDatabaseRead.Enabled(_cfg)) return await BuildSnapshotAsync(meta, ct);
         var key = SnapshotKey(meta.RootCourseId, meta.Version);
 
         if (forceFresh)
@@ -756,7 +756,7 @@ internal sealed class CourseMapProjectionService
             .Distinct()
             .ToArray();
         if (sqlIds.Length == 0) return new HashSet<Guid>();
-        return (await YsqlDisplayRead.ReadAsync(_db, _cfg, token => _db.SqlAssignmentSpecs.AsNoTracking()
+        return (await LocalDatabaseRead.ReadAsync(_db, _cfg, token => _db.SqlAssignmentSpecs.AsNoTracking()
                 .Where(x => sqlIds.Contains(x.AssignmentId) && x.PublishedVersionId != null)
                 .Select(x => x.AssignmentId)
                 .ToListAsync(token), ct))
@@ -798,7 +798,7 @@ internal sealed class CourseMapProjectionService
         var courseIds = tree.CourseIds.Where(x => x != Guid.Empty).Distinct().Take(5000).ToArray();
         using var scope = _scopeFactory.CreateScope();
         var snapshotDb = scope.ServiceProvider.GetRequiredService<TasksDbContext>();
-        var assignments = await YsqlDisplayRead.ReadAsync(snapshotDb, _cfg, token => snapshotDb.Assignments.AsNoTracking()
+        var assignments = await LocalDatabaseRead.ReadAsync(snapshotDb, _cfg, token => snapshotDb.Assignments.AsNoTracking()
             .Where(x => courseIds.Contains(x.CourseId))
             .Select(x => new CourseMapProgressionService.AssignmentProgressionRow(
                 x.Id,
@@ -839,7 +839,7 @@ internal sealed class CourseMapProjectionService
     private async Task<CourseMapMetaInternalResponse?> GetMapMetaAsync(Guid courseId, CancellationToken ct, bool forceFresh = false)
     {
         var key = $"course-map-meta:{courseId:N}";
-        if (!YsqlDisplayRead.Enabled(_cfg) && !forceFresh && _memory.TryGetValue<CourseMapMetaInternalResponse>(key, out var cached) && cached is not null)
+        if (!LocalDatabaseRead.Enabled(_cfg) && !forceFresh && _memory.TryGetValue<CourseMapMetaInternalResponse>(key, out var cached) && cached is not null)
         {
             TaskForgeDebugTrace.Map("MAP_META", ("course", courseId), ("layer", "memory"), ("rootCourse", cached.RootCourseId), ("version", cached.Version), ("forceFresh", false));
             return cached;
@@ -851,7 +851,7 @@ internal sealed class CourseMapProjectionService
             ServiceUrl(_cfg, "EducationApi", "http://education-api:8080"),
             $"/api/internal/courses/{courseId:D}/map/meta?displayOnly=true",
             ct);
-        if (meta is not null && !YsqlDisplayRead.Enabled(_cfg)) _memory.Set(key, meta, TimeSpan.FromSeconds(5));
+        if (meta is not null && !LocalDatabaseRead.Enabled(_cfg)) _memory.Set(key, meta, TimeSpan.FromSeconds(5));
         TaskForgeDebugTrace.Map("MAP_META",
             ("course", courseId),
             ("layer", "education-api"),

@@ -222,7 +222,7 @@ internal static class SolutionsApiMappingService
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var wanted = System.Math.Min(batchSize, remaining);
-                    var batch = await YsqlDisplayRead.ReadAsync(db, cfg, token => ordered.Skip(offset).Take(wanted).ToListAsync(token), cancellationToken);
+                    var batch = await LocalDatabaseRead.ReadAsync(db, cfg, token => ordered.Skip(offset).Take(wanted).ToListAsync(token), cancellationToken);
                     if (batch.Count == 0) break;
                     var metadata = await LoadAssignmentMetadataAsync(
                         batch.Select(x => x.AssignmentId), cfg, httpFactory, cancellationToken, displayOnly: true);

@@ -25,11 +25,14 @@ any future import of their metadata must also have a deliberate object policy.
 The Fedora lab uses SeaweedFS 4.56 (mini, a single local PVC, authenticated S3),
 with independent `s3-credentials.env`, S3-only service and data-plane checks.
 The legacy storage service is not a dependency, and no existing host resources
-are cleaned up. `infrastructure/k8s/taskforge-yugabyte/cluster/` owns the
-single-cluster RF3 configuration and database transition tools.
-`distributed/` is retained ONLY to inspect/maintain the already running
-three-cluster Yugabyte universe during transition. Never use it to create the
-target topology and never run the RF1 installer against that universe.
+are cleaned up. `infrastructure/k8s/taskforge-yugabyte/` still contains the
+legacy database manager and migration utilities during the gradual transition.
+`infrastructure/k8s/pgedge/cluster/` owns the target three-primary PostgreSQL
+installation. Each application node connects to its PostgreSQL primary through
+the node-specific read-write Service; Spock replication is the database-node
+traffic path. `distributed/` and the Yugabyte single-cluster/local tools remain
+legacy inspection and development code during the gradual source transition.
+Never use legacy tools to create or alter the target pgEdge topology.
 Existing independent K3s installations cannot be joined by overwriting their
 configuration. Bootstrap must refuse existing state, PVCs and unknown cluster
 identity. A reviewed backup/restore and host transition precede live conversion.
@@ -97,6 +100,55 @@ must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.js
   re-enabled. Preserve its database and integration code.
 - Do not log tokens, raw link codes, passwords, user-submitted private answers
   or full item payloads. Diagnostics must be metadata-only: no raw paths, query values, headers, request/response bodies, source text or exception messages. Retain bounded counts, status, duration and server-generated trace IDs.
+
+## Handoff format
+
+- Supply direct links to downloadable patches or archives and concise commands.
+  Use ordinary text, tables and code blocks; no decorative diagrams or cards
+  in TaskForge work responses unless explicitly requested.
+
+## Single-cluster performance and deployment contract
+
+- Target the three-node RF3 installation. Preserve node-local gateway, frontend,
+  API traffic, Redis and YSQL TCP entrypoints. Use a healthy remote API only
+  when the matching local API is unavailable; the shared runner pool and
+  required database replication are exceptions. Do not silently add remote
+  traffic to a healthy local request path.
+- Keep ordinary permitted display reads local and bounded-stale where the
+  application contract allows. Preserve required strong reads for authentication,
+  registration, bans/revocation and operations that require current state for
+  authorization or correctness. Never change transactional write semantics to
+  improve a timing benchmark.
+- On the current Fedora / taskforge-91 / taskforge-176 RF3 installation, the
+  reviewed TServer memory target is **4 GiB requests and 4 GiB limits per
+  yb-tserver container**. Inspect the actual container resources and node
+  headroom. A pod-level cgroup limit is not proof of the TServer container
+  limit. The historical 2 GiB profile remains readable only for compatibility
+  with old pins and controlled transitions. Fresh installations must start
+  with 4 GiB and no experimental preload. Once the expanded profile is
+  installed, a catalog rollback must retain 4 GiB; never silently decrease
+  an installed memory allocation through Helm values, tf up or maintenance.
+- Treat DB resource settings and catalog flags as persisted, reviewed deployment
+  state. Any deliberate reduction of memory, version upgrade, replication,
+  PVC or master changes needs its own explicit reviewed operation. Use one
+  TServer at a time for RF3 changes; prove identity, ownership, readiness and
+  replication before continuing. Always compare actual rendered Helm resources
+  and live pod resources, not just the requested values.
+- Cold YSQL catalog lookups are especially expensive across the WAN. Use native
+  catalog caching and legitimate connection pools. Do not add application
+  query-shape warmups or arbitrary startup SELECT/ORDER BY lists. One initial
+  retained connection per active API is the current memory-conscious baseline.
+  Measure fresh total connection + query time as well as warm request time.
+  A catalog experiment must check concurrent connection memory and new restarts
+  before moving to the next TServer; observe actual application load after
+  resume. Isolated SQL timing alone is insufficient proof of stability.
+- Measure every deployment stage, controller and node with elapsed times.
+  Run independent steps in parallel within real dependency groups; do not
+  serialize by alphabet. Keep the existing migration and RF3 safety barriers.
+  Do not restart unchanged workloads because another image changed. Report
+  new OOM/restarts promptly and stop dependent rollout waves.
+- Keep the existing security and schema fences. A failed operation must not
+  require resetting PVCs, deleting database data or bypassing the operator lock.
 
 ## Tests and scope
 

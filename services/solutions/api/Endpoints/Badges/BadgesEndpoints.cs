@@ -25,7 +25,7 @@ internal static partial class SolutionsApiEndpoints
     {
         app.MapGet("/api/badges", async (SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Badges.AsNoTracking().OrderBy(x => x.Name).ToListAsync(token), ct);
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Badges.AsNoTracking().OrderBy(x => x.Name).ToListAsync(token), ct);
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(x => BadgeDto(x)).ToList());
         });
 
@@ -78,7 +78,7 @@ internal static partial class SolutionsApiEndpoints
 
         app.MapGet("/api/badges/user/{userId:guid}", async (Guid userId, SolutionsDbContext db, IConfiguration cfg, CancellationToken ct) =>
         {
-            var rows = await YsqlDisplayRead.ReadAsync(db, cfg, token => db.Badges.AsNoTracking()
+            var rows = await LocalDatabaseRead.ReadAsync(db, cfg, token => db.Badges.AsNoTracking()
                 .Where(x => db.UserBadges.Any(b => b.UserId == userId && b.BadgeId == x.Id)).ToListAsync(token), ct);
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(x => BadgeDto(x)).ToList());
         });

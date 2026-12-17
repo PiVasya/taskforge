@@ -60,6 +60,15 @@ export function validateClusterOptions(c,images){
  assert(names.has(c.storageNode),'storageNode must exist in the inventory');
  assert(c.nodes.filter(n=>n.roles.fullApi).every(n=>n.roles.database),'Every full-API node requires a local database TServer');
  assert(c.nodes.find(n=>n.name===c.storageNode).roles.database,'storageNode requires a local database TServer for rating-worker');
+ const databaseEngine=c.database?.engine;
+ assert(['yugabyte','pgedge'].includes(databaseEngine),'database.engine must be yugabyte or pgedge');
+ if(databaseEngine==='pgedge'){
+  assert(c.nodes.filter(n=>n.roles.database).length===3,'pgEdge requires exactly three PostgreSQL primary nodes');
+  assert(c.nodes.filter(n=>n.roles.fullApi).every(n=>n.roles.database),'Every full-API node needs its own PostgreSQL primary');
+  assert(dns(c.database.appName)&&c.database.appName.length<=26,'database.appName must be a DNS name up to 26 characters');
+  assert(c.nodes.filter(n=>n.roles.database).every(n=>c.database.appName.length+n.name.length+4<=63),
+   'pgEdge appName and node name exceed the PostgreSQL Service DNS label limit');
+ }
  assert(Array.isArray(c.apiAccess)&&c.apiAccess.length>0&&c.apiAccess.length<=10,'Exact API service and endpoint addresses are required');
  for(const a of c.apiAccess)assert(isIP(a.ip)!==0 && !['0.0.0.0','::'].includes(a.ip)&&Number.isInteger(a.port)&&a.port>0&&a.port<=65535,'Invalid API address');
  let url;try{url=new URL(c.publicUrl);}catch{throw new Error('publicUrl must be an origin');}
@@ -386,9 +395,24 @@ export function buildClusterManifests(config,imageMap){
  const ns=files.infra.find(x=>x.kind==='Namespace');ns.metadata.labels={'taskforge.io/use':'k3s-v2','taskforge.io/cluster':config.clusterName};
  ns.metadata.annotations={'taskforge.io/cluster-id':config.clusterId};
  const appConfig=files.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config');
- Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',Database__DisplayFollowerReads:'true',AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
+ const pgEdgeDatabase=config.database?.engine==='pgedge';
+ Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',Database__RequirePgEdge:String(pgEdgeDatabase),Database__LocalIdentityReadEnabled:String(pgEdgeDatabase),AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
   KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,
   S3__PublicEndpoint:config.publicUrl.replace(/\/$/,''),Jwt__Issuer:`TaskForge/${config.clusterName}`,Jwt__Audience:`TaskForge/${config.clusterName}`});
+ if(pgEdgeDatabase){
+  const appEgress=files.infra.find(x=>x.kind==='NetworkPolicy'&&x.metadata.name==='sandbox-no-external-egress');
+  assert(appEgress,'Missing application egress policy');
+  // The shared runtime policy is for the Yugabyte lab and permits DB traffic
+  // on 5433. Replace that exception for this PostgreSQL cluster; permit only
+  // application database consumers to reach the isolated DB namespace on 5432.
+  appEgress.spec.egress=appEgress.spec.egress.filter(rule=>
+   !(rule.ports||[]).some(port=>port.protocol==='TCP'&&port.port===5433));
+  files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',
+   metadata:{name:'pgedge-application-egress',namespace:config.namespace},
+   spec:{podSelector:{matchExpressions:[{key:'app',operator:'In',values:[...apiNames,'rating-worker']}]},
+    policyTypes:['Egress'],egress:[{to:[{namespaceSelector:{matchLabels:{'kubernetes.io/metadata.name':config.dbNamespace}}}],
+     ports:[{protocol:'TCP',port:5432}]}]}});
+ }
  files.apps=files.apps.flatMap(obj=>{
   if(obj.kind!=='Deployment')return [obj];
   if(apiNames.has(obj.metadata.name))return [asDaemonSet(obj)];
@@ -412,6 +436,19 @@ export function buildClusterManifests(config,imageMap){
    }
  }
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
+ if(pgEdgeDatabase){
+  const localHost=`${config.database.appName}-$(TASKFORGE_NODE_NAME)-rw.${config.dbNamespace}.svc.${config.clusterDomain}`;
+  for(const object of [...files.jobs,...files.apps]){
+   const pod=podOf(object);if(!pod)continue;
+   for(const container of [...(pod.initContainers||[]),...(pod.containers||[])]){
+    const usesTaskForgeDatabase=(container.env||[]).some(e=>e.name==='ConnectionStrings__DefaultConnection');
+    if(!usesTaskForgeDatabase)continue;
+    container.env=[...(container.env||[]),
+     {name:'TASKFORGE_NODE_NAME',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}},
+     {name:'Database__LocalHost',value:localHost}];
+   }
+  }
+ }
  addNodeEnergy(files,config);
  nodeLocalCache(files,config);
  nodeLocalFiles(files,config);
@@ -478,7 +515,7 @@ export function buildClusterManifests(config,imageMap){
   // restarting the database or unrelated workloads. Bump this marker on any
   // future change to the pool policy in cluster/manage.py.
   if(object.kind==='DaemonSet'&&['identity-api','education-api','tasks-api','solutions-api','execution-api'].includes(object.metadata.name)){
-   object.spec.template.metadata.annotations={...(object.spec.template.metadata.annotations||{}),'taskforge.io/db-pool-profile':'core-8-v1'};
+   object.spec.template.metadata.annotations={...(object.spec.template.metadata.annotations||{}),'taskforge.io/db-pool-profile':'core-8-v1-local-pg-v2'};
   }
   for(const container of [...pod.containers,...(pod.initContainers||[])]){
    if(container.image.startsWith(`${LOCAL_IMAGE_PREFIX}/`)){
