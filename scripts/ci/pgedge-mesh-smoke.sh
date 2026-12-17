@@ -80,6 +80,7 @@ for ordinal in 1 2 3; do
     --env "POSTGRES_PASSWORD=$PASSWORD" \
     "$IMAGE" postgres \
       -c shared_preload_libraries=spock \
+      -c listen_addresses='*' \
       -c wal_level=logical \
       -c track_commit_timestamp=on \
       -c max_worker_processes=32 \
