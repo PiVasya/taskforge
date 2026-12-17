@@ -440,10 +440,12 @@ def create_service_databases(c):
             for provider in nodes:
                 if subscriber['name'] == provider['name']:
                     continue
-                pair = f"{subscriber['name']}\0{provider['name']}"
-                sub = 'tf_' + hashlib.sha256(pair.encode()).hexdigest()[:24]
+                # Match the chart's canonical provider-to-subscriber name.
+                # Spock 5 stores subscriptions in its own catalog, not in
+                # PostgreSQL's pg_subscription.
+                sub = 'sub_' + '_'.join((provider['name'], subscriber['name'])).replace('-', '_')
                 present = psql(c, subscriber, database,
-                               'SELECT count(*) FROM pg_subscription WHERE subname=' + sql_lit(sub) + ';')
+                               'SELECT count(*) FROM spock.subscription WHERE sub_name=' + sql_lit(sub) + ';')
                 if present == '0':
                     dsn = sql_lit(peer_dsn(c, provider, database))
                     psql(c, subscriber, database,
@@ -451,7 +453,7 @@ def create_service_databases(c):
                          f'subscription_name := {sql_lit(sub)}, provider_dsn := {dsn}, '
                          "replication_sets := ARRAY['default','default_insert_only','ddl_sql'], "
                          'synchronize_structure := false, synchronize_data := false, '
-                         "forward_origins := ARRAY[]::text[]);", timeout=300)
+                         "forward_origins := ARRAY[]::text[], apply_delay := '0', enabled := 'true');", timeout=300)
                 else:
                     require(present == '1', f'Invalid Spock subscription inventory for {database} at {subscriber["name"]}')
     print('Provisioned 11 service databases with three local primary endpoints and six Spock directions per database.', flush=True)
@@ -605,7 +607,7 @@ def wait_for_replication(c):
                 db = db_name(service)
                 inventory = psql(c, node, db,
                                  'SELECT (SELECT count(*) FROM spock.node)::text || \'|\' || '
-                                 '(SELECT count(*) FROM pg_subscription WHERE subenabled)::text || \'|\' || '
+                                 '(SELECT count(*) FROM spock.subscription WHERE sub_enabled)::text || \'|\' || '
                                  "(SELECT count(*) FROM spock.sub_show_status() "
                                  "WHERE status = 'replicating')::text;")
                 if inventory != '3|2|2':
