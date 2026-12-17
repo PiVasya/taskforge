@@ -44,6 +44,8 @@ start_database() {
     --env "POSTGRES_PASSWORD=$PASSWORD" \
     "$IMAGE" postgres \
       -c shared_preload_libraries=spock \
+      -c listen_addresses='*' \
+      -c logging_collector=off \
       -c wal_level=logical \
       -c track_commit_timestamp=on \
       -c output_plugin_libraries='pgoutput,test_decoding,spock_output' \
