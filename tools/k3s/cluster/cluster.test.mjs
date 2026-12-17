@@ -9,7 +9,7 @@ import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX} from '../local/gene
 
 const images=Object.fromEntries(localImageNames('all-api').map(name=>[name,`${LOCAL_IMAGE_PREFIX}/${name}:${'a'.repeat(40)}`]));
 function config(){return {schemaVersion:1,clusterId:'11111111-2222-3333-4444-555555555555',clusterName:'taskforge',namespace:'taskforge-v2',dbNamespace:'taskforge-v2-db',releaseId:'r-test',clusterDomain:'cluster.local',k3sVersion:'v1.37.2+k3s1',
- publicUrl:'https://stage.taskforge.example',minecraftEnabled:true,storageNode:'node-a',apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
+ publicUrl:'https://stage.taskforge.example',minecraftEnabled:true,storageNode:'node-a',database:{engine:'pgedge',appName:'taskforge-pg'},apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
  sqlImages:{postgres:`postgres@sha256:${'b'.repeat(64)}`,mysql:`mysql@sha256:${'c'.repeat(64)}`},
  nodes:[{name:'node-a',roles:{server:true,fullApi:true,compute:true,database:true}},
  {name:'node-b',roles:{server:true,fullApi:true,compute:true,database:true},computeReplicas:{'cpp-runner':4}},
@@ -31,11 +31,12 @@ test('all APIs and public site run as a full group on every full-api node',()=>{
  assert.equal(m.jobs.length,11);
  assert.ok(m.jobs.every(o=>o.metadata.name.endsWith('-r-test')));
 });
-test('unified release enables only the reviewed display follower-read opt-in',()=>{
+test('pgEdge release enables the local primary read policy without Yugabyte follower reads',()=>{
  const m=buildClusterManifests(config(),images);
  const env=m.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config').data;
- assert.equal(env.Database__DisplayFollowerReads,'true');
- assert.ok(!Object.keys(env).some(k=>k.includes('yb_read_from_followers')||k.includes('default_transaction_read_only')));
+ assert.equal(env.Database__RequirePgEdge,'true');
+ assert.equal(env.Database__LocalIdentityReadEnabled,'true');
+ assert.ok(!Object.keys(env).some(k=>k.includes('yb_read_from_followers')||k.includes('default_transaction_read_only')||k==='Database__DisplayFollowerReads'));
 });
 test('node tasks and top energy has one standalone endpoint per full API node and no shared-secret or remote fallback',()=>{
  const c=config();c.nodes[2].roles.fullApi=true;
@@ -136,7 +137,7 @@ test('API readiness retains DB check with 15-second steady-state period',()=>{
   assert.equal(c.startupProbe.periodSeconds,5);
  }
 });
-test('all YSQL clients have eligible local database nodes including singleton rating worker',()=>{
+test('all PostgreSQL clients have eligible local database nodes including singleton rating worker',()=>{
  const c=config();c.nodes[1].roles.database=false;
  assert.throws(()=>buildClusterManifests(c,images),/full-API node requires/);
  const s=config();s.nodes[2].roles.database=false;s.storageNode='node-c';
@@ -310,12 +311,12 @@ test('safe diagnostics remain enabled in Production while Minecraft can be pause
 });
 
 
-test('core DB pool policy changes only the corresponding API Pod templates',()=>{
+test('PostgreSQL pool policy changes only the corresponding API Pod templates',()=>{
  const m=buildClusterManifests(config(),images);
  const core=new Set(['identity-api','education-api','tasks-api','solutions-api','execution-api']);
  const marked=all(m).filter(o=>o.spec?.template?.metadata?.annotations?.['taskforge.io/db-pool-profile']);
  assert.deepEqual(new Set(marked.map(o=>o.metadata.name)),core);
- assert.ok(marked.every(o=>o.kind==='DaemonSet'&&o.spec.template.metadata.annotations['taskforge.io/db-pool-profile']==='core-8-v1'));
+ assert.ok(marked.every(o=>o.kind==='DaemonSet'&&o.spec.template.metadata.annotations['taskforge.io/db-pool-profile']==='core-8-v1-local-pg-v2'));
  assert.equal(marked.length,core.size);
 });
 

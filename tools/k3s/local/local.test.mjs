@@ -73,7 +73,9 @@ test('RF1 energy has its own ephemeral Redis and no database fallback',()=>{
 test('No stale CT/LLM worker, real Yugabyte mandatory, no external port exposed',()=>{
  for(const profile of ['core','all-api']){
   const m=buildLocalManifests(profile);
-  assert.ok(m.jobs.every(x=>x.spec.template.spec.containers[0].env.some(v=>v.name==='Database__RequireYugabyte'&&v.value==='true')));
+  const appConfig=m.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config').data;
+  assert.equal(appConfig.Database__RequireYugabyte,'true');
+  assert.ok(m.jobs.every(x=>x.spec.template.spec.containers[0].envFrom.some(v=>v.configMapRef?.name==='taskforge-app-config')));
   const all=[...m.infra,...m.jobs,...m.apps,...m.web];
   assert.ok(!all.some(x=>/(quiz-api|web-ct|front-ct|ai-worker|content-api|telegram-quiz-bot)/.test(x.metadata.name)));
   assert.ok(!all.some(x=>x.kind==='Service'&&['NodePort','LoadBalancer'].includes(x.spec.type)));
