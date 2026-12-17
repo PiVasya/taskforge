@@ -81,6 +81,7 @@ for ordinal in 1 2 3; do
     "$IMAGE" postgres \
       -c shared_preload_libraries=spock \
       -c listen_addresses='*' \
+      -c logging_collector=off \
       -c wal_level=logical \
       -c track_commit_timestamp=on \
       -c output_plugin_libraries='pgoutput,test_decoding,spock_output' \
@@ -145,11 +146,15 @@ for ordinal in 1 2 3; do
   active=''
   for attempt in $(seq 1 60); do
     active="$(psql_at "$node" "$DATABASE" --no-align --tuples-only --quiet \
-      --command 'SELECT count(*) FROM pg_stat_subscription WHERE relid IS NULL AND pid IS NOT NULL;')"
+      --command "SELECT count(*) FROM spock.sub_show_status() WHERE status = 'replicating';")"
     [[ "$active" == 2 ]] && break
     sleep 3
   done
-  [[ "$active" == 2 ]] || fail "Expected two active Spock peer subscriptions on node $ordinal; found $active."
+  if [[ "$active" != 2 ]]; then
+    psql_at "$node" "$DATABASE" --no-align --tuples-only --quiet \
+      --command 'SELECT subscription_name, status, provider_node FROM spock.sub_show_status();' || true
+    fail "Expected two replicating Spock peer subscriptions on node $ordinal; found $active."
+  fi
 done
 
 node="$(container_name 1)"

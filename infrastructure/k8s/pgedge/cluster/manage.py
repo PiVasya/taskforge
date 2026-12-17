@@ -595,8 +595,8 @@ def wait_for_replication(c):
                 inventory = psql(c, node, db,
                                  'SELECT (SELECT count(*) FROM spock.node)::text || \'|\' || '
                                  '(SELECT count(*) FROM pg_subscription WHERE subenabled)::text || \'|\' || '
-                                 '(SELECT count(DISTINCT subid) FROM pg_stat_subscription '
-                                 'WHERE relid IS NULL AND pid IS NOT NULL)::text;')
+                                 "(SELECT count(*) FROM spock.sub_show_status() "
+                                 "WHERE status = 'replicating')::text;")
                 if inventory != '3|2|2':
                     mismatch = f'{node["name"]}:{db} ({inventory})'
                     break
