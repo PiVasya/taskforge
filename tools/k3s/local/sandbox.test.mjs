@@ -57,7 +57,7 @@ test('each workload has no cluster-public Service or remote address in its confi
    }else assert.deepEqual(entries,[{name:'Cluster__Namespace',value:LOCAL_NAMESPACE}],workload.metadata.name);
   }
   assert.equal(config.S3__Bucket,'taskforge-k3s-lab-files');
-  assert.equal(config.Bootstrap__FirstUserIsAdmin,'false');
+  assert.equal(config.Bootstrap__FirstUserIsAdmin,undefined,'First-user admin bootstrap must not be configurable');
  }
 });
 

@@ -116,9 +116,12 @@ if 'app.MapAiRemoteBrowserEndpoints();' in text('services/browser/api/Program.cs
     die('retired anonymous remote-browser endpoints must not be registered')
 
 identity_auth = text('services/identity/api/Endpoints/Auth/AuthEndpoints.cs')
-for marker in ('firstHumanUser', 'x.AccountType == "human"', '? "User"', 'ResolveInitialRole(email ?? string.Empty, firstHumanUser, cfg)'):
+for marker in ('firstHumanUser', 'FirstUserIsAdmin', 'x.AccountType == "human"'):
+    if marker in identity_auth:
+        die(f'Registration must not grant privileges from local database order or contents: {marker}')
+for marker in ('? "User"', 'ResolveInitialRole(email ?? string.Empty, cfg)'):
     if marker not in identity_auth:
-        die(f'AI self-registration must not consume or inherit first-human bootstrap privileges: {marker}')
+        die(f'AI or explicit-allowlist registration role protection is missing: {marker}')
 
 access_policy = text('services/browser/api/Security/BrowserSessionAccessPolicy.cs')
 for marker in (

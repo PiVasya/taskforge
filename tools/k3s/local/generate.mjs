@@ -198,7 +198,6 @@ const configEnv={
   Seed__InitialCatalog:'false',
   Jwt__Issuer:'TaskForgeK3sLab',
   Jwt__Audience:'TaskForgeK3sLab',
-  Bootstrap__FirstUserIsAdmin:'false',
 };
 for(const s of DATABASE_SERVICES){const key=s.name.replaceAll('-api','');const proper=key==='ai'?'Ai':key[0].toUpperCase()+key.slice(1);configEnv[`Services__${proper}Api`]=`http://${s.name}:8080`;}
 // Also the service aliases used by legacy cross-service HTTP calls.

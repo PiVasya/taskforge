@@ -106,17 +106,14 @@ internal static class IdentityApiAccessService
         => string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase) ||
            string.Equals(role, "SuperAdmin", StringComparison.OrdinalIgnoreCase);
 
-    internal static string ResolveInitialRole(string email, bool firstUser, IConfiguration cfg)
+    internal static string ResolveInitialRole(string email, IConfiguration cfg)
     {
         var adminEmails = (cfg["Bootstrap:AdminEmails"] ?? string.Empty)
             .Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(NormalizeEmail)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-        if (adminEmails.Contains(email)) return "Admin";
-
-        var firstUserIsAdmin = cfg.GetValue("Bootstrap:FirstUserIsAdmin", false);
-        return firstUser && firstUserIsAdmin ? "Admin" : "User";
+        return adminEmails.Contains(email) ? "Admin" : "User";
     }
 
     internal static bool IsValidPassword(string? password, out string message)

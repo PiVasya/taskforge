@@ -21,7 +21,6 @@ public sealed class IdentityAccessTests
             ["Jwt:Issuer"] = "TaskForge.ContractTests",
             ["Jwt:Audience"] = "TaskForge.ContractTests",
             ["Bootstrap:AdminEmails"] = "admin@example.test",
-            ["Bootstrap:FirstUserIsAdmin"] = "false",
         })
         .Build();
 
@@ -104,12 +103,13 @@ public sealed class IdentityAccessTests
     }
 
     [Fact]
-    public void BootstrapRolePolicy_DoesNotSilentlyPromoteFirstUser()
+    public void BootstrapRolePolicy_UsesOnlyExplicitAdminEmailAllowlist()
     {
         var config = BuildConfig();
 
-        Assert.Equal("Admin", IdentityApiAccessService.ResolveInitialRole("admin@example.test", false, config));
-        Assert.Equal("User", IdentityApiAccessService.ResolveInitialRole("first@example.test", true, config));
+        Assert.Equal("Admin", IdentityApiAccessService.ResolveInitialRole("admin@example.test", config));
+        Assert.Equal("User", IdentityApiAccessService.ResolveInitialRole("first@example.test", config));
+        Assert.Equal("User", IdentityApiAccessService.ResolveInitialRole(string.Empty, config));
     }
 
 

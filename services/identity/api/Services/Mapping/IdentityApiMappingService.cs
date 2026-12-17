@@ -138,13 +138,6 @@ internal static class IdentityApiMappingService
         {
             throw new InvalidOperationException("Production JWT signing key is missing, weak or still uses a placeholder.");
         }
-
-        var bootstrapAdminEmails = (cfg["Bootstrap:AdminEmails"] ?? string.Empty).Trim();
-        var firstUserIsAdmin = cfg.GetValue("Bootstrap:FirstUserIsAdmin", false);
-        if (firstUserIsAdmin && string.IsNullOrWhiteSpace(bootstrapAdminEmails))
-        {
-            throw new InvalidOperationException("Production must not rely on first-user-is-admin without explicit Bootstrap:AdminEmails.");
-        }
     }
 
     internal static string MaskEmail(string? email)
