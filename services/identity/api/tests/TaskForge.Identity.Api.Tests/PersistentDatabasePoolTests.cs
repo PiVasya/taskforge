@@ -13,8 +13,25 @@ public sealed class PersistentDatabasePoolTests
         {
             ["ConnectionStrings:DefaultConnection"] = cs,
             ["Database:RequirePgEdge"] = pgEdge.ToString(),
+            ["Database:LocalHost"] = new NpgsqlConnectionStringBuilder(cs).Host,
             ["Database:MigrationJobOnly"] = migration.ToString()
         }).Build();
+
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    public void LocalDatabaseReadRequiresPgEdgeAndExplicitOptIn(
+        bool requirePgEdge, bool localIdentityReadEnabled, bool expected)
+    {
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Database:RequirePgEdge"] = requirePgEdge.ToString(),
+            ["Database:LocalIdentityReadEnabled"] = localIdentityReadEnabled.ToString()
+        }).Build();
+
+        Assert.Equal(expected, LocalDatabaseRead.Enabled(config));
+    }
 
     [Fact]
     public void RetentionNeverExpandsMaximumOrEnablesPoolingForMigrations()

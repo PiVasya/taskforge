@@ -38,8 +38,8 @@ def check():
     ]:
         assert (ROOT/name).is_file(), f'Missing K3s/YSQL source: {name}'
     # The GitHub graph is an explicit release gate, not a collection of independent builds.
-    release_gate = 'needs: [changes, k3s-manifests, dotnet-build, stateful-api-tests, frontend, runtime-tests, yugabyte-migrations]'
-    assert release_gate in text, 'Image publication must depend on source, API/SQL/Redis behavior, React, SQL/runners and YSQL gates'
+    release_gate = 'needs: [changes, k3s-manifests, dotnet-build, stateful-api-tests, frontend, runtime-tests, pgedge-migrations]'
+    assert release_gate in text, 'Image publication must depend on source, API/SQL/Redis behavior, React, SQL/runners and pgEdge gates'
     assert "needs.stateful-api-tests.result == 'success'" in text, 'Skipped SQL/Redis API integration must not authorize image publication'
     assert 'bash scripts/tests/stateful-api.sh' in text, 'Stateful API integration gate is missing'
     # Keep all Redis test fixtures on the same official image family. Service
@@ -51,10 +51,12 @@ def check():
         assert ci_redis in fixture_text, f'{fixture}: Redis image source differs from CI'
         assert not re.search(r'(?<![\w/])redis:7\.4-alpine\b', fixture_text), f'{fixture}: legacy Docker Hub test pull'
     for stage in ('start', 'create', 'migrate', 'verify', 'diagnose', 'cleanup'):
-        assert f'bash scripts/ci/yugabyte-smoke.sh {stage}' in text, f'Missing YSQL stage: {stage}'
-    assert 'name: Upload YugabyteDB diagnostics' in text
-    assert 'name: Destroy disposable database\n        if: always()' in text
-    assert 'name: Capture database diagnostics on failure\n        if: failure()' in text
+        assert f'bash scripts/ci/pgedge-smoke.sh {stage}' in text, f'Missing pgEdge stage: {stage}'
+    assert 'bash scripts/ci/pgedge-mesh-smoke.sh' in text, 'Three-primary Spock replication smoke test is missing'
+    assert "Database__LocalHost: '127.0.0.1'" in text, 'Disposable pgEdge migrations need a local host override'
+    assert 'name: Upload pgEdge diagnostics' in text
+    assert 'name: Destroy disposable pgEdge database\n        if: always()' in text
+    assert 'name: Capture pgEdge diagnostics on failure\n        if: failure()' in text
     assert text.count('runs-on: ubuntu-24.04') == 8, 'All CI runners must use a pinned Ubuntu image'
     assert 'actions/checkout@v4' not in text and 'actions/setup-dotnet@v4' not in text
     assert 'ghcr.io/${{ steps.owner.outputs.owner }}/taskforge-k3s-lab/' in text
@@ -81,8 +83,8 @@ def check():
     assert 'npm run test:ui:coverage' in text, 'React interactions must run before release'
     assert 'bash scripts/check-sql-go.sh' in text and 'bash scripts/tests/sandbox.sh' in text
     assert 'bash scripts/sql/test-engines.sh' in text, 'Real SQL/RabbitMQ integration must gate release'
-    assert 'scripts/tests/require-executed-tests.py' in text, 'Required YSQL integration must not silently skip'
-    print('PASS: branch triggers, eight CI jobs, incremental release, stateful API/runtime/YSQL gates and reports')
+    assert 'scripts/tests/require-executed-tests.py' in text, 'Required PostgreSQL integration must not silently skip'
+    print('PASS: branch triggers, eight CI jobs, incremental release, stateful API/runtime/pgEdge gates and reports')
 
 if __name__ == '__main__':
     try: check()

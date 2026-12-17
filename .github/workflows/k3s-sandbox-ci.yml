@@ -372,6 +372,8 @@ jobs:
       ASPNETCORE_ENVIRONMENT: Development
       Cluster__MultiNode: 'true'
       Database__RequirePgEdge: 'true'
+      Database__LocalHost: '127.0.0.1'
+      Database__LocalIdentityReadEnabled: 'true'
       Database__MigrationJobOnly: 'true'
       Database__MigrateOnStartup: 'true'
       Database__EnsureCreated: 'false'
