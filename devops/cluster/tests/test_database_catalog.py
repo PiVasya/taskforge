@@ -8,14 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from test_deploy import HERE, tf
+from test_deploy import example_yugabyte, tf
 import database_catalog as dc
 
 db = dc.db
 OLD, NEW, MEM = dc.ORIGINAL, dc.NATIVE, dc.MEMORY
-CFG = HERE/'cluster.example.json'
-
-
 def chart(c, mode, part, storage='50Gi'):
     prefix = c['database']['prefix']
     lines = '--ysql_enable_auth=true\n--memory_limit_hard_bytes=' + str((4 if mode in db.LARGE_PROFILES else 2) * dc.GIB) + '\n'
@@ -34,7 +31,11 @@ def chart(c, mode, part, storage='50Gi'):
 
 class CatalogTests(unittest.TestCase):
     def setUp(self):
-        self.c = db.load_config(CFG)
+        self.config_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.config_directory.cleanup)
+        self.config_path = Path(self.config_directory.name) / 'cluster.json'
+        self.config_path.write_text(json.dumps(example_yugabyte()))
+        self.c = db.load_config(self.config_path)
         self.state = {'metadata': {'resourceVersion': '1'}, 'data': {
             'phase': 'ready', 'chartVersion': '2026.1.2', 'universeUuid': 'same-db',
             'valuesHash': db.values_hash(self.c), 'other': 'preserve'}}
@@ -96,7 +97,7 @@ class CatalogTests(unittest.TestCase):
                             prepare=lambda c, d, src, dest, ts: ('chart.tgz', dest),
                             capacity_check=lambda *args, **kw: None, session_canary=lambda *args: None, check_memory_profiles=lambda *args: None), \
              patch.multiple(dc.maintenance, read=lambda *args: (None, self.record), assert_fenced=lambda *args: None):
-            dc.operate(CFG, object(), action)
+            dc.operate(self.config_path, object(), action)
 
     def test_isolation_forbids_apply_and_requires_rollback_for_same_universe(self):
         self.run_action('apply')

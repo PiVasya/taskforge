@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from test_deploy import config, example, tf
+from test_deploy import config, example, example_yugabyte, tf
 from test_schema_rollout import FenceKube
 import maintenance
 import database_catalog as dc
@@ -16,7 +16,7 @@ from rollout_watch import RolloutWatch, wait_recovery
 
 class RolloutTests(unittest.TestCase):
     def setUp(self):
-        self.c = example()
+        self.c = example_yugabyte()
         self.k = FenceKube(self.c)
         self.w = RolloutWatch(self.c, self.k)
         self.ns = self.c['namespace']
@@ -105,7 +105,7 @@ class RolloutTests(unittest.TestCase):
     def test_isolate_without_sql_and_require_verified_schema_before_resume(self):
         release = {'images': {}, 'releaseId':'test'}
         annotations = {config.CLUSTER_LABEL: self.c['clusterId']}
-        self.k.remember({'kind':'ConfigMap','metadata':{'name':'taskforge-yugabyte-state',
+        self.k.remember({'kind':'ConfigMap','metadata':{'name':tf.database_state_name(self.c),
             'namespace':self.db,'annotations':annotations},'data':{'phase':'ready','universeUuid':'pinned'}})
         for name in ['rabbitmq','redis','seaweedfs','tasks-api','solutions-api','local-gateway']:
             kind = 'DaemonSet' if name.endswith(('-api','gateway')) else 'Deployment'
@@ -133,3 +133,36 @@ class RolloutTests(unittest.TestCase):
                 schema.return_value = {s:'current' for s in tf.SERVICES}
                 action('resume')
                 self.assertIsNone(maintenance.read(self.c,self.k)[1])
+
+
+class PgEdgeRolloutWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.c = example()
+        self.k = FenceKube(self.c)
+        self.w = RolloutWatch(self.c, self.k)
+
+    def test_all_three_postgres_primaries_are_checked_on_their_configured_nodes(self):
+        self.w.check()
+        self.assertEqual(len(self.w.baseline), 3)
+        name = sorted(self.w.baseline)[0]
+        pod = self.k.objects['pod', name, self.c['dbNamespace']]
+        other_node = next(n['name'] for n in self.c['nodes'] if n['name'] != pod['spec']['nodeName'])
+        pod['spec']['nodeName'] = other_node
+        with self.assertRaisesRegex(ValueError, 'not on its configured database node'):
+            self.w.check()
+
+    def test_missing_postgres_primary_blocks_rollout(self):
+        self.w.check()
+        name = sorted(self.w.baseline)[0]
+        del self.k.objects['pod', name, self.c['dbNamespace']]
+        with self.assertRaisesRegex(ValueError, 'PostgreSQL primary unavailable or restarted.*missing'):
+            self.w.check()
+
+    def test_postgres_primary_restart_stops_the_current_wave(self):
+        self.w.start_wave(['tasks-api'])
+        name = sorted(self.w.baseline)[0]
+        pod = self.k.objects['pod', name, self.c['dbNamespace']]
+        pod['status']['containerStatuses'][0]['restartCount'] += 1
+        with self.assertRaisesRegex(ValueError, 'PostgreSQL primary unavailable or restarted'):
+            self.w.heartbeat()
+        self.assertTrue(self.w.stop.is_set())

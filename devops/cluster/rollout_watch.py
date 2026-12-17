@@ -20,9 +20,32 @@ def tservers(c, kube):
             if p['metadata']['name'] in expected}, expected
 
 
-def describe(pod):
+def postgres_nodes(c):
+    app_name = c['database']['appName']
+    return {f"{app_name}-{node['name']}-1": (f"{app_name}-{node['name']}", node['name'])
+            for node in c['nodes'] if node['roles']['database']}
+
+
+def database_pods(c, kube):
+    if c['database']['engine'] != 'pgedge':
+        return tservers(c, kube)
+    expected = postgres_nodes(c)
+    response = kube.get('pods', namespace=c['dbNamespace']) or {}
+    pods = {}
+    for pod in response.get('items', []):
+        name = pod.get('metadata', {}).get('name')
+        if name in expected and pod.get('metadata', {}).get('labels', {}).get('cnpg.io/cluster') == expected[name][0]:
+            pods[name] = pod
+    return pods, set(expected)
+
+
+def database_container(c):
+    return 'postgres' if c['database']['engine'] == 'pgedge' else 'yb-tserver'
+
+
+def describe(pod, container_name='yb-tserver'):
     container = next((v for v in pod.get('status', {}).get('containerStatuses', [])
-                      if v['name'] == 'yb-tserver'), {})
+                      if v['name'] == container_name), {})
     last = container.get('lastState', {}).get('terminated', {})
     now = container.get('state', {})
     reason = now.get('waiting', now.get('terminated', {})).get('reason', 'Running' if 'running' in now else '?')
@@ -39,7 +62,9 @@ class RolloutWatch:
 
     def check(self):
         try:
-            pods, expected = tservers(self.c, self.kube)
+            pods, expected = database_pods(self.c, self.kube)
+            container_name = database_container(self.c)
+            expected_nodes = postgres_nodes(self.c) if self.c['database']['engine'] == 'pgedge' else {}
             current = {}
             failed = []
             for name in sorted(expected):
@@ -48,16 +73,19 @@ class RolloutWatch:
                     failed.append(name+' missing')
                     continue
                 container = next((v for v in pod.get('status', {}).get('containerStatuses', [])
-                                  if v['name'] == 'yb-tserver'), {})
+                                  if v['name'] == container_name), {})
                 current[name] = (pod['metadata']['uid'], container.get('restartCount'))
+                if expected_nodes and pod.get('spec', {}).get('nodeName') != expected_nodes[name][1]:
+                    failed.append(name+' is not on its configured database node '+expected_nodes[name][1])
                 if (not ready(pod) or not container.get('ready') or
                         self.baseline is not None and current[name] != self.baseline[name]):
-                    failed.append(describe(pod))
-            require(not failed, 'TServer unavailable or restarted during rollout. '+', '.join(failed))
+                    failed.append(describe(pod, container_name))
+            label = 'PostgreSQL primary' if self.c['database']['engine'] == 'pgedge' else 'TServer'
+            require(not failed, label+' unavailable or restarted during rollout. '+', '.join(failed))
             if self.baseline is None:
                 self.baseline = current
                 for name in sorted(pods):
-                    log('DB baseline '+describe(pods[name]))
+                    log('DB baseline '+describe(pods[name], container_name))
         except BaseException:
             self.stop.set()
             raise
@@ -122,16 +150,18 @@ def wait_recovery(c, kube, timeout=600):
     deadline = time.monotonic()+timeout
     previous = None
     while True:
-        pods, expected = tservers(c, kube)
+        pods, expected = database_pods(c, kube)
+        container_name = database_container(c)
         snapshot = {}
         for name in sorted(expected):
             pod = pods.get(name)
-            log('Recovery '+(describe(pod) if pod else name+' missing'))
+            log('Recovery '+(describe(pod, container_name) if pod else name+' missing'))
             if pod and ready(pod):
                 snapshot[name] = (pod['metadata']['uid'], tuple(sorted(
-                    (v['name'], v['restartCount']) for v in pod['status']['containerStatuses'])))
+                    (v['name'], v.get('restartCount')) for v in pod.get('status', {}).get('containerStatuses', []))))
         if expected == set(snapshot) and previous == snapshot:
             return
-        require(time.monotonic() < deadline, 'TServers did not stabilize. Applications remain isolated. Inspect memory and DB health.')
+        label = 'PostgreSQL primaries' if c['database']['engine'] == 'pgedge' else 'TServers'
+        require(time.monotonic() < deadline, label+' did not stabilize. Applications remain isolated. Inspect memory and DB health.')
         previous = snapshot
         time.sleep(10)

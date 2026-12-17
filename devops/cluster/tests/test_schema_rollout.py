@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_deploy import RolloutKube, example, tf, config
+from test_deploy import RolloutKube, example, example_yugabyte, tf, config
 import maintenance
 import backup
 import schema_transition as schema
@@ -97,7 +97,7 @@ class FenceKube(RolloutKube):
 
 class MaintenanceTests(unittest.TestCase):
     def setUp(self):
-        self.c = example()
+        self.c = example_yugabyte()
         self.k = FenceKube(self.c)
         self.release = {'releaseId': 'fixture', 'images': {}}
         self.schema = {s: 'current' for s in tf.SERVICES}
@@ -202,7 +202,7 @@ class RolloutContractTests(unittest.TestCase):
         def configmap(name, namespace, data):
             kube.remember({'kind':'ConfigMap','metadata':{'name':name,'namespace':namespace,
                            'annotations':{config.CLUSTER_LABEL:c['clusterId']}},'data':data})
-        configmap('taskforge-yugabyte-state',c['dbNamespace'],{'phase':'ready','universeUuid':'fixture'})
+        configmap(tf.database_state_name(c),c['dbNamespace'],{'phase':'ready','universeUuid':'fixture'})
         configmap('taskforge-release',ns,{'release.json':json.dumps(self.release)})
         # This fixture starts after file storage cutover; schema rollout is independent.
         file_config = {'kind':'ConfigMap','metadata':{'name':'taskforge-app-config','namespace':ns},

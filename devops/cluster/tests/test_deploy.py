@@ -23,6 +23,21 @@ def example():
     return config.load(HERE / 'cluster.example.json')
 
 
+def example_yugabyte():
+    raw = json.loads((HERE / 'cluster.example.json').read_text())
+    raw['database'] = {
+        'engine': 'yugabyte',
+        'mode': 'new',
+        'release': 'taskforge-yb',
+        'prefix': 'taskforge-v2-yb',
+        'chartVersion': '2026.1.2',
+        'storageClass': 'local-path',
+        'masterStorage': '10Gi',
+        'tserverStorage': '30Gi',
+    }
+    return config.validate(raw)
+
+
 def nodes(c):
     return {'items': [{'metadata': {'name': n['name'], 'labels': {
         **config.node_labels(c, n), **({'node-role.kubernetes.io/control-plane': 'true'} if n['roles']['server'] else {})}},
@@ -58,6 +73,24 @@ class RolloutKube(MemoryKube):
         self.objects[('service', 'kubernetes', 'default')] = {'spec': {'type': 'ClusterIP', 'clusterIP': '10.53.0.1'}}
         self.objects[('endpoints', 'kubernetes', 'default')] = {'subsets': [{'addresses': [{'ip': n['vpnAddress']} for n in c['nodes']],
             'ports': [{'name': 'https', 'port': 6443}]}]}
+        if c['database']['engine'] == 'pgedge':
+            for node in c['nodes']:
+                if not node['roles']['database']:
+                    continue
+                cluster = f"{c['database']['appName']}-{node['name']}"
+                self.remember({'kind': 'Pod', 'metadata': {'name': cluster+'-1', 'namespace': c['dbNamespace'],
+                    'labels': {'cnpg.io/cluster': cluster}}, 'spec': {'nodeName': node['name']},
+                    'status': {'conditions': [{'type': 'Ready', 'status': 'True'}],
+                        'containerStatuses': [{'name': 'postgres', 'ready': True, 'restartCount': 0,
+                            'state': {'running': {}}}]}})
+        else:
+            prefix = c['database']['prefix'] + '-yb-tserver-'
+            for i in range(sum(n['roles']['database'] for n in c['nodes'])):
+                self.remember({'kind': 'Pod', 'metadata': {'name': prefix+str(i), 'namespace': c['dbNamespace']},
+                    'spec': {'nodeName': c['nodes'][i]['name']},
+                    'status': {'conditions': [{'type': 'Ready', 'status': 'True'}],
+                        'containerStatuses': [{'name': 'yb-tserver', 'ready': True, 'restartCount': 0,
+                            'state': {'running': {}}}]}})
 
     def get(self, kind, name=None, namespace=None):
         if kind == 'deployments,daemonsets':
@@ -65,6 +98,9 @@ class RolloutKube(MemoryKube):
                               if k in ('deployment', 'daemonset') and ns == namespace]}
         if kind == 'jobs':
             return {'items': [copy.deepcopy(v) for (k, n, ns), v in self.objects.items() if k == 'job' and ns == namespace]}
+        if kind == 'pods' and name is None:
+            return {'items': [copy.deepcopy(v) for (k, n, ns), v in self.objects.items()
+                              if k == 'pod' and ns == namespace]}
         return super().get('persistentvolumeclaim' if kind.lower()=='pvc' else kind.lower(), name, namespace)
 
     def remember(self, value):
@@ -74,6 +110,8 @@ class RolloutKube(MemoryKube):
             stored['metadata']['uid'] = 'uid-' + stored['metadata']['name']
         if stored['kind'] == 'DaemonSet':
             stored['status'] = {'desiredNumberScheduled': 1}
+        if stored['kind'] == 'Pod':
+            stored['metadata'].setdefault('uid', 'uid-' + stored['metadata']['name'])
         self.objects[(stored['kind'].lower(), stored['metadata']['name'], stored['metadata'].get('namespace'))] = stored
 
     def create(self, value):
@@ -604,15 +642,16 @@ class DeployTests(unittest.TestCase):
             kube = RolloutKube(c)
             real_run = subprocess.run
             def execute(args, **kw):
-                if len(args) > 2 and args[1] == str(tf.DATABASE) and args[2] in ('ensure', 'verify'):
+                database_manager = str(tf.database_manager(c))
+                if len(args) > 2 and args[1] == database_manager and args[2] in ('ensure', 'verify'):
                     kube.events.append(('database', args[2], ''))
                     if database_failure and args[2] == 'ensure':
                         raise ValueError('Database verification failed')
                     if args[2] == 'ensure':
-                        kube.remember({'kind': 'ConfigMap', 'metadata': {'name': 'taskforge-yugabyte-state', 'namespace': c['dbNamespace'],
+                        kube.remember({'kind': 'ConfigMap', 'metadata': {'name': tf.database_state_name(c), 'namespace': c['dbNamespace'],
                             'annotations': {config.CLUSTER_LABEL: c['clusterId']}}, 'data': {'phase': 'ready'}})
                     return subprocess.CompletedProcess(args, 0)
-                if len(args) > 2 and args[1] == str(tf.DATABASE) and args[2] == 'schema-status':
+                if len(args) > 2 and args[1] == database_manager and args[2] == 'schema-status':
                     current = {s: 'empty' for s in tf.SERVICES}
                     for job in kube.get('jobs', namespace=c['namespace'])['items']:
                         if job.get('status', {}).get('succeeded'):
