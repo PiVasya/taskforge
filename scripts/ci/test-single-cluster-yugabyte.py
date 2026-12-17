@@ -30,10 +30,26 @@ def load(name, file):
 m = load('single_cluster_yb', DIR/'manage.py')
 migration = load('single_cluster_transfer', DIR/'migrate.py')
 
+def load_yugabyte_config():
+    config = json.loads((ROOT/'devops/cluster/cluster.example.json').read_text())
+    config['database'] = {
+        'mode': 'new',
+        'release': 'taskforge-yb',
+        'prefix': 'taskforge-v2-yb',
+        'chartVersion': '2026.1.2',
+        'storageClass': 'local-path',
+        'masterStorage': '10Gi',
+        'tserverStorage': '30Gi',
+    }
+    with tempfile.NamedTemporaryFile('w', encoding='utf-8', suffix='.json') as fixture:
+        json.dump(config, fixture)
+        fixture.flush()
+        return m.load_config(fixture.name)
+
 
 class SingleCluster(unittest.TestCase):
     def setUp(self):
-        self.c = m.load_config(ROOT/'devops/cluster/cluster.example.json')
+        self.c = load_yugabyte_config()
         self.creds = {s: {'password': f'{i+1:064x}', 'salt': f'{i+1:032x}'} for i, s in enumerate(m.SERVICES)}
 
     def test_one_release_three_distinct_hosts_and_ready_private_sql_service(self):
@@ -420,7 +436,7 @@ class Transfer(unittest.TestCase):
             load_source.assert_not_called()
 
     def test_restore_refuses_same_universe_and_target_clients_before_writes(self):
-        c = m.load_config(ROOT/'devops/cluster/cluster.example.json')
+        c = load_yugabyte_config()
         with tempfile.TemporaryDirectory() as d:
             manifest = self.backup(d)
             with patch.object(migration, 'read_credentials', return_value={}), \
@@ -441,7 +457,7 @@ class Transfer(unittest.TestCase):
                 write.assert_not_called()
 
     def test_restore_refuses_partial_import_instead_of_resetting_database(self):
-        c = m.load_config(ROOT/'devops/cluster/cluster.example.json')
+        c = load_yugabyte_config()
         with tempfile.TemporaryDirectory() as d:
             self.backup(d)
             with patch.object(migration, 'read_credentials', return_value={}), \
