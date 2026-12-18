@@ -104,28 +104,29 @@ class Kube:
                     proc.kill()
                     proc.communicate()
 
-    def run(self, *args, data=None, timeout=60, silent=False, request_timeout='20s'):
-        # Never pass credentials as argv or let kubectl echo submitted secrets.
+    def run(self, *args, data=None, timeout=60, request_timeout='20s'):
+        # Never pass credentials as argv. Secrets travel via stdin, and kubectl
+        # does not echo submitted bodies, so stderr is always safe to surface.
         command = ['kubectl', '--kubeconfig', self.c['kubeconfig'], '--request-timeout=' + request_timeout, *args]
         if args[2:4] == ('rollout', 'status') and self.monitor.baseline is not None:
             return self.rollout(command, timeout)
         result = subprocess.run(command, input=json.dumps(data) if data is not None else None,
                                 text=True, capture_output=True, timeout=timeout, env=environment(self.c))
         if result.returncode:
-            if not silent and data is None:
+            if result.stderr.strip():
                 print(result.stderr.strip(), file=sys.stderr)
-            raise ValueError('Kubernetes operation failed: ' + args[0])
+            raise ValueError('Kubernetes operation failed: ' + ' '.join(str(arg) for arg in args))
         return result.stdout.strip()
 
     def get(self, kind, name=None, namespace=None):
         args = [*(('-n', namespace) if namespace else ()), 'get', kind, *([name] if name else []), '-o', 'json']
         if name:
             args.append('--ignore-not-found')
-        output = self.run(*args, silent=kind.lower() == 'secret')
+        output = self.run(*args)
         return json.loads(output) if output else None
 
     def create(self, value):
-        return self.run('create', '-f', '-', data=value, silent=True)
+        return self.run('create', '-f', '-', data=value)
 
     def apply(self, value):
         return self.run('apply', '-f', '-', data=value, timeout=120, request_timeout='60s')
@@ -636,14 +637,31 @@ def migrate(c, kube, path, *, selected=None):
         with step('Migration / '+name):
             old = check_object_owner(c, kube, value)
             if old:
-                require(not old.get('status', {}).get('failed'), 'Migration Job failed; inspect before retrying: ' + name)
+                if old.get('status', {}).get('failed'):
+                    print('Previous migration Job failed; logs follow.', flush=True)
+                    try:
+                        print(kube.run('-n', c['namespace'], 'logs', 'job/' + name, '--tail=200',
+                                       '--all-containers=true', timeout=60), flush=True)
+                    except ValueError:
+                        pass
+                    require(False, 'Migration Job failed; inspect before retrying: ' + name)
                 if old.get('status', {}).get('succeeded'):
                     print('Already migrated: ' + name, flush=True)
                     continue
             else:
                 kube.create(value)
             print('Migrating: ' + name, flush=True)
-            kube.run('-n', c['namespace'], 'wait', '--for=condition=complete', 'job/' + name, '--timeout=900s', timeout=920, request_timeout='0')
+            try:
+                kube.run('-n', c['namespace'], 'wait', '--for=condition=complete', 'job/' + name,
+                         '--timeout=900s', timeout=920, request_timeout='0')
+            except ValueError:
+                print('Migration Job did not complete; logs follow.', flush=True)
+                try:
+                    print(kube.run('-n', c['namespace'], 'logs', 'job/' + name, '--tail=200',
+                                   '--all-containers=true', timeout=60), flush=True)
+                except ValueError:
+                    pass
+                raise
 
 
 @step('Prune retired workloads')
@@ -1485,8 +1503,6 @@ if __name__ == '__main__':
     try:
         raise SystemExit(main())
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
-        # Subprocess output may include user secrets; only our validated stage
-        # messages and return codes reach the terminal here.
-        message = str(error) if isinstance(error, ValueError) else type(error).__name__
+        message = str(error) or type(error).__name__
         print('BLOCKED: ' + message, file=sys.stderr)
         raise SystemExit(2)

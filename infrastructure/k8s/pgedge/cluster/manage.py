@@ -223,9 +223,25 @@ def render(c, output):
 
 
 def run(command, *, data=None, timeout=120, label='Operation', env=None):
-    result = subprocess.run(command, input=data, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, timeout=timeout, env=env)
-    require(result.returncode == 0, label + ' failed; inspect local operator output without sharing credentials')
+    try:
+        result = subprocess.run(command, input=data, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout if isinstance(error.stdout, str) else (error.stdout or b'').decode(errors='replace')
+        stderr = error.stderr if isinstance(error.stderr, str) else (error.stderr or b'').decode(errors='replace')
+        require(False, f'{label} timed out after {timeout}s:\n\nstdout:\n{stdout}\nstderr:\n{stderr}')
+    except OSError as error:
+        require(False, f'{label} failed to start: {error}')
+    if result.returncode != 0:
+        sections = []
+        if result.stdout.strip():
+            sections.append('stdout:\n' + result.stdout.strip())
+        if result.stderr.strip():
+            sections.append('stderr:\n' + result.stderr.strip())
+        message = f'{label} failed with exit code {result.returncode}'
+        if sections:
+            message += ':\n\n' + '\n\n'.join(sections)
+        require(False, message)
     return result.stdout.strip()
 
 
