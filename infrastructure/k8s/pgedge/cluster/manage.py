@@ -403,10 +403,16 @@ def database_exists(c, node, database):
 
 
 def peer_dsn(c, node, database):
+    # The projected ca.crt is the pgEdge CLIENT CA. CloudNativePG signs each
+    # server's certificate with its own per-cluster CA, so verify-ca against
+    # the projected root can never succeed. The chart's own Spock subscriptions
+    # connect with sslmode=require and this client certificate; the server
+    # still authenticates the client through pg_hba cert mapping, and the
+    # channel stays TLS-encrypted.
     return (f"host={node_hostname(c, node)} port=5432 dbname={database} user=pgedge "
-            'sslmode=verify-ca sslrootcert=/projected/pgedge/certificates/ca.crt '
             'sslcert=/projected/pgedge/certificates/tls.crt '
-            'sslkey=/projected/pgedge/certificates/tls.key')
+            'sslkey=/projected/pgedge/certificates/tls.key '
+            'sslmode=require')
 
 
 def create_service_databases(c):
