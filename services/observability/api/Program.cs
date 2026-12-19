@@ -32,6 +32,8 @@ builder.Services.AddTaskForgeRedisCache(builder.Configuration, "observability-ap
 builder.Services.AddHealthChecks();
 builder.Services.AddSingleton<PageViewQueue>();
 builder.Services.AddHostedService<PageViewQueue>(sp => sp.GetRequiredService<PageViewQueue>());
+if (ClusterDatabaseTelemetryWorker.Enabled(builder.Configuration))
+    builder.Services.AddHostedService<ClusterDatabaseTelemetryWorker>();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();

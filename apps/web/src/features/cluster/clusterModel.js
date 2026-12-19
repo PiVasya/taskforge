@@ -13,6 +13,15 @@ export function dateTime(value) {
   const time = value ? new Date(value) : null;
   return time && Number.isFinite(time.getTime()) ? time.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : DASH;
 }
+export function duration(value) {
+  const seconds = number(value);
+  if (seconds === null || seconds < 0) return DASH;
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor(seconds % 86400 / 3600);
+  const minutes = Math.floor(seconds % 3600 / 60);
+  return `${days ? `${days} д ` : ''}${hours} ч ${minutes} мин`;
+}
+
 export function percent(used, total) {
   const u = number(used), t = number(total);
   return u !== null && u >= 0 && t !== null && t > 0 ? Math.max(0, Math.min(100, u / t * 100)) : null;

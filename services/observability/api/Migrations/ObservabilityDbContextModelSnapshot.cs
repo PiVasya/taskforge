@@ -39,6 +39,10 @@ namespace TaskForge.Observability.Api.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("DetailsJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.Property<string>("NodeId")
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
@@ -88,6 +92,28 @@ namespace TaskForge.Observability.Api.Migrations
                         {
                             t.HasCheckConstraint("CK_ClusterControlStates_Singleton", "\"Id\" = 1");
                         });
+                });
+
+            modelBuilder.Entity("TaskForge.Observability.Api.Domain.ClusterDatabaseObservation", b =>
+                {
+                    b.Property<string>("NodeId")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<string>("ReportJson")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("ReportedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("bigint");
+
+                    b.HasKey("NodeId");
+
+                    b.ToTable("ClusterDatabaseObservations", (string)null);
                 });
 
             modelBuilder.Entity("TaskForge.Observability.Api.Domain.ClusterNodeObservation", b =>

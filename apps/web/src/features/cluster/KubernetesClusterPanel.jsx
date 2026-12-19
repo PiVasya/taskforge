@@ -47,8 +47,11 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
   const activePods = pods.filter(p => p.phase !== 'Succeeded');
   const readyPods = activePods.filter(p => p.ready && p.phase === 'Running' && !p.deletionTimestamp).length;
   const workloadProblems = workloads.filter(w => w.desired === 0 || w.ready < w.desired || w.available < w.desired);
-  const dbWorkloads = workloads.filter(w => w.namespace === databaseNamespace && /yb-(master|tserver)/.test(w.name));
-  const dbReady = dbWorkloads.length >= 2 && dbWorkloads.every(w => w.desired > 0 && w.ready === w.desired);
+  const pgEdge = data?.databaseEngine === 'pgedge';
+  const dbWorkloads = workloads.filter(w => w.namespace === databaseNamespace && (pgEdge || /yb-(master|tserver)/.test(w.name)));
+  const dbReady = pgEdge
+    ? data.databaseClusters?.length > 0 && data.databaseClusters.every(c => c.ready)
+    : dbWorkloads.length >= 2 && dbWorkloads.every(w => w.desired > 0 && w.ready === w.desired);
   const healthy = !!data && !error && nodes.length > 0 && readyNodes === nodes.length && nodes.every(n => !n.warnings?.length)
     && readyPods === activePods.length && workloadProblems.length === 0 && dbReady;
   const visiblePods = pods.filter(p => (scope === 'all' || p.namespace === scope) && (!issuesOnly || (!p.ready && p.phase !== 'Succeeded') || p.deletionTimestamp));
@@ -93,14 +96,14 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
       </div>
     </div>
     {error && <div role="alert" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{error}</div>}
-    <ClusterTopologyPanel auto={auto} />
+    <ClusterTopologyPanel auto={auto} snapshot={data} />
     {!data ? <section className="tf-cluster-panel"><Empty>{loading ? 'Получаем состояние Kubernetes…' : 'Kubernetes API недоступен. Проверьте observability-api, RBAC и сеть.'}</Empty></section> : <>
       <div className="tf-cluster-callout"><Server size={17} />Состояние всех узлов и сервисов из общего Kubernetes API. Готовность Pod не заменяет проверку работы приложения и базы данных.</div>
       <section className="tf-cluster-overview" aria-label="Сводка Kubernetes">
         <Overview icon={Server} label="Узлы Ready" value={`${readyNodes}/${nodes.length}`} hint="Фактические узлы" good={nodes.length > 0 && readyNodes === nodes.length} />
         <Overview icon={Box} label="Pod готовы" value={`${readyPods}/${activePods.length}`} hint="Без завершённых Jobs" good={readyPods === activePods.length} />
         <Overview icon={Activity} label="Workload готовы" value={`${workloads.length - workloadProblems.length}/${workloads.length}`} hint="Deployment, DaemonSet и StatefulSet" good={workloadProblems.length === 0} />
-        <Overview icon={Database} label="YugabyteDB" value={dbReady ? 'Pod готовы' : 'Проверить'} hint="Готовность master / tserver, не SQL health" good={dbReady} />
+        <Overview icon={Database} label={pgEdge ? 'pgEdge / CNPG' : 'YugabyteDB'} value={dbReady ? 'Готово' : 'Проверить'} hint={pgEdge ? 'CNPG Cluster readiness; Spock показан по нодам' : 'Готовность master / tserver, не SQL health'} good={dbReady} />
       </section>
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Серверы</h2><Tag>{nodes.length} узел(ов)</Tag></div>
@@ -114,14 +117,14 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
             <div className="tf-cluster-muted">{node.osImage || '—'} · {node.architecture || '—'}</div>
             <div className="tf-cluster-muted mt-1">{node.kubeletVersion || '—'} · создан {dateTime(node.createdAt)}</div>
             {node.warnings?.map(w => <Tag key={w} tone="warn">{w}</Tag>)}
-            <p className="tf-cluster-muted mt-3">Текущая загрузка CPU/RAM не измеряется в этом режиме.</p>
+            <p className="tf-cluster-muted mt-3">Текущие CPU, RAM, disk, uptime и температура находятся в карточке Node Agent выше; здесь показаны ёмкость и allocatable из Kubernetes.</p>
           </div>)}
           {!nodes.length && <Empty>Узлы не найдены.</Empty>}
         </div>
       </section>
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Микросервисы и базы данных</h2><div className="flex flex-wrap gap-3 items-center">
-          <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? 'YugabyteDB' : ns}</option>)}</select>
+          <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? (pgEdge ? 'pgEdge / PostgreSQL' : 'YugabyteDB') : ns}</option>)}</select>
           <label className="flex items-center gap-2"><input type="checkbox" checked={issuesOnly} onChange={e => setIssuesOnly(e.target.checked)} /> Только проблемы</label>
         </div></div>
         <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Workload</th><th>Тип</th><th>Ready / желаемое</th><th>Состояние</th></tr></thead><tbody>

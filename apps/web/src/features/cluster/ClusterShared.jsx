@@ -33,14 +33,14 @@ export function Metric({ label, value, hint }) {
   return <div className="tf-cluster-metric"><span>{label}</span><strong>{value ?? DASH}</strong>{hint && <small>{hint}</small>}</div>;
 }
 
-export function ResourceBar({ label, used, total, hint }) {
+export function ResourceBar({ label, used, total, hint, unit = 'bytes' }) {
   const pct = percent(used, total);
   return <div className="tf-cluster-resource">
     <div><span>{label}</span><strong>{pct === null ? 'Нет измерения' : `${Math.round(pct)}%`}</strong></div>
     {pct !== null && <div className="tf-cluster-meter" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
       <span className={pct >= 90 ? 'is-bad' : pct >= 75 ? 'is-warn' : ''} style={{ width: `${pct}%` }} />
     </div>}
-    <small>{pct === null ? 'Агент не передаёт эти данные' : `${bytes(used)} из ${bytes(total)}`}{hint && pct !== null ? ` · ${hint}` : ''}</small>
+    <small>{pct === null ? 'Агент не передаёт эти данные' : unit === 'percent' ? `${Math.round(used)}% из 100%` : `${bytes(used)} из ${bytes(total)}`}{hint && pct !== null ? ` · ${hint}` : ''}</small>
   </div>;
 }
 

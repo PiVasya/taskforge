@@ -17,6 +17,7 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
     internal const string AppNamespace = "taskforge-k3s-lab";
     internal const string DbNamespace = "taskforge-k3s-lab-db";
     private readonly string[] _namespaces = ReadNamespaceConfiguration(configuration);
+    private readonly string _databaseEngine = ReadDatabaseEngine(configuration);
     internal const int PerLogBytes = 2 * 1024 * 1024;
     internal const int TotalLogBytes = 256 * 1024 * 1024;
     private readonly SemaphoreSlim _archiveGate = new(1, 1);
@@ -34,6 +35,14 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         if (!Valid(app) || !Valid(database) || app == database)
             throw new InvalidOperationException("Configure two distinct Kubernetes telemetry namespaces.");
         return [app!, database!];
+    }
+
+    internal static string ReadDatabaseEngine(IConfiguration configuration)
+    {
+        var engine = configuration["KubernetesTelemetry:DatabaseEngine"] ?? "yugabyte";
+        if (engine is not ("yugabyte" or "pgedge"))
+            throw new InvalidOperationException("KubernetesTelemetry:DatabaseEngine must be yugabyte or pgedge.");
+        return engine;
     }
 
     internal static HttpClientHandler CreateHandler() => new()
@@ -71,8 +80,13 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings);
     internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available);
     internal sealed record Event(string Namespace, string? Type, string? Reason, string? Object, string? Message, string? At, int Count);
+    internal sealed record DatabaseCluster(string Namespace, string Name, string Phase, int Instances, int ReadyInstances,
+        string? CurrentPrimary, bool Ready);
+    internal sealed record VolumeClaim(string Namespace, string Name, string? NodeId, string Phase, string? Capacity,
+        string? StorageClass, string[] PodNames);
     internal sealed record Snapshot(string Mode, DateTimeOffset GeneratedAt, Node[] Nodes, Pod[] Pods, Workload[] Workloads, Event[] Events,
-        string AppNamespace, string DatabaseNamespace);
+        string AppNamespace, string DatabaseNamespace, string DatabaseEngine, DatabaseCluster[] DatabaseClusters,
+        VolumeClaim[] VolumeClaims, string StorageNote);
     internal sealed record LogResult(string Path, string Status, int Bytes, bool MayBeTruncated);
 
     internal async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct)
@@ -83,16 +97,24 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         var statefulTask = ReadNamespacesAsync("apis/apps/v1", "statefulsets", ct);
         var daemonTask = ReadNamespacesAsync("apis/apps/v1", "daemonsets", ct);
         var eventTask = ReadNamespacesAsync("api/v1", "events", ct);
-        await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, daemonTask, eventTask);
+        var claimTask = ReadNamespacesAsync("api/v1", "persistentvolumeclaims", ct);
+        var clusterTask = _databaseEngine == "pgedge"
+            ? ListAsync($"apis/postgresql.cnpg.io/v1/namespaces/{_namespaces[1]}/clusters", ct)
+            : Task.FromResult<JsonElement[]>([]);
+        await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, daemonTask, eventTask, claimTask, clusterTask);
+        var podItems = await podsTask;
+        var pods = podItems.Select(ParsePod).OrderBy(p => p.Namespace).ThenBy(p => p.Name).ToArray();
         return new Snapshot("kubernetes", DateTimeOffset.UtcNow,
-            (await nodeTask).Select(ParseNode).OrderBy(n => n.Id).ToArray(),
-            (await podsTask).Select(ParsePod).OrderBy(p => p.Namespace).ThenBy(p => p.Name).ToArray(),
+            (await nodeTask).Select(ParseNode).OrderBy(n => n.Id).ToArray(), pods,
             (await deploymentTask).Select(x => ParseWorkload(x, "Deployment"))
                 .Concat((await statefulTask).Select(x => ParseWorkload(x, "StatefulSet")))
                 .Concat((await daemonTask).Select(x => ParseWorkload(x, "DaemonSet")))
                 .OrderBy(x => x.Namespace).ThenBy(x => x.Name).ToArray(),
             (await eventTask).Select(ParseEvent).OrderByDescending(x => x.At, StringComparer.Ordinal).Take(100).ToArray(),
-            _namespaces[0], _namespaces[1]);
+            _namespaces[0], _namespaces[1], _databaseEngine,
+            (await clusterTask).Select(ParseDatabaseCluster).OrderBy(x => x.Name).ToArray(),
+            (await claimTask).Select(x => ParseVolumeClaim(x, podItems)).OrderBy(x => x.Namespace).ThenBy(x => x.Name).ToArray(),
+            "Готовность SeaweedFS Pod/PVC не доказывает побайтовую синхронизацию объектов. Проверяйте репликацию и audit отдельно.");
     }
 
     private async Task<JsonElement[]> ReadNamespacesAsync(string prefix, string resource, CancellationToken ct)
@@ -110,7 +132,12 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
             using var client = clients.CreateClient(ClientName);
             using var request = await RequestAsync(path + "?limit=500" + (next == null ? "" : "&continue=" + Uri.EscapeDataString(next)), ct);
             using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
-            response.EnsureSuccessStatusCode();
+            if (!response.IsSuccessStatusCode)
+            {
+                var detail = await response.Content.ReadAsStringAsync(ct);
+                if (detail.Length > 8000) detail = detail[..8000];
+                throw new HttpRequestException($"Kubernetes GET {path} returned {(int)response.StatusCode} {response.ReasonPhrase}: {detail}");
+            }
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
             items.AddRange(Items(document.RootElement, "items").Select(x => x.Clone()));
@@ -267,6 +294,27 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
                 Int(status, "desiredNumberScheduled"), Int(status, "numberReady"), Int(status, "numberAvailable"));
         return new Workload(Text(meta, "namespace") ?? "", kind, Text(meta, "name") ?? "unknown", Int(spec, "replicas", 1), Int(status, "readyReplicas"),
             Int(status, "availableReplicas", Int(status, "readyReplicas")));
+    }
+
+    internal static DatabaseCluster ParseDatabaseCluster(JsonElement x)
+    {
+        var meta = Field(x, "metadata"); var spec = Field(x, "spec"); var status = Field(x, "status");
+        var instances = Int(spec, "instances", 1); var ready = Int(status, "readyInstances");
+        var phase = Text(status, "phase") ?? "Unknown";
+        return new DatabaseCluster(Text(meta, "namespace") ?? "", Text(meta, "name") ?? "unknown", phase,
+            instances, ready, Text(status, "currentPrimary"), instances > 0 && ready >= instances && phase.Contains("healthy", StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static VolumeClaim ParseVolumeClaim(JsonElement x, JsonElement[] pods)
+    {
+        var meta = Field(x, "metadata"); var spec = Field(x, "spec"); var status = Field(x, "status");
+        var ns = Text(meta, "namespace") ?? ""; var name = Text(meta, "name") ?? "unknown";
+        var users = pods.Where(p => Text(Field(p, "metadata"), "namespace") == ns && Items(Field(p, "spec"), "volumes")
+            .Any(v => Text(Field(v, "persistentVolumeClaim"), "claimName") == name)).ToArray();
+        var node = Text(Field(meta, "labels"), "taskforge.io/node") ?? users.Select(p => Text(Field(p, "spec"), "nodeName"))
+            .FirstOrDefault(value => !string.IsNullOrEmpty(value));
+        return new VolumeClaim(ns, name, node, Text(status, "phase") ?? "Unknown", Text(Field(status, "capacity"), "storage"),
+            Text(spec, "storageClassName"), users.Select(p => Text(Field(p, "metadata"), "name") ?? "unknown").OrderBy(x => x, StringComparer.Ordinal).ToArray());
     }
 
     internal static Event ParseEvent(JsonElement x)

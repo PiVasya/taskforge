@@ -33,5 +33,17 @@ public sealed class ClusterControlAudit
     public Guid ActorId { get; set; }
     public string Action { get; set; } = "";
     public string? NodeId { get; set; }
+    public string DetailsJson { get; set; } = "{}";
     public DateTimeOffset CreatedAt { get; set; }
+}
+
+// Each pgEdge-bound Observability API samples only its own local primary. Rows
+// are keyed by physical node and replicate through the existing Observability DB;
+// Node Agent never receives database credentials.
+public sealed class ClusterDatabaseObservation
+{
+    public string NodeId { get; set; } = "";
+    public long Version { get; set; }
+    public DateTimeOffset ReportedAt { get; set; }
+    public string ReportJson { get; set; } = "{}";
 }

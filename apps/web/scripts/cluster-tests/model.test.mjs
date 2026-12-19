@@ -23,6 +23,13 @@ test('boolean, whitespace and object metrics are not measurements', () => {
   assert.equal(model.bytes(1024), '1 КБ');
 });
 
+test('uptime uses real seconds and keeps missing values unknown', () => {
+  assert.equal(model.duration(null), model.DASH);
+  assert.equal(model.duration(-1), model.DASH);
+  assert.equal(model.duration(0), '0 ч 0 мин');
+  assert.equal(model.duration(90061), '1 д 1 ч 1 мин');
+});
+
 test('invalid timestamps remain unknown', () => {
   for (const input of [null, undefined, '', 'not a date']) assert.equal(model.dateTime(input), model.DASH);
   assert.notEqual(model.dateTime('2026-12-08T09:00:00Z'), model.DASH);

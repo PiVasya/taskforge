@@ -324,7 +324,9 @@ function nodeAgent(objects,c){
   const ownCompute=EXECUTION_IMAGES.map(base=>workloadName(base,node.name));
   const controls=node.roles.compute?[{apiGroups:['apps'],resources:['deployments','deployments/scale'],resourceNames:ownCompute,verbs:['patch']}]:[];
   objects.infra.push({apiVersion:'v1',kind:'ServiceAccount',metadata:{name:account,namespace:c.namespace},automountServiceAccountToken:false},
-   ...role('ClusterRole',`${c.namespace}-${name}`,null,[{apiGroups:[''],resources:['nodes'],resourceNames:[node.name],verbs:['get']}]),
+   ...role('ClusterRole',`${c.namespace}-${name}`,null,[
+    {apiGroups:[''],resources:['nodes'],resourceNames:[node.name],verbs:['get','patch']},
+    {apiGroups:[''],resources:['nodes/proxy','nodes/stats'],resourceNames:[node.name],verbs:['get']}]),
    ...role('Role',name,c.namespace,[...read,...controls]),...role('Role',name,c.dbNamespace,read));
   const agent=clone(oldAgent);agent.metadata.name=name;agent.metadata.labels={[owner]:node.name};
   agent.spec.selector.matchLabels[owner]=node.name;
@@ -333,10 +335,13 @@ function nodeAgent(objects,c){
   const container=pod.containers[0];
   container.env=container.env.filter(e=>!['NODE_ID','CLUSTER_CONTROL_URLS','CLUSTER_TRAFFIC_PROBES','CLUSTER_AGENT_TOKEN_FILE'].includes(e.name));
   container.env.push({name:'NODE_ID',value:node.name},{name:'SINGLE_CLUSTER',value:'true'},
+   {name:'HOST_REPORT_FILE',value:'/var/lib/taskforge/node-agent/host-report.json'},
    {name:'CLUSTER_CONTROL_URLS',valueFrom:{configMapKeyRef:{name,key:'CLUSTER_CONTROL_URLS',optional:true}}},
    {name:'CLUSTER_TRAFFIC_PROBES',valueFrom:{configMapKeyRef:{name,key:'CLUSTER_TRAFFIC_PROBES',optional:true}}},
    {name:'CLUSTER_AGENT_TOKEN_FILE',value:'/var/run/secrets/taskforge-node-agent/agent-token'});
   pod.volumes.find(v=>v.name==='agent-credentials').projected.sources[0].secret.name=name;
+  container.volumeMounts.push({name:'host-telemetry',mountPath:'/var/lib/taskforge/node-agent',readOnly:true});
+  pod.volumes.push({name:'host-telemetry',hostPath:{path:'/var/lib/taskforge/node-agent',type:'DirectoryOrCreate'}});
   objects.apps.push(agent);
  }
 }
@@ -398,6 +403,7 @@ export function buildClusterManifests(config,imageMap){
  const pgEdgeDatabase=config.database?.engine==='pgedge';
  Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',Database__RequirePgEdge:String(pgEdgeDatabase),Database__LocalIdentityReadEnabled:String(pgEdgeDatabase),AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
   KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,
+  KubernetesTelemetry__DatabaseEngine:config.database.engine,
   S3__PublicEndpoint:config.publicUrl.replace(/\/$/,''),Jwt__Issuer:`TaskForge/${config.clusterName}`,Jwt__Audience:`TaskForge/${config.clusterName}`});
  if(pgEdgeDatabase){
   const appEgress=files.infra.find(x=>x.kind==='NetworkPolicy'&&x.metadata.name==='sandbox-no-external-egress');
@@ -496,9 +502,15 @@ export function buildClusterManifests(config,imageMap){
    spec:{podSelector:{matchLabels:{app:'local-gateway'}},policyTypes:['Ingress'],ingress:[{ports:[{protocol:'TCP',port:8080}]}]}});
  }
  nodeAgent(files,config);
- // Observability must see DaemonSets and local Pods in the shared namespaces.
- for(const r of files.infra.filter(r=>r.kind==='Role'&&r.metadata.name.endsWith('observability-read')))
-  for(const rule of r.rules)if(rule.apiGroups.includes('apps')&&!rule.resources.includes('daemonsets'))rule.resources.push('daemonsets');
+ // Observability sees local Pods, storage claims and (only for pgEdge) CNPG
+ // Cluster resources. The Yugabyte profile never queries the CNPG CRD.
+ for(const r of files.infra.filter(r=>r.kind==='Role'&&r.metadata.name.endsWith('observability-read'))){
+  for(const rule of r.rules){
+   if(rule.apiGroups.includes('apps')&&!rule.resources.includes('daemonsets'))rule.resources.push('daemonsets');
+   if(rule.apiGroups.includes('')&&rule.resources.includes('pods')&&!rule.resources.includes('persistentvolumeclaims'))rule.resources.push('persistentvolumeclaims');
+  }
+  if(pgEdgeDatabase&&r.metadata.namespace===config.dbNamespace)r.rules.push({apiGroups:['postgresql.cnpg.io'],resources:['clusters'],verbs:['get','list']});
+ }
  for(const job of files.jobs){
   job.metadata.name=job.metadata.name.replace(/-lab1$/,`-${config.releaseId}`);
   job.spec.template.spec.nodeSelector={[member]:'true','taskforge.io/full-api':'true'};

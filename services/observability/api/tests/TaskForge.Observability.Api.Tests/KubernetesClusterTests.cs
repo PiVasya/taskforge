@@ -85,6 +85,43 @@ public sealed class KubernetesClusterTests
         Assert.Equal(new[] { "taskforge-v2", "taskforge-v2-db" }, KubernetesClusterService.ReadNamespaceConfiguration(config));
     }
 
+    [Fact]
+    public void PgEdgeParsesCnpgAndSeaweedClaimWithoutInventingSyncHealth()
+    {
+        using var cluster = JsonDocument.Parse("""
+            {"metadata":{"namespace":"taskforge-v2-db","name":"taskforge-pg-node-a"},"spec":{"instances":1},
+             "status":{"phase":"Cluster in healthy state","readyInstances":1,"currentPrimary":"taskforge-pg-node-a-1"}}
+            """);
+        var parsed = KubernetesClusterService.ParseDatabaseCluster(cluster.RootElement);
+        Assert.True(parsed.Ready);
+        Assert.Equal("taskforge-pg-node-a-1", parsed.CurrentPrimary);
+
+        using var claim = JsonDocument.Parse("""
+            {"metadata":{"namespace":"taskforge-v2","name":"seaweedfs-data"},"spec":{"storageClassName":"local-path"},
+             "status":{"phase":"Bound","capacity":{"storage":"20Gi"}}}
+            """);
+        using var pod = JsonDocument.Parse("""
+            {"metadata":{"namespace":"taskforge-v2","name":"seaweedfs-abc"},"spec":{"nodeName":"node-a",
+             "volumes":[{"persistentVolumeClaim":{"claimName":"seaweedfs-data"}}]}}
+            """);
+        var volume = KubernetesClusterService.ParseVolumeClaim(claim.RootElement, [pod.RootElement]);
+        Assert.Equal("node-a", volume.NodeId);
+        Assert.Equal("seaweedfs-abc", Assert.Single(volume.PodNames));
+    }
+
+    [Fact]
+    public void CnpgTelemetryIsOptInForPgEdgeOnly()
+    {
+        var pg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["KubernetesTelemetry:DatabaseEngine"] = "pgedge" }).Build();
+        var old = new ConfigurationBuilder().Build();
+        Assert.Equal("pgedge", KubernetesClusterService.ReadDatabaseEngine(pg));
+        Assert.Equal("yugabyte", KubernetesClusterService.ReadDatabaseEngine(old));
+        var invalid = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["KubernetesTelemetry:DatabaseEngine"] = "postgres" }).Build();
+        Assert.Throws<InvalidOperationException>(() => KubernetesClusterService.ReadDatabaseEngine(invalid));
+    }
+
     [Theory]
     [InlineData("taskforge-v2", null)]
     [InlineData(null, "taskforge-v2-db")]

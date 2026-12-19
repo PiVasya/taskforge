@@ -151,7 +151,14 @@ func (c *cloudflare) remove(ctx context.Context, record cfRecord, change dnsChan
 
 type controlView struct {
 	dnsInput
-	OwnerTag string `json:"ownerTag"`
+	OwnerTag        string            `json:"ownerTag"`
+	Generation      int64             `json:"generation"`
+	LocalFullAPI    bool              `json:"localFullApi"`
+	LocalCompute    bool              `json:"localCompute"`
+	LocalEnabled    bool              `json:"localEnabled"`
+	LocalDraining   bool              `json:"localDraining"`
+	ComputeReplicas map[string]int    `json:"computeReplicas"`
+	ComputeRestarts map[string]string `json:"computeRestarts"`
 }
 
 type controlReader func(context.Context) (controlView, error)

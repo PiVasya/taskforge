@@ -32,11 +32,18 @@ test('all APIs and public site run as a full group on every full-api node',()=>{
  assert.ok(m.jobs.every(o=>o.metadata.name.endsWith('-r-test')));
 });
 test('pgEdge release enables the local primary read policy without Yugabyte follower reads',()=>{
- const m=buildClusterManifests(config(),images);
+ const c=config(),m=buildClusterManifests(c,images);
  const env=m.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config').data;
  assert.equal(env.Database__RequirePgEdge,'true');
  assert.equal(env.Database__LocalIdentityReadEnabled,'true');
  assert.ok(!Object.keys(env).some(k=>k.includes('yb_read_from_followers')||k.includes('default_transaction_read_only')||k==='Database__DisplayFollowerReads'));
+ assert.equal(env.KubernetesTelemetry__DatabaseEngine,'pgedge');
+ const roles=m.infra.filter(o=>o.kind==='Role'&&o.metadata.name.endsWith('observability-read'));
+ assert.ok(roles.filter(r=>r.metadata.namespace===c.dbNamespace).every(r=>r.rules.some(rule=>rule.apiGroups.includes('postgresql.cnpg.io')&&rule.resources.includes('clusters'))));
+ assert.ok(!roles.filter(r=>r.metadata.namespace===c.namespace).some(r=>r.rules.some(rule=>rule.apiGroups.includes('postgresql.cnpg.io'))));
+ assert.ok(roles.every(r=>r.rules.some(rule=>rule.resources.includes('persistentvolumeclaims'))));
+ const yc=config();yc.database={engine:'yugabyte'};const ym=buildClusterManifests(yc,images);
+ assert.ok(!ym.infra.filter(o=>o.kind==='Role').some(r=>r.rules.some(rule=>rule.apiGroups.includes('postgresql.cnpg.io'))));
 });
 test('node tasks and top energy has one standalone endpoint per full API node and no shared-secret or remote fallback',()=>{
  const c=config();c.nodes[2].roles.fullApi=true;
@@ -190,7 +197,12 @@ test('node agents have one physical owner and can mutate only that nodes compute
   assert.equal(writes.length,1);
   assert.deepEqual(new Set(writes[0].resourceNames),new Set(EXECUTION_IMAGES.map(base=>workloadName(base,n.name))));
   assert.ok(!role.rules.some(r=>r.resources.some(x=>['secrets','pods/exec','nodes'].includes(x))));
+  const clusterRole=m.infra.find(o=>o.kind==='ClusterRole'&&o.metadata.name===`${c.namespace}-${name}`);
+  assert.deepEqual(clusterRole.rules[0],{apiGroups:[''],resources:['nodes'],resourceNames:[n.name],verbs:['get','patch']});
+  assert.deepEqual(clusterRole.rules[1],{apiGroups:[''],resources:['nodes/proxy','nodes/stats'],resourceNames:[n.name],verbs:['get']});
   assert.equal(pod(d).volumes.find(v=>v.name==='agent-credentials').projected.sources[0].secret.name,name);
+  assert.equal(pod(d).volumes.find(v=>v.name==='host-telemetry').hostPath.type,'DirectoryOrCreate');
+  assert.ok(pod(d).containers[0].volumeMounts.some(v=>v.name==='host-telemetry'&&v.readOnly));
  }
 });
 test('single cluster retains isolated runner security and does not give runtimes broker or Kubernetes credentials',()=>{

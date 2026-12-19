@@ -10,6 +10,7 @@ public sealed class ObservabilityDbContext(DbContextOptions<ObservabilityDbConte
     public DbSet<ClusterControlState> ClusterControlStates => Set<ClusterControlState>();
     public DbSet<ClusterNodeObservation> ClusterNodeObservations => Set<ClusterNodeObservation>();
     public DbSet<ClusterControlAudit> ClusterControlAudits => Set<ClusterControlAudit>();
+    public DbSet<ClusterDatabaseObservation> ClusterDatabaseObservations => Set<ClusterDatabaseObservation>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -37,6 +38,13 @@ public sealed class ObservabilityDbContext(DbContextOptions<ObservabilityDbConte
             entity.HasIndex(x => x.Revision).IsUnique();
             entity.Property(x => x.Action).HasMaxLength(64).IsRequired();
             entity.Property(x => x.NodeId).HasMaxLength(64);
+        });
+        modelBuilder.Entity<ClusterDatabaseObservation>(entity =>
+        {
+            entity.ToTable("ClusterDatabaseObservations");
+            entity.HasKey(x => x.NodeId);
+            entity.Property(x => x.NodeId).HasMaxLength(64);
+            entity.Property(x => x.Version).IsConcurrencyToken();
         });
 
         modelBuilder.Entity<ServiceSchemaMarker>(entity =>

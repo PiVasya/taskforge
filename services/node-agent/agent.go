@@ -30,9 +30,16 @@ type kubeClient struct {
 	client *http.Client
 	token  func() (string, error)
 }
-type kubeError struct{ status int }
+type kubeError struct {
+	status int
+	method string
+	path   string
+	detail string
+}
 
-func (e kubeError) Error() string { return fmt.Sprintf("Kubernetes status %d", e.status) }
+func (e kubeError) Error() string {
+	return fmt.Sprintf("Kubernetes %s %s returned %d: %s", e.method, e.path, e.status, e.detail)
+}
 func (k *kubeClient) request(ctx context.Context, method, path string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {
@@ -56,11 +63,12 @@ func (k *kubeClient) request(ctx context.Context, method, path string, body any,
 	}
 	resp, e := k.client.Do(req)
 	if e != nil {
-		return errors.New("Kubernetes request unavailable")
+		return fmt.Errorf("Kubernetes %s %s unavailable: %w", method, path, e)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return kubeError{resp.StatusCode}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return kubeError{status: resp.StatusCode, method: method, path: path, detail: strings.TrimSpace(string(data))}
 	}
 	if out == nil {
 		return nil
@@ -69,11 +77,12 @@ func (k *kubeClient) request(ctx context.Context, method, path string, body any,
 }
 
 type metadata struct {
-	Name            string `json:"name"`
-	ResourceVersion string `json:"resourceVersion"`
-	Generation      int64  `json:"generation"`
+	Name              string            `json:"name"`
+	ResourceVersion   string            `json:"resourceVersion"`
+	Generation        int64             `json:"generation"`
 	UID               string            `json:"uid"`
 	Labels            map[string]string `json:"labels"`
+	Annotations       map[string]string `json:"annotations"`
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
 	OwnerReferences   []struct {
 		Kind string `json:"kind"`
@@ -90,6 +99,15 @@ type node struct {
 			Type   string `json:"type"`
 			Status string `json:"status"`
 		} `json:"conditions"`
+		Addresses []struct {
+			Type    string `json:"type"`
+			Address string `json:"address"`
+		} `json:"addresses"`
+		NodeInfo struct {
+			KubeletVersion string `json:"kubeletVersion"`
+			KernelVersion  string `json:"kernelVersion"`
+			OSImage        string `json:"osImage"`
+		} `json:"nodeInfo"`
 	} `json:"status"`
 }
 type kubeList[T any] struct {
@@ -101,7 +119,7 @@ type kubeList[T any] struct {
 type workload struct {
 	Metadata metadata `json:"metadata"`
 	Spec     struct {
-		Replicas *int `json:"replicas"`
+		Replicas *int        `json:"replicas"`
 		Template podTemplate `json:"template"`
 	} `json:"spec"`
 	Status struct {
@@ -118,6 +136,8 @@ type workloadStatus struct {
 	Desired         int    `json:"desired"`
 	Ready           int    `json:"ready"`
 	Current         bool   `json:"current"`
+	Base            string `json:"base,omitempty"`
+	Editable        bool   `json:"editable"`
 }
 type snapshot struct {
 	NodeID                string            `json:"nodeId"`
@@ -125,14 +145,18 @@ type snapshot struct {
 	ObservedAt            time.Time         `json:"observedAt"`
 	NodeReady             bool              `json:"nodeReady"`
 	FullAPIWorkloadsReady bool              `json:"fullApiWorkloadsReady"`
+	FullAPIDesired        bool              `json:"fullApiDesired"`
+	FullAPIApplied        bool              `json:"fullApiApplied"`
 	Capacity              map[string]string `json:"capacity"`
 	Allocatable           map[string]string `json:"allocatable"`
 	Workloads             []workloadStatus  `json:"workloads"`
+	Host                  hostReport        `json:"host"`
+	Network               networkReport     `json:"network"`
 }
 type agent struct {
 	nodeID, nodeName, namespace, dbNamespace string
 	kube                                     *kubeClient
-	singleCluster bool
+	singleCluster                            bool
 }
 
 func (a *agent) localNode(ctx context.Context) (node, error) {
@@ -167,7 +191,8 @@ func (a *agent) observe(ctx context.Context) (snapshot, error) {
 	if e != nil {
 		return snapshot{}, e
 	}
-	s := snapshot{NodeID: a.nodeID, NodeName: a.nodeName, ObservedAt: time.Now().UTC(), Capacity: map[string]string{}, Allocatable: map[string]string{}, Workloads: []workloadStatus{}}
+	s := snapshot{NodeID: a.nodeID, NodeName: a.nodeName, ObservedAt: time.Now().UTC(), Capacity: map[string]string{}, Allocatable: map[string]string{}, Workloads: []workloadStatus{}, FullAPIDesired: true, FullAPIApplied: true}
+	a.populateNodeMetadata(ctx, n, &s)
 	for _, key := range []string{"cpu", "memory", "ephemeral-storage", "pods"} {
 		if v, ok := n.Status.Capacity[key]; ok {
 			s.Capacity[key] = v
@@ -205,7 +230,10 @@ func (a *agent) observe(ctx context.Context) (snapshot, error) {
 				if kind == "deployments" && w.Status.AvailableReplicas < ready {
 					ready = w.Status.AvailableReplicas
 				}
-				s.Workloads = append(s.Workloads, workloadStatus{w.Metadata.Name, ns, kind, w.Metadata.ResourceVersion, desired, ready, current})
+				_, editable := computeNames[w.Metadata.Name]
+				s.Workloads = append(s.Workloads, workloadStatus{Name: w.Metadata.Name, Namespace: ns, Kind: kind,
+					ResourceVersion: w.Metadata.ResourceVersion, Desired: desired, Ready: ready, Current: current,
+					Base: w.Metadata.Name, Editable: editable})
 				if ns == a.namespace && kind == "deployments" {
 					available[w.Metadata.Name] = current && desired > 0 && ready >= desired
 				}
@@ -238,13 +266,13 @@ func (a *agent) control(ctx context.Context, r action) error {
 		return a.controlNode(ctx, r)
 	}
 	if !computeNames[r.Workload] || r.ExpectedResourceVersion == "" || len(r.ExpectedResourceVersion) > 128 {
-		return kubeError{400}
+		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
 	}
 	if r.Operation != "scale" && r.Operation != "restart" {
-		return kubeError{400}
+		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
 	}
 	if r.Operation == "scale" && (r.Replicas == nil || *r.Replicas < 1 || *r.Replicas > 16) || r.Operation == "restart" && r.Replicas != nil {
-		return kubeError{400}
+		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
 	}
 	if _, e := a.localNode(ctx); e != nil {
 		return e
@@ -296,7 +324,7 @@ func (a *agent) handler() http.Handler {
 			if errors.As(e, &ke) && (ke.status == 400 || ke.status == 404 || ke.status == 409) {
 				status = ke.status
 			}
-			log.Printf("control rejected status=%d", status)
+			log.Printf("control rejected node=%s operation=%s workload=%s status=%d error=%v", a.nodeID, cmd.Operation, cmd.Workload, status, e)
 			http.Error(w, "control rejected", status)
 			return
 		}
