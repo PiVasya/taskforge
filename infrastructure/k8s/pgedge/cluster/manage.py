@@ -415,6 +415,77 @@ def peer_dsn(c, node, database):
             'sslmode=require')
 
 
+def repair_node_catalog(c):
+    """Ensure every application DB can build a full Spock mesh.
+
+    The pgEdge chart creates and owns the identity database; do not touch it.
+    In Spock 5, spock.node_create only creates the local node; remote provider
+    nodes are added to spock.node by spock.sub_create using the provider_dsn it
+    receives. Earlier failed runs left the local node's interface DSN set to
+    sslmode=verify-ca (the projected client CA cannot verify CNPG server certs),
+    and may have left remote node entries with stale DSNs. We repair the local
+    node's interface in place and drop any stale remote nodes (and their
+    subscriptions) so that sub_create recreates them with the current
+    sslmode=require DSN.
+    """
+    nodes = c['databaseNodes']
+    for node in nodes:
+        local = node['name']
+        for service in SERVICES:
+            if service == 'identity':
+                continue
+            database = db_name(service)
+            for target in nodes:
+                target_name = target['name']
+                expected = peer_dsn(c, target, database)
+                node_exists = psql(c, node, database,
+                                   'SELECT count(*) FROM spock.node WHERE node_name=' + sql_lit(target_name) + ';') == '1'
+                if target_name == local:
+                    if not node_exists:
+                        psql(c, node, database,
+                             f'SELECT spock.node_create({sql_lit(target_name)}, {sql_lit(expected)});')
+                        continue
+                    existing = psql(c, node, database,
+                                    'SELECT i.if_dsn FROM spock.node_interface i '
+                                    'JOIN spock.node n ON n.node_id = i.if_nodeid '
+                                    'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    if existing == expected:
+                        continue
+                    subs = psql(c, node, database,
+                                'SELECT s.sub_name FROM spock.subscription s '
+                                'JOIN spock.node n ON n.node_id IN (s.sub_origin, s.sub_target) '
+                                'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    for sub_name in (subs.split('\n') if subs else []):
+                        if sub_name:
+                            psql(c, node, database,
+                                 f'SELECT spock.sub_drop({sql_lit(sub_name)});')
+                    psql(c, node, database,
+                         'UPDATE spock.node_interface SET if_dsn = '
+                         + sql_lit(expected) +
+                         ' WHERE if_nodeid = (SELECT node_id FROM spock.node WHERE node_name = '
+                         + sql_lit(target_name) + ');')
+                else:
+                    if not node_exists:
+                        continue
+                    existing = psql(c, node, database,
+                                    'SELECT i.if_dsn FROM spock.node_interface i '
+                                    'JOIN spock.node n ON n.node_id = i.if_nodeid '
+                                    'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    if existing == expected:
+                        continue
+                    subs = psql(c, node, database,
+                                'SELECT s.sub_name FROM spock.subscription s '
+                                'JOIN spock.node n ON n.node_id IN (s.sub_origin, s.sub_target) '
+                                'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    for sub_name in (subs.split('\n') if subs else []):
+                        if sub_name:
+                            psql(c, node, database,
+                                 f'SELECT spock.sub_drop({sql_lit(sub_name)});')
+                    psql(c, node, database,
+                         f'SELECT spock.node_drop({sql_lit(target_name)});')
+    print('Repaired Spock node catalog for application databases.', flush=True)
+
+
 def create_service_databases(c):
     nodes = c['databaseNodes']
     # Create all database shells before defining any subscriptions. Spock will
@@ -440,20 +511,7 @@ def create_service_databases(c):
         for service in SERVICES:
             database = db_name(service)
             psql(c, node, database, 'CREATE EXTENSION IF NOT EXISTS spock;')
-    # Register exactly the three declared primaries in each application DB.
-    # The pgedge client certificate is projected into every PostgreSQL Pod by
-    # CloudNativePG at /projected/pgedge/certificates.
-    for node in nodes:
-        for service in SERVICES:
-            database = db_name(service)
-            known = psql(c, node, database,
-                         'SELECT count(*) FROM spock.node WHERE node_name=' + sql_lit(node['name']) + ';')
-            if known == '0':
-                dsn = sql_lit(peer_dsn(c, node, database))
-                psql(c, node, database,
-                     f'SELECT spock.node_create({sql_lit(node["name"])}, {dsn});')
-            else:
-                require(known == '1', f'Invalid local Spock node inventory for {database} at {node["name"]}')
+    repair_node_catalog(c)
     # Full mesh: each primary subscribes to both peers. No application request
     # is routed through these DSNs; PostgreSQL Spock workers own this traffic.
     for subscriber in nodes:
