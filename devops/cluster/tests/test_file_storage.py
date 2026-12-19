@@ -47,15 +47,34 @@ console.log(JSON.stringify(buildClusterManifests(c,images).infra));
     def apply(self, values):
         self.kube.apply({'items':values})
 
-    def audit(self, c,kube,bucket,mode):
-        self.assertEqual(kube.get('service','seaweedfs',self.ns)['spec']['selector'],{'app':'seaweedfs'})
-        self.assertIsNone(kube.get('configmap',storage.MARKER,self.ns))
-        self.audits.append(mode)
-        if mode=='probe':
+    def audit(self, c,kube,bucket,mode,order=None,source_index=None):
+        if kube.get('configmap',storage.MARKER,self.ns) is None:
+            self.assertEqual(kube.get('service','seaweedfs',self.ns)['spec']['selector'],{'app':'seaweedfs'})
+        self.audits.append((mode, tuple(order) if order else None))
+        if mode=='probe' and kube.get('configmap',storage.MARKER,self.ns) is None:
             for v in self.sync:
                 live=kube.get('deployment',v['metadata']['name'],self.ns)
                 args=live['spec']['template']['spec']['containers'][0]['args']
-                self.assertEqual(any('.fromTsMs=' in x for x in args), self.audits.count('probe')==1)
+                self.assertEqual(any('.fromTsMs=' in x for x in args), self.audits.count(('probe',None))==1)
+
+    def remember_pvc(self, node, uid=None, legacy=False):
+        name = ('seaweedfs-' + node + '-data') if legacy else (storage.store_name(self.c, node) + '-data')
+        claim = {'kind': 'PersistentVolumeClaim', 'metadata': {'name': name, 'namespace': self.ns,
+                 'annotations': {config.CLUSTER_LABEL: self.c['clusterId']}}}
+        if uid:
+            claim['metadata']['uid'] = uid
+        self.kube.remember(claim)
+        return name
+
+    def set_marker(self, uids):
+        marker = {'version': 1, 'bucket': storage.bucket_name(self.values),
+                  'stores': {n: {'claim': storage.store_name(self.c, n) + '-data', 'uid': uids[n]}
+                             for n in storage.nodes(self.c)}}
+        self.kube.remember({'kind': 'ConfigMap',
+                            'metadata': {'name': storage.MARKER, 'namespace': self.ns,
+                                         'annotations': {config.CLUSTER_LABEL: self.c['clusterId']}},
+                            'data': {'layout.json': json.dumps(marker, sort_keys=True)}})
+        return marker
 
     def test_existing_install_requires_explicit_fenced_cutover(self):
         with self.assertRaisesRegex(ValueError,'drained maintenance'):
@@ -66,7 +85,7 @@ console.log(JSON.stringify(buildClusterManifests(c,images).infra));
         source_before=self.kube.get('persistentvolumeclaim','seaweedfs-data',self.ns)['metadata']['uid']
         with patch.object(storage,'audit',side_effect=self.audit):
             storage.bootstrap(self.c,self.kube,self.values,self.apply)
-        self.assertEqual(self.audits,['seed','probe','probe','check'])
+        self.assertEqual(self.audits,[('seed',None),('probe',None),('probe',None),('check',None)])
         self.assertEqual(self.kube.get('persistentvolumeclaim','seaweedfs-data',self.ns)['metadata']['uid'],source_before)
         self.assertEqual(self.kube.get('service','seaweedfs',self.ns)['spec']['internalTrafficPolicy'],'Local')
         self.assertIsNotNone(storage.marker(self.c,self.kube,storage.bucket_name(self.values)))

@@ -1316,6 +1316,9 @@ def main(argv=None):
     trace.add_argument('--since', default='10m')
     commands.add_parser('files-status', help='inspect persistent file stores, local endpoints and sync workers')
     commands.add_parser('files-check', help='explicit full S3 object/byte comparison; no object writes or deletes')
+    recover = commands.add_parser('files-recover', help='rebuild one per-node file store from healthy replicas; quarantines legacy resources')
+    recover.add_argument('node', help='physical node whose file store should be recovered')
+    recover.add_argument('--ack', required=True, choices=('quarantine-legacy',), help='acknowledge that legacy resources will be quarantined, not deleted')
     commands.add_parser('status', help='show all nodes and workloads through one Kubernetes API')
     catalogs = commands.add_parser('database-catalog', help='Yugabyte-only native YSQL catalog management')
     catalogs.add_argument('action', choices=('status', 'plan', 'measure', 'observe', 'apply', 'rollback'))
@@ -1349,7 +1352,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     args.config = args.config.expanduser().resolve()
     state = args.config.parent
-    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'database-read-policy', 'database-catalog', 'vpn-access', 'files-check'):
+    if args.command in ('bootstrap', 'up', 'database-init', 'database-restore', 'maintenance', 'database-backup', 'database-rehearse', 'schema-finalize', 'database-read-policy', 'database-catalog', 'vpn-access', 'files-check', 'files-recover'):
         require(not state.is_relative_to(ROOT), 'Keep the active configuration and credentials outside the source/deploy repository')
     require(not state.is_symlink(), 'Refusing a symlinked state directory')
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1446,17 +1449,28 @@ def main(argv=None):
         elif args.command == 'schema-status':
             guard(c, state, Kube(c), initialize=False)
             print(json.dumps(read_schema(c, args.config), indent=2))
-        elif args.command in ('files-status', 'files-check'):
+        elif args.command in ('files-status', 'files-check', 'files-recover'):
             kube = Kube(c)
             guard(c, state, kube, initialize=False)
             cfg = kube.get('configmap', 'taskforge-app-config', c['namespace'])
             require(cfg and owned(c, cfg), 'Application configuration missing or foreign')
             bucket = cfg['data']['S3__Bucket']
-            storage.status(c, kube, bucket)
-            if args.command == 'files-check':
-                require(not kube.get('configmap', maintenance.NAME, c['namespace']), 'Finish the existing maintenance operation before an independent file check')
+            if args.command == 'files-recover':
+                require(not kube.get('configmap', maintenance.NAME, c['namespace']), 'Finish the existing maintenance operation before file recovery')
                 no_active_jobs(c, kube)
-                storage.audit(c, kube, bucket, 'check')
+                with tempfile.TemporaryDirectory(prefix='recover-render-', dir=state) as temporary:
+                    directory = Path(temporary)
+                    render(c, images, directory)
+                    infra_values = resources(directory / STAGES[0])
+                    storage.recover(c, kube, args.node, infra_values,
+                                    lambda values: apply_values(c, kube, values),
+                                    ack=args.ack == 'quarantine-legacy')
+            else:
+                storage.status(c, kube, bucket)
+                if args.command == 'files-check':
+                    require(not kube.get('configmap', maintenance.NAME, c['namespace']), 'Finish the existing maintenance operation before an independent file check')
+                    no_active_jobs(c, kube)
+                    storage.audit(c, kube, bucket, 'check')
         elif args.command == 'status':
             kube = Kube(c)
             guard(c, state, kube, initialize=False, allow_unbound=True)

@@ -13,6 +13,7 @@ from config import CLUSTER_LABEL, require
 
 LABEL = 'taskforge.io/file-store'
 CONTROL = 'taskforge.io/file-control'
+QUARANTINE = 'taskforge.io/quarantine'
 MARKER = 'taskforge-file-replication'
 AUDIT_IMAGE = 'docker.io/rclone/rclone:1.76.1'
 
@@ -189,11 +190,15 @@ def remote_env(endpoints, bucket, probe=None):
     return env
 
 
-def audit_job(c, bucket, mode):
-    order = nodes(c)
+def audit_job(c, bucket, mode, order=None, source_index=None):
+    order = nodes(c) if order is None else list(order)
+    require(len(order) >= 2 and all(n in nodes(c) for n in order), 'Invalid audit node order')
     endpoints = [f"http://{peer_name(n)}.{c['namespace']}.svc.{c['clusterDomain']}:8333" for n in order]
     token = secrets.token_hex(12)
     name = 'taskforge-file-' + mode + '-' + token
+    if source_index is None:
+        source_index = order.index(c['storageNode']) if c['storageNode'] in order else 0
+    require(0 <= source_index < len(order), 'Invalid audit source index')
     env = remote_env(endpoints, bucket, token)
     for name_, key in [('AWS_ACCESS_KEY_ID', 'S3_ACCESS_KEY'), ('AWS_SECRET_ACCESS_KEY', 'S3_SECRET_KEY')]:
         env.append({'name': name_, 'valueFrom': {'secretKeyRef': {'name': 'taskforge-s3-secrets', 'key': key}}})
@@ -203,7 +208,7 @@ def audit_job(c, bucket, mode):
             'affinity': {'nodeAffinity': {'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [
                 {'matchFields': [{'key': 'metadata.name', 'operator': 'In', 'values': [c['storageNode']]}]}]}}},
             'containers': [{'name': 'audit', 'image': AUDIT_IMAGE, 'imagePullPolicy': 'IfNotPresent',
-                            'command': ['/bin/sh', '-ec'], 'args': [audit_script(mode, len(order), order.index(c['storageNode']))],
+                            'command': ['/bin/sh', '-ec'], 'args': [audit_script(mode, len(order), source_index)],
                             'env': env, 'resources': {'requests': {'cpu': '50m', 'memory': '64Mi'}, 'limits': {'memory': '512Mi'}},
                             'securityContext': {'runAsNonRoot': True, 'runAsUser': 65534, 'runAsGroup': 65534,
                                                 'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
@@ -216,8 +221,8 @@ def audit_job(c, bucket, mode):
                      'template': {'metadata': {'labels': {'app': name, CONTROL: 'audit'}}, 'spec': spec}}}
 
 
-def audit(c, kube, bucket, mode):
-    job = audit_job(c, bucket, mode)
+def audit(c, kube, bucket, mode, order=None, source_index=None):
+    job = audit_job(c, bucket, mode, order=order, source_index=source_index)
     name = job['metadata']['name']
     kube.create(job)
     print('File replication ' + mode + ' Job: ' + name, flush=True)
@@ -311,3 +316,123 @@ def status(c, kube, bucket):
         obj = kube.get('deployment', sync_name(a,b), c['namespace'])
         print(f'{a} <-> {b}: worker={"RUNNING" if own(c,obj) and obj.get("status",{}).get("readyReplicas")==1 else "UNAVAILABLE"}')
     print('Controller readiness does not prove that all object bytes are synchronized; use tf files-check.')
+
+
+def _expected_store_pvc_name(c, node):
+    return store_name(c, node) + '-data'
+
+
+def _live_pvc(c, kube, node):
+    return kube.get('pvc', _expected_store_pvc_name(c, node), c['namespace'])
+
+
+def _is_healthy_store(c, kube, node, expected):
+    claim = _live_pvc(c, kube, node)
+    return (claim is not None and own(c, claim)
+            and claim.get('status', {}).get('phase') == 'Bound'
+            and claim['metadata'].get('uid') == expected)
+
+
+def quarantine_legacy(c, kube, target_node):
+    """Mark and scale down any file-store resources for the node that do not
+    match the expected hash-named inventory. Data is preserved; only scheduling
+    and selection are disabled.
+    """
+    expected = {_expected_store_pvc_name(c, target_node)}
+    expected.add(store_name(c, target_node))
+    items = kube.get('persistentvolumeclaims', namespace=c['namespace'])['items']
+    for claim in items:
+        name = claim['metadata']['name']
+        if not name.startswith('seaweedfs') or name in expected:
+            continue
+        if target_node not in name:
+            continue
+        patch = {'metadata': {'annotations': {QUARANTINE: 'true'}}}
+        kube.run('-n', c['namespace'], 'patch', 'persistentvolumeclaim/'+name,
+                 '--type=merge', '--patch-file=/dev/stdin', data=patch)
+    items = kube.get('deployments', namespace=c['namespace'])['items']
+    for deploy in items:
+        name = deploy['metadata']['name']
+        if not name.startswith('seaweedfs') or name in expected:
+            continue
+        if target_node not in name:
+            continue
+        patch = {'metadata': {'annotations': {QUARANTINE: 'true'}},
+                 'spec': {'replicas': 0}}
+        kube.run('-n', c['namespace'], 'patch', 'deployment/'+name,
+                 '--type=merge', '--patch-file=/dev/stdin', data=patch)
+
+
+def target_resources(c, values, target_node):
+    """Return the rendered PVC, Deployment, peer Service and sync Deployments
+    that belong to one node, preserving the manifest order.
+    """
+    want = {_expected_store_pvc_name(c, target_node), store_name(c, target_node),
+            peer_name(target_node)}
+    for other in nodes(c):
+        if other != target_node:
+            want.add(sync_name(target_node, other))
+    return [v for v in values if v['metadata']['name'] in want
+            and v['kind'] in ('PersistentVolumeClaim', 'Deployment', 'Service')]
+
+
+def recover(c, kube, target_node, values, apply_values, ack=False):
+    """Explicitly rebuild one per-node file store from healthy replicas.
+
+    The marker must already exist (initial cutover is performed by bootstrap).
+    Legacy PVC/Deployments are quarantined, not deleted. The source is chosen
+    from healthy replicas; if there are several, they are first checked against
+    each other and the command fails closed on mismatch.
+    """
+    require(target_node in nodes(c), 'Node is not a file store node: ' + target_node)
+    require(target_node != c['storageNode'],
+            'Recovery of the original storageNode is not supported by this command')
+    require(ack, 'Recovery quarantines legacy resources; pass --ack quarantine-legacy')
+    bucket = bucket_name(values)
+    completed = marker(c, kube, bucket)
+    require(completed, 'File replication marker is missing; use tf up --replicate-files for initial cutover')
+    expected_uid = completed['stores'][target_node]['uid']
+    claim = _live_pvc(c, kube, target_node)
+    if claim and own(c, claim) and claim.get('status', {}).get('phase') == 'Bound' and claim['metadata'].get('uid') == expected_uid:
+        print(f'File store for {target_node} is already healthy ({expected_uid}); nothing to recover')
+        return
+
+    sources = [n for n in nodes(c) if n != target_node
+               and _is_healthy_store(c, kube, n, completed['stores'][n]['uid'])]
+    require(sources, 'No healthy source replica found for ' + target_node)
+
+    if len(sources) > 1:
+        audit(c, kube, bucket, 'check', order=sources)
+        print('Source replicas agree; proceeding with recovery', flush=True)
+
+    source = sources[0]
+    quarantine_legacy(c, kube, target_node)
+
+    resources = target_resources(c, values, target_node)
+    apply_values(resources)
+
+    store = store_name(c, target_node)
+    kube.run('-n', c['namespace'], 'rollout', 'status', 'deployment/' + store,
+             '--timeout=300s', timeout=320, request_timeout='0')
+
+    audit(c, kube, bucket, 'seed', order=[source, target_node], source_index=0)
+
+    sync_deployments = [v for v in values
+                        if v['kind'] == 'Deployment'
+                        and v['metadata']['name'] in {sync_name(target_node, o) for o in nodes(c) if o != target_node}]
+    if sync_deployments:
+        apply_values(sync_deployments)
+        audit(c, kube, bucket, 'probe', order=[source, target_node], source_index=0)
+
+    audit(c, kube, bucket, 'check')
+
+    new_claims = pvc_ids(c, kube)
+    require(all(new_claims[n]['uid'] == completed['stores'][n]['uid'] for n in nodes(c) if n != target_node),
+            'A healthy source replica changed identity during recovery')
+    updated = copy.deepcopy(completed)
+    updated['stores'][target_node] = new_claims[target_node]
+    kube.apply({'apiVersion': 'v1', 'kind': 'ConfigMap',
+                'metadata': {'name': MARKER, 'namespace': c['namespace'],
+                             'annotations': {CLUSTER_LABEL: c['clusterId']}},
+                'data': {'layout.json': json.dumps(updated, sort_keys=True)}})
+    print(f'PASS: file store recovered on {target_node}; marker updated to {new_claims[target_node]["uid"]}', flush=True)

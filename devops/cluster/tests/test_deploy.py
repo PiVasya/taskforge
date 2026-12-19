@@ -101,6 +101,11 @@ class RolloutKube(MemoryKube):
         if kind == 'pods' and name is None:
             return {'items': [copy.deepcopy(v) for (k, n, ns), v in self.objects.items()
                               if k == 'pod' and ns == namespace]}
+        if name is None and ',' not in kind:
+            singular = kind.lower().rstrip('s')
+            if singular in ('deployment', 'daemonset', 'statefulset', 'persistentvolumeclaim', 'service', 'configmap', 'secret'):
+                return {'items': [copy.deepcopy(v) for (k, n, ns), v in self.objects.items()
+                                  if k == singular and ns == namespace]}
         return super().get('persistentvolumeclaim' if kind.lower()=='pvc' else kind.lower(), name, namespace)
 
     def remember(self, value):
