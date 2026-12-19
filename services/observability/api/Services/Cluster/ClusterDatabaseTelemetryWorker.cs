@@ -30,7 +30,7 @@ internal sealed class ClusterDatabaseTelemetryWorker(IServiceScopeFactory scopes
             }
             catch (Exception error) when (!stoppingToken.IsCancellationRequested)
             {
-                logger.LogError(error, "Local pgEdge/Spock telemetry failed for {NodeId}", nodeId);
+                logger.LogError("Local pgEdge/Spock telemetry failed for {NodeId}: {ErrorType}", nodeId, error.GetType().Name);
                 try
                 {
                     var report = new DatabaseReport(nodeId, "", "taskforge_k3s_observability", false, 0, [], now,
@@ -39,9 +39,9 @@ internal sealed class ClusterDatabaseTelemetryWorker(IServiceScopeFactory scopes
                 }
                 catch (Exception saveError) when (!stoppingToken.IsCancellationRequested)
                 {
-                    // A dead local primary cannot persist its own error. Keep the
-                    // complete log failure and let freshness turn the UI to Unknown.
-                    logger.LogError(saveError, "pgEdge telemetry error could not be persisted for {NodeId}", nodeId);
+                    // A dead local primary cannot persist its own error. Keep
+                    // type-only metadata and let freshness turn the UI to Unknown.
+                    logger.LogError("pgEdge telemetry error could not be persisted for {NodeId}: {ErrorType}", nodeId, saveError.GetType().Name);
                 }
             }
             try { await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken); }
@@ -104,11 +104,11 @@ internal sealed class ClusterDatabaseTelemetryWorker(IServiceScopeFactory scopes
         row.ReportedAt = now;
         row.ReportJson = System.Text.Json.JsonSerializer.Serialize(report, ClusterControlModel.Json);
         try { await db.SaveChangesAsync(ct); }
-        catch (DbUpdateConcurrencyException error)
+        catch (DbUpdateConcurrencyException)
         {
             // An old Pod and its replacement may overlap briefly. The next sample
-            // wins through the normal interval; retain the full diagnostic.
-            logger.LogWarning(error, "Concurrent pgEdge telemetry update for {NodeId}", nodeId);
+            // wins through the normal interval; retain only the concurrency event.
+            logger.LogWarning("Concurrent pgEdge telemetry update for {NodeId}", nodeId);
         }
     }
 }

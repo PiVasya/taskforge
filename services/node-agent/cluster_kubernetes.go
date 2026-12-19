@@ -232,13 +232,13 @@ func actionBase(workloadName string, nodeName string) string {
 func (a *agent) controlNode(ctx context.Context, r action) error {
 	base := actionBase(r.Workload, a.nodeName)
 	if base == "" || r.ExpectedResourceVersion == "" || len(r.ExpectedResourceVersion) > 128 {
-		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
+		return kubeError{status: 400}
 	}
 	if r.Operation != "scale" && r.Operation != "restart" {
-		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
+		return kubeError{status: 400}
 	}
 	if r.Operation == "scale" && (r.Replicas == nil || *r.Replicas < 1 || *r.Replicas > 16) || r.Operation == "restart" && r.Replicas != nil {
-		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
+		return kubeError{status: 400}
 	}
 	if _, err := a.localNode(ctx); err != nil {
 		return err
@@ -252,7 +252,7 @@ func (a *agent) controlNode(ctx context.Context, r action) error {
 	// RBAC is limited to generated names. Recheck placement to reject stale or
 	// mislabelled objects even if a manifest was edited outside the controller.
 	if !ownedCompute(w, base, a.nodeName) || w.Metadata.ResourceVersion != r.ExpectedResourceVersion {
-		return kubeError{status: 409, method: "control", path: path, detail: "ownership, placement or resourceVersion conflict"}
+		return kubeError{status: 409}
 	}
 	patch := map[string]any{"metadata": map[string]any{"resourceVersion": r.ExpectedResourceVersion}}
 	if r.Operation == "scale" {

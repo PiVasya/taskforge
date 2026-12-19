@@ -129,31 +129,27 @@ func (c *clusterClient) request(ctx context.Context, method, path string, body a
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			failures = append(failures, fmt.Sprintf("%s: %v", base, err))
+			failures = append(failures, boundedError(err))
 			continue
 		}
 		data, readErr := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
 		resp.Body.Close()
-		detail := strings.TrimSpace(string(data))
-		if len(detail) > 4000 {
-			detail = detail[:4000]
-		}
 		if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404 || resp.StatusCode == 409 {
-			return fmt.Errorf("control rejected status=%d endpoint=%s response=%s", resp.StatusCode, base, detail)
+			return diagnosticError(fmt.Sprintf("control rejected status=%d", resp.StatusCode))
 		}
 		if readErr != nil || resp.StatusCode >= 500 {
-			failures = append(failures, fmt.Sprintf("%s: status=%d readError=%v response=%s", base, resp.StatusCode, readErr, detail))
+			failures = append(failures, fmt.Sprintf("status=%d readError=%t", resp.StatusCode, readErr != nil))
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 || len(data) > 2<<20 {
-			return fmt.Errorf("invalid control response endpoint=%s status=%d bytes=%d response=%s", base, resp.StatusCode, len(data), detail)
+			return diagnosticError(fmt.Sprintf("invalid control response status=%d bytes=%d", resp.StatusCode, len(data)))
 		}
 		if out != nil && json.Unmarshal(data, out) != nil {
 			return errors.New("invalid control payload")
 		}
 		return nil
 	}
-	return fmt.Errorf("all private control endpoints unavailable: %s", strings.Join(failures, " | "))
+	return diagnosticError("all private control endpoints unavailable: " + strings.Join(failures, " | "))
 }
 func (c *clusterClient) read(ctx context.Context) (controlView, error) {
 	var view controlView
@@ -173,7 +169,7 @@ func (a *agent) report(ctx context.Context, client *http.Client, probes []string
 	}
 	s, err := a.observe(ctx)
 	if err != nil {
-		r.ControlError = joinErrors(r.ControlError, "observe: "+err.Error())
+		r.ControlError = joinErrors(r.ControlError, "observe: "+boundedError(err))
 		return r
 	}
 	r.NodeReady = s.NodeReady
@@ -210,7 +206,7 @@ func (a *agent) report(ctx context.Context, client *http.Client, probes []string
 	if a.singleCluster {
 		probes, err = a.localTrafficProbes(ctx)
 		if err != nil {
-			r.ControlError = joinErrors(r.ControlError, "local traffic probes: "+err.Error())
+			r.ControlError = joinErrors(r.ControlError, "local traffic probes: "+boundedError(err))
 			return r
 		}
 	}
@@ -261,14 +257,14 @@ func (l *clusterLoop) run(ctx context.Context) {
 		controller, err := l.control.read(cycle)
 		if err != nil {
 			err = fmt.Errorf("read desired state: %w", err)
-			log.Printf("node control read failed node=%s error=%v", l.a.nodeID, err)
+			log.Printf("node control read failed node=%s error=%s", l.a.nodeID, boundedError(err))
 		} else {
 			view, viewOK = controller, true
 			appliedGeneration, err = l.a.applyDesired(cycle, view)
 			if err != nil {
 				appliedGeneration = 0
 				err = fmt.Errorf("apply desired state: %w", err)
-				log.Printf("node desired-state reconcile failed node=%s generation=%d error=%v", l.a.nodeID, view.Generation, err)
+				log.Printf("node desired-state reconcile failed node=%s generation=%d error=%s", l.a.nodeID, view.Generation, boundedError(err))
 			}
 		}
 		var current *controlView
@@ -277,14 +273,14 @@ func (l *clusterLoop) run(ctx context.Context) {
 		}
 		report := l.a.report(cycle, l.control.client, l.probes, current, appliedGeneration, err)
 		if reportErr := l.control.request(cycle, http.MethodPost, "/report", report, nil); reportErr != nil {
-			log.Printf("node report failed node=%s error=%v", l.a.nodeID, reportErr)
+			log.Printf("node report failed node=%s error=%s", l.a.nodeID, boundedError(reportErr))
 		}
 		// DNS is an independent reconciliation stage. It still requires fresh
 		// DB-backed control reads before every mutation and never reuses report health.
 		if l.cf != nil {
 			p, dnsErr := reconcileCloudflare(cycle, l.cf, l.control.read, l.a.nodeID, l.allowWrites)
 			if dnsErr != nil {
-				log.Printf("DNS reconciliation failed node=%s error=%v", l.a.nodeID, dnsErr)
+				log.Printf("DNS reconciliation failed node=%s error=%s", l.a.nodeID, boundedError(dnsErr))
 			} else if p.Blocked != "not_active_controller" {
 				log.Printf("DNS reconciliation revision=%d add=%d remove=%d blocked=%s", p.Revision, len(p.Add), len(p.RemoveAfterReadback), p.Blocked)
 			}

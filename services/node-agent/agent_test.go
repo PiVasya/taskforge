@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -174,5 +176,60 @@ func TestComputeOnlySiteDoesNotNeedLocalDatabaseOrAPI(t *testing.T) {
 	}
 	if got.FullAPIWorkloadsReady || len(got.Workloads) != 1 || got.Workloads[0].Ready != 2 {
 		t.Fatalf("bad compute-only snapshot: %s", b)
+	}
+}
+
+func TestRuntimeErrorsExcludeRawMessagesAndResponseBodies(t *testing.T) {
+	const privateDetail = "Host=db;Password=secret;path=/private/source"
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, privateDetail)
+	}))
+	defer s.Close()
+	client := kubeClient{base: s.URL, client: s.Client(), token: func() (string, error) { return "test-token", nil }}
+	err := client.request(context.Background(), http.MethodGet, "/private/path", nil, nil)
+	if err == nil {
+		t.Fatal("expected Kubernetes status error")
+	}
+	if got := boundedError(err); got != "kubernetes_status_403" {
+		t.Fatalf("unexpected error metadata %q", got)
+	}
+	if text := err.Error(); strings.Contains(text, "secret") || strings.Contains(text, "/private/") {
+		t.Fatalf("raw Kubernetes diagnostics exposed: %q", text)
+	}
+	if text := boundedError(errors.New(privateDetail)); strings.Contains(text, "secret") || strings.Contains(text, "Host=") || strings.Contains(text, "/private/") {
+		t.Fatalf("raw external error exposed: %q", text)
+	}
+}
+
+func TestControlErrorsExcludeEndpointsAndResponseBodies(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, "Password=secret")
+	}))
+	defer s.Close()
+	client := clusterClient{urls: []string{s.URL}, nodeID: "node-a", client: s.Client(),
+		token: func() (string, error) { return strings.Repeat("a", 64), nil }}
+	err := client.request(context.Background(), http.MethodGet, "/control", nil, nil)
+	if err == nil {
+		t.Fatal("expected control request failure")
+	}
+	text := boundedError(err)
+	if text != "all private control endpoints unavailable: status=503 readError=false" {
+		t.Fatalf("unexpected control metadata %q", text)
+	}
+	if strings.Contains(text, "secret") || strings.Contains(text, s.URL) {
+		t.Fatalf("raw control diagnostics exposed: %q", text)
+	}
+}
+
+func TestHostCollectorErrorsExposeOnlySafeCodes(t *testing.T) {
+	got := hostCollectorErrors([]string{"ufw_status_exit_1", "ufw status exited 1: Password=secret", "/private/path"})
+	want := "ufw_status_exit_1; host_collector_error_hidden; host_collector_error_hidden"
+	if got != want {
+		t.Fatalf("unexpected collector diagnostics %q", got)
+	}
+	if strings.Contains(got, "secret") || strings.Contains(got, "/private/") {
+		t.Fatalf("raw collector diagnostics exposed: %q", got)
 	}
 }

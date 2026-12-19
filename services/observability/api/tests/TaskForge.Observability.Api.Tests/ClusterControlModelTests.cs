@@ -62,11 +62,13 @@ public sealed class ClusterControlModelTests
     }
 
     [Fact]
-    public void DatabaseErrorsDoNotExposePasswords()
+    public void DatabaseErrorsExposeOnlyExceptionTypeMetadata()
     {
         var text = ClusterControlModel.SafeError(new InvalidOperationException("Host=db;Password=secret;Username=app"));
-        Assert.Contains("Password=<redacted>", text);
+        Assert.Equal(nameof(InvalidOperationException), text);
         Assert.DoesNotContain("secret", text);
+        Assert.DoesNotContain("Password", text);
+        Assert.DoesNotContain("Host=", text);
     }
 
     [Fact]

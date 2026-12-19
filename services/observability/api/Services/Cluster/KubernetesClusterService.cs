@@ -134,9 +134,7 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
             using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
             if (!response.IsSuccessStatusCode)
             {
-                var detail = await response.Content.ReadAsStringAsync(ct);
-                if (detail.Length > 8000) detail = detail[..8000];
-                throw new HttpRequestException($"Kubernetes GET {path} returned {(int)response.StatusCode} {response.ReasonPhrase}: {detail}");
+                throw new HttpRequestException($"Kubernetes inventory request returned HTTP {(int)response.StatusCode}.", null, response.StatusCode);
             }
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);

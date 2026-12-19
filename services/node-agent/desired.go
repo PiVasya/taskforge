@@ -128,7 +128,7 @@ func (a *agent) reconcileCompute(ctx context.Context, view controlView, base str
 		return err
 	}
 	if !ownedCompute(w, base, a.nodeName) {
-		return kubeError{status: 409, method: "reconcile", path: path, detail: "workload ownership or physical placement mismatch"}
+		return kubeError{status: 409}
 	}
 	desired := 0
 	if enabled {

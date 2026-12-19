@@ -30,16 +30,9 @@ type kubeClient struct {
 	client *http.Client
 	token  func() (string, error)
 }
-type kubeError struct {
-	status int
-	method string
-	path   string
-	detail string
-}
+type kubeError struct{ status int }
 
-func (e kubeError) Error() string {
-	return fmt.Sprintf("Kubernetes %s %s returned %d: %s", e.method, e.path, e.status, e.detail)
-}
+func (e kubeError) Error() string { return fmt.Sprintf("Kubernetes status %d", e.status) }
 func (k *kubeClient) request(ctx context.Context, method, path string, body any, out any) error {
 	var reader io.Reader
 	if body != nil {
@@ -63,12 +56,11 @@ func (k *kubeClient) request(ctx context.Context, method, path string, body any,
 	}
 	resp, e := k.client.Do(req)
 	if e != nil {
-		return fmt.Errorf("Kubernetes %s %s unavailable: %w", method, path, e)
+		return errors.New("Kubernetes request unavailable")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return kubeError{status: resp.StatusCode, method: method, path: path, detail: strings.TrimSpace(string(data))}
+		return kubeError{status: resp.StatusCode}
 	}
 	if out == nil {
 		return nil
@@ -266,13 +258,13 @@ func (a *agent) control(ctx context.Context, r action) error {
 		return a.controlNode(ctx, r)
 	}
 	if !computeNames[r.Workload] || r.ExpectedResourceVersion == "" || len(r.ExpectedResourceVersion) > 128 {
-		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
+		return kubeError{status: 400}
 	}
 	if r.Operation != "scale" && r.Operation != "restart" {
-		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
+		return kubeError{status: 400}
 	}
 	if r.Operation == "scale" && (r.Replicas == nil || *r.Replicas < 1 || *r.Replicas > 16) || r.Operation == "restart" && r.Replicas != nil {
-		return kubeError{status: 400, method: "control", path: "request", detail: "invalid action"}
+		return kubeError{status: 400}
 	}
 	if _, e := a.localNode(ctx); e != nil {
 		return e
@@ -324,7 +316,7 @@ func (a *agent) handler() http.Handler {
 			if errors.As(e, &ke) && (ke.status == 400 || ke.status == 404 || ke.status == 409) {
 				status = ke.status
 			}
-			log.Printf("control rejected node=%s operation=%s workload=%s status=%d error=%v", a.nodeID, cmd.Operation, cmd.Workload, status, e)
+			log.Printf("control rejected status=%d", status)
 			http.Error(w, "control rejected", status)
 			return
 		}

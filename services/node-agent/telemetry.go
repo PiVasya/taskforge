@@ -150,7 +150,7 @@ func (a *agent) populateHostFile(host *hostReport, network *networkReport) {
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		message := "host telemetry: " + err.Error()
+		const message = "host telemetry open failed"
 		host.Error = joinErrors(host.Error, message)
 		network.Error = joinErrors(network.Error, message)
 		return
@@ -160,7 +160,7 @@ func (a *agent) populateHostFile(host *hostReport, network *networkReport) {
 	decoder := json.NewDecoder(io.LimitReader(file, 256<<10))
 	decoder.DisallowUnknownFields()
 	if err = decoder.Decode(&report); err != nil {
-		message := "host telemetry JSON: " + err.Error()
+		message := "host telemetry JSON: " + boundedError(err)
 		host.Error = joinErrors(host.Error, message)
 		network.Error = joinErrors(network.Error, message)
 		return
@@ -176,20 +176,68 @@ func (a *agent) populateHostFile(host *hostReport, network *networkReport) {
 	if report.Peers != nil {
 		network.WireGuardPeers = report.Peers
 	}
-	message := strings.Join(report.Errors, "; ")
+	message := hostCollectorErrors(report.Errors)
 	host.Error = joinErrors(host.Error, message)
 	network.Error = joinErrors(network.Error, message)
 }
+
+// diagnosticError contains only source-controlled codes and numeric metadata.
+// Never construct it from an external error, URL, path or response body.
+type diagnosticError string
+
+func (e diagnosticError) Error() string { return string(e) }
 
 func boundedError(err error) string {
 	if err == nil {
 		return ""
 	}
-	text := strings.TrimSpace(err.Error())
+	var kubernetesError kubeError
+	var diagnostic diagnosticError
+	var text string
+	switch {
+	case errors.As(err, &kubernetesError):
+		text = fmt.Sprintf("kubernetes_status_%d", kubernetesError.status)
+	case errors.As(err, &diagnostic):
+		text = string(diagnostic)
+	case errors.Is(err, context.DeadlineExceeded):
+		text = "deadline_exceeded"
+	case errors.Is(err, context.Canceled):
+		text = "canceled"
+	default:
+		text = fmt.Sprintf("%T", err)
+	}
 	if len(text) > 4000 {
 		return text[:4000]
 	}
 	return text
+}
+
+func hostCollectorErrors(values []string) string {
+	codes := make([]string, 0, min(len(values), 16))
+	for _, value := range values {
+		if len(codes) == 16 {
+			codes = append(codes, "host_collector_errors_truncated")
+			break
+		}
+		if validDiagnosticCode(value) {
+			codes = append(codes, value)
+		} else {
+			codes = append(codes, "host_collector_error_hidden")
+		}
+	}
+	return strings.Join(codes, "; ")
+}
+
+func validDiagnosticCode(value string) bool {
+	if len(value) == 0 || len(value) > 128 {
+		return false
+	}
+	for _, c := range value {
+		if c != '_' && (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func joinErrors(parts ...string) string {
@@ -199,7 +247,11 @@ func joinErrors(parts ...string) string {
 			values = append(values, strings.TrimSpace(part))
 		}
 	}
-	return boundedError(errors.New(strings.Join(values, "; ")))
+	text := strings.Join(values, "; ")
+	if len(text) > 4000 {
+		return text[:4000]
+	}
+	return text
 }
 
 func int64Pointer(value int64) *int64     { return &value }

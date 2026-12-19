@@ -101,6 +101,7 @@
   "observability": [
     "ClusterControlAudits",
     "ClusterControlStates",
+    "ClusterDatabaseObservations",
     "ClusterNodeObservations",
     "PageViews",
     "ServiceSchemaMarkers"

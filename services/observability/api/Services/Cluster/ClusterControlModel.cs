@@ -57,16 +57,13 @@ internal static partial class ClusterControlModel
     private static partial Regex QuantityRegex();
     [GeneratedRegex("^[a-f0-9]{32}$")]
     private static partial Regex RestartRegex();
-    [GeneratedRegex("(?i)(password|pwd)\\s*=\\s*[^;\\s]+")]
-    private static partial Regex PasswordRegex();
     internal static bool ValidId(string? value) => value is not null && NodeIdRegex().IsMatch(value);
     internal static List<ClusterNodeConfig> Nodes(ClusterControlState? state) =>
         state is null ? [] : JsonSerializer.Deserialize<List<ClusterNodeConfig>>(state.NodesJson, Json) ?? throw new InvalidOperationException("Invalid cluster registry");
     internal static string HashToken(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
     internal static string NewToken() => Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
     internal static string NewRestartMarker() => Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
-    internal static string SafeError(Exception error) => PasswordRegex().Replace(error.ToString(), "$1=<redacted>") is { } text
-        ? text[..Math.Min(text.Length, 8000)] : "Unknown database telemetry error";
+    internal static string SafeError(Exception error) => error.GetType().Name;
     internal static bool Authenticated(ClusterNodeConfig? node, string? token)
     {
         if (node is null || token is null || token.Length != 64 || !token.All(char.IsAsciiHexDigit)) return false;

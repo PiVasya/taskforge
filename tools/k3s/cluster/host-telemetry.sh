@@ -25,7 +25,7 @@ json_escape() {
 json_string() { printf '"%s"' "$(json_escape "${1-}")"; }
 add_error() { errors+=("${1:0:2000}"); }
 
-hostname_value=$(hostname 2>&1) || { add_error "hostname: $hostname_value"; hostname_value=''; }
+hostname_value=$(hostname 2>/dev/null) || { add_error 'hostname_failed'; hostname_value=''; }
 reported_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
 
 # Report the highest valid thermal-zone reading; absent sensors remain null.
@@ -50,10 +50,10 @@ if command -v ufw >/dev/null 2>&1; then
   if (( ufw_rc == 0 )); then
     IFS=$'\n' read -r firewall _ <<< "$ufw_output"
   else
-    add_error "ufw status exited $ufw_rc: $ufw_output"
+    add_error "ufw_status_exit_${ufw_rc}"
   fi
 else
-  add_error 'ufw is not installed'
+  add_error 'ufw_not_installed'
 fi
 
 if command -v wg >/dev/null 2>&1; then
@@ -62,7 +62,7 @@ if command -v wg >/dev/null 2>&1; then
   wg_rc=$?
   set -e
   if (( wg_rc != 0 )); then
-    add_error "wg show all dump exited $wg_rc: $wg_dump"
+    add_error "wg_dump_exit_${wg_rc}"
   else
     while IFS=$'\t' read -r -a fields; do
       if (( ${#fields[@]} == 5 )); then
@@ -88,7 +88,7 @@ if command -v wg >/dev/null 2>&1; then
     done <<< "$wg_dump"
   fi
 else
-  add_error 'wireguard-tools (wg) is not installed'
+  add_error 'wireguard_tools_not_installed'
 fi
 
 if (( ${#interfaces[@]} > 0 )); then
@@ -105,10 +105,10 @@ if (( ${#interfaces[@]} > 0 )); then
         break
       done <<< "$ip_output"
     else
-      add_error "ip address for $vpn_interface exited $ip_rc: $ip_output"
+      add_error "ip_address_exit_${ip_rc}"
     fi
   else
-    add_error 'ip command is not installed'
+    add_error 'ip_command_not_installed'
   fi
 else
   vpn_interface=''
