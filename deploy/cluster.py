@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two-entrypoint TaskForge installer: init control plane or join one agent."""
+"""Two-entrypoint TaskForge installer: bootstrap embedded etcd or join a node."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +7,6 @@ import copy
 import hashlib
 import json
 import os
-import secrets as random
 import shutil
 import socket
 import subprocess
@@ -93,7 +92,7 @@ def write_k3s_config(c, n, mode):
     K3S_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     token = STATE / "k3s-token"
     if mode == "server" and not token.exists():
-        write_private(token, random.token_hex(32) + "\n")
+        write_private(token, os.urandom(32).hex() + "\n")
     private(token)
     values = {
         "node-name": n["name"], "node-ip": n["vpnAddress"], "flannel-iface": c["vpnInterface"],
@@ -105,7 +104,12 @@ def write_k3s_config(c, n, mode):
                        "cluster-cidr": c["podCIDR"], "service-cidr": c["serviceCIDR"],
                        "cluster-dns": c["clusterDNS"], "cluster-domain": c["clusterDomain"],
                        "secrets-encryption": True, "disable": ["traefik", "servicelb", "metrics-server"],
-                       "tls-san": [n["vpnAddress"], urlsplit(c["apiEndpoint"]).hostname]})
+                       "tls-san": sorted({urlsplit(c["apiEndpoint"]).hostname,
+                                          *[x["vpnAddress"] for x in c["nodes"] if x["roles"]["controlPlane"]]})})
+        if n["name"] == c["controlPlaneNode"]:
+            values["cluster-init"] = True
+        else:
+            values["server"] = c["apiEndpoint"]
     else:
         values["server"] = c["apiEndpoint"]
     lines = []
@@ -162,6 +166,23 @@ def reconcile_node_labels(c, kube):
         if any(actual.get(k) != v for k, v in desired.items()):
             args = ["label", "node", n["name"], "--overwrite", *[f"{k}={v}" for k, v in sorted(desired.items())]]
             kube.run(*args)
+
+
+def require_ready_control_planes(c, kube):
+    live = json.loads(kube.run("get", "nodes", "-o", "json"))["items"]
+    by_name = {n["metadata"]["name"]: n for n in live}
+    for n in c["nodes"]:
+        if not n["roles"]["controlPlane"]:
+            continue
+        current = by_name.get(n["name"])
+        require(current is not None, "Control-plane node has not joined: " + n["name"])
+        node_labels = current["metadata"].get("labels", {})
+        require(node_labels.get("node-role.kubernetes.io/control-plane") == "true" and
+                node_labels.get("node-role.kubernetes.io/etcd") == "true",
+                "Node is not an embedded-etcd K3s server: " + n["name"])
+        conditions = current.get("status", {}).get("conditions", [])
+        require(any(x.get("type") == "Ready" and x.get("status") == "True" for x in conditions),
+                "Control-plane node is not Ready: " + n["name"])
 
 
 def render(c, images, output):
@@ -257,8 +278,9 @@ def command_init(args):
     reconcile_node_labels(c, kube)
     await_system(kube)
     if args.host_only:
-        print("PASS: minimal K3s control plane is ready. Join agents, then rerun without --host-only.")
+        print("PASS: embedded-etcd bootstrap server is ready. Join the other control-plane servers and agents, then rerun without --host-only.")
         return
+    require_ready_control_planes(c, kube)
     Secrets(c, kube, STATE).ensure_all()
     database_config = copy.deepcopy(c)
     database_config["kubeconfig"] = str(STATE / "kubeconfig")
@@ -284,9 +306,10 @@ def command_join(args):
     require(os.geteuid() == 0, "join-node must run as root")
     c = load(args.config)
     n = node(c, socket.gethostname())
-    require(n["name"] != c["controlPlaneNode"], "Control plane must use init-master")
+    require(n["name"] != c["controlPlaneNode"], "The bootstrap control-plane host must use init-master")
     local_vpn(c, n)
-    guard_host(c, n, "agent")
+    mode = "server" if n["roles"]["controlPlane"] else "agent"
+    guard_host(c, n, mode)
     coordinator = args.coordinator or c["controlPlaneNode"] + "@" + c["controlPlaneNode"]
     if "@" not in coordinator:
         coordinator = args.ssh_user + "@" + next(x["vpnAddress"] for x in c["nodes"] if x["name"] == c["controlPlaneNode"])
@@ -299,13 +322,15 @@ def command_join(args):
         require(token_path.read_text().strip() == token, "Existing K3s token differs; refusing cluster merge")
     else:
         write_private(token_path, token + "\n")
-    write_k3s_config(c, n, "agent")
-    if subprocess.run(["systemctl", "is-active", "--quiet", "k3s-agent"], check=False).returncode != 0:
-        install_k3s(c, "agent")
+    write_k3s_config(c, n, mode)
+    service = "k3s" if mode == "server" else "k3s-agent"
+    if subprocess.run(["systemctl", "is-active", "--quiet", service], check=False).returncode != 0:
+        install_k3s(c, mode)
     else:
-        run(["systemctl", "restart", "k3s-agent"], timeout=120)
-    run(["systemctl", "is-active", "--quiet", "k3s-agent"], timeout=30)
-    print("PASS: K3s agent is active. No TaskForge workload was applied by this node.")
+        run(["systemctl", "restart", service], timeout=120)
+    run(["systemctl", "is-active", "--quiet", service], timeout=30)
+    role = "embedded-etcd control-plane server" if mode == "server" else "agent"
+    print("PASS: K3s " + role + " is active. No TaskForge workload was applied by this node.")
 
 
 def command_render(args):

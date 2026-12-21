@@ -1,9 +1,12 @@
 # TaskForge — clean file-driven K3s
 
-This branch targets **one K3s cluster** with one control plane, one scheduler and
-one service network. The control plane is on `taskforge-91`; `taskforge-176` and
-`fedora` join as agents. Application and database namespaces are exactly
-`taskforge-v2` and `taskforge-v2-db`.
+This branch targets **one K3s cluster** with three control-plane servers, one
+embedded-etcd cluster, one scheduler and one service network. `taskforge-91`,
+`taskforge-176` and `fedora` are all etcd voters; `taskforge-91` is only the
+initial bootstrap server. Additional compute-only nodes join as agents and never
+join etcd. Application and database namespaces are exactly `taskforge-v2` and
+`taskforge-v2-db`. Three voters require a quorum of two and tolerate one failed
+control-plane node; a two-node etcd configuration is not supported.
 
 The old `devops/cluster`, `tools/k3s` and legacy K8s deployment managers were
 intentionally removed. Do not restore their reconcilers, strict
@@ -13,19 +16,22 @@ CI never deploys onto hosts.
 
 ## Only two K3s entrypoints
 
-- `deploy/init-master.sh` runs on the configured control-plane node. It installs
-  the pinned minimal K3s server, creates the two namespaces, reconciles node
-  labels, installs the reviewed pgEdge topology, renders/applies desired and then
-  performs explicit closed-world enforcement. For a fresh three-node bootstrap,
-  `init-master.sh --host-only` prepares only K3s/namespaces so agents can join;
-  the ordinary master run follows after all agents are present.
-- `deploy/join-node.sh` runs on an agent. It verifies the existing WireGuard
-  address, obtains the K3s token through the explicit coordinator SSH connection,
-  installs the same pinned K3s version and starts only `k3s-agent`.
+- `deploy/init-master.sh` runs only on `controlPlaneNode`, the bootstrap server.
+  It installs the pinned minimal K3s server with `cluster-init:true`, creates the
+  two namespaces, reconciles node labels, installs the reviewed pgEdge topology,
+  renders/applies desired and then performs explicit closed-world enforcement.
+  For a fresh bootstrap, `--host-only` prepares only K3s/namespaces so the other
+  nodes can join; the ordinary master run follows after all three servers exist.
+- `deploy/join-node.sh` runs on every other node. For `roles.controlPlane:true`
+  it starts another pinned K3s server with `server:<bootstrap API>` and joins the
+  same embedded etcd cluster. For `controlPlane:false` it starts `k3s-agent`.
 
-The agent script never applies TaskForge workloads. There is no node-local
-Kubernetes writer and no background reconciliation service. Re-running the master
-script is the explicit reconcile/enforce operation.
+The join script never applies TaskForge workloads. There is no node-local
+Kubernetes application writer and no background reconciliation service.
+Re-running the master script is the explicit reconcile/enforce operation. The
+configured API endpoint remains the bootstrap server address: etcd membership is
+highly available, but transparent client API failover requires a separately
+reviewed VIP/load balancer and is not claimed here.
 
 `deploy/cluster.example.json` and `deploy/images.example.json` are non-secret
 examples. Copy them outside the source tree or to ignored `deploy/cluster.json`
@@ -80,7 +86,8 @@ provide a reachable endpoint or a separately reviewed relay.
 The target is exactly three separate pgEdge/PostgreSQL clusters, one per database
 node, `instances=1`, three primaries and Spock full mesh. Each full-API node uses
 its matching local primary Service. Do not simplify this to one PostgreSQL or a
-Patroni failover cluster and do not start HA/etcd migration.
+Patroni failover cluster. PostgreSQL/Spock is separate from the K3s embedded etcd
+control plane and does not store application data in etcd.
 
 SeaweedFS is pinned to 4.56. There are three independent persistent stores and
 three native filer.sync pairs. RabbitMQ remains one persistent member on the

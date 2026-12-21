@@ -33,15 +33,47 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(c["nodes"][1]["computeReplicas"], {"python-runner": 4})
         self.assertEqual(labels(c, c["nodes"][1])["taskforge.io/compute"], "false")
 
-    def test_single_control_plane_and_fixed_namespaces(self):
+    def test_three_embedded_etcd_control_planes_and_fixed_namespaces(self):
+        c = self.write(copy.deepcopy(self.base))
+        self.assertEqual(sum(n["roles"]["controlPlane"] for n in c["nodes"]), 3)
+        self.assertEqual({x["ip"] for x in c["apiAccess"] if x["port"] == 6443},
+                         {n["vpnAddress"] for n in c["nodes"]})
+        self.assertEqual(labels(c, c["nodes"][0])["taskforge.io/control-plane"], "true")
+
         value = copy.deepcopy(self.base)
         value["controlPlaneNode"] = "missing"
         with self.assertRaisesRegex(ValueError, "controlPlaneNode"):
             self.write(value)
         value = copy.deepcopy(self.base)
+        value["nodes"][1]["roles"]["controlPlane"] = False
+        with self.assertRaisesRegex(ValueError, "Exactly three embedded-etcd"):
+            self.write(value)
+        value = copy.deepcopy(self.base)
         value["namespace"] = "other"
         with self.assertRaisesRegex(ValueError, "taskforge-v2"):
             self.write(value)
+
+    def test_bootstrap_is_a_voter_and_additional_compute_node_is_an_agent(self):
+        value = copy.deepcopy(self.base)
+        value["controlPlaneNode"] = "taskforge-176"
+        value["apiEndpoint"] = "https://10.80.0.2:6443"
+        c = self.write(value)
+        self.assertEqual(c["controlPlaneNode"], "taskforge-176")
+
+        value = copy.deepcopy(self.base)
+        value["controlPlaneNode"] = "taskforge-176"
+        value["nodes"][1]["roles"]["controlPlane"] = False
+        with self.assertRaisesRegex(ValueError, "must be an embedded-etcd control-plane"):
+            self.write(value)
+
+        value = copy.deepcopy(self.base)
+        value["nodes"].append({"name": "worker-1", "vpnAddress": "10.80.0.5",
+                               "roles": {"controlPlane": False, "fullApi": False,
+                                         "compute": True, "database": False}})
+        c = self.write(value)
+        self.assertFalse(c["nodes"][-1]["roles"]["controlPlane"])
+        self.assertNotIn("10.80.0.5", {x["ip"] for x in c["apiAccess"]})
+        self.assertEqual(labels(c, c["nodes"][-1])["taskforge.io/control-plane"], "false")
 
     def test_exactly_three_primaries_and_no_mutable_installer_pin(self):
         value = copy.deepcopy(self.base)

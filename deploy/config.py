@@ -64,14 +64,19 @@ def load(path):
         require(str(address) not in addresses, "Duplicate node VPN address")
         addresses.add(str(address))
         roles = node.get("roles")
-        require(isinstance(roles, dict) and set(roles) == {"fullApi", "compute", "database"} and
-                all(type(v) is bool for v in roles.values()), "Each node needs explicit fullApi/compute/database roles")
+        require(isinstance(roles, dict) and set(roles) == {"controlPlane", "fullApi", "compute", "database"} and
+                all(type(v) is bool for v in roles.values()),
+                "Each node needs explicit controlPlane/fullApi/compute/database roles")
         require(type(node.get("enabled", True)) is bool and type(node.get("draining", False)) is bool,
                 "enabled/draining must be boolean")
         replicas = node.get("computeReplicas", {})
         require(isinstance(replicas, dict) and all(isinstance(k, str) and type(v) is int and 1 <= v <= 16
                                                    for k, v in replicas.items()), "Invalid computeReplicas")
     require(c.get("controlPlaneNode") in names, "controlPlaneNode must name an existing node")
+    bootstrap = next(n for n in nodes if n["name"] == c["controlPlaneNode"])
+    require(bootstrap["roles"]["controlPlane"], "controlPlaneNode must be an embedded-etcd control-plane node")
+    require(sum(n["roles"]["controlPlane"] for n in nodes) == 3,
+            "Exactly three embedded-etcd control-plane nodes are required")
     require(c.get("storageNode") in names, "storageNode must name an existing node")
     require(sum(n["roles"]["database"] for n in nodes) == 3, "Exactly three PostgreSQL primary nodes are required")
     require(any(n["roles"]["fullApi"] for n in nodes), "At least one configured full-API node is required")
@@ -84,8 +89,8 @@ def load(path):
     require(endpoint.scheme == "https" and endpoint.port == 6443 and not endpoint.username and
             not endpoint.password and endpoint.path in ("", "/") and not endpoint.query and not endpoint.fragment,
             "apiEndpoint must be an HTTPS origin on port 6443")
-    control = next(n for n in nodes if n["name"] == c["controlPlaneNode"])
-    require(endpoint.hostname == control["vpnAddress"], "apiEndpoint must use the control-plane VPN address")
+    require(endpoint.hostname == bootstrap["vpnAddress"],
+            "apiEndpoint must use the bootstrap control-plane VPN address")
     public = urlsplit(c.get("publicUrl", ""))
     require(public.scheme in ("http", "https") and public.hostname and not public.username and not public.password and
             not public.query and not public.fragment and public.path in ("", "/"), "publicUrl must be an origin")
@@ -103,9 +108,7 @@ def load(path):
     result = copy.deepcopy(c)
     result["configPath"] = str(source)
     result["apiAccess"] = [{"ip": str(service.network_address + 1), "port": 443},
-                           {"ip": control["vpnAddress"], "port": 6443}]
-    for node in result["nodes"]:
-        node["roles"]["server"] = node["name"] == c["controlPlaneNode"]
+                           *[{"ip": n["vpnAddress"], "port": 6443} for n in nodes if n["roles"]["controlPlane"]]]
     return result
 
 
@@ -128,6 +131,7 @@ def node(c, name):
 def labels(c, n):
     active = n.get("enabled", True) and not n.get("draining", False)
     result = {"taskforge.io/member": "true", "taskforge.io/cluster-id": c["clusterId"],
+              "taskforge.io/control-plane": str(n["roles"]["controlPlane"]).lower(),
               "taskforge.io/full-api": str(n["roles"]["fullApi"] and active).lower(),
               "taskforge.io/compute": str(n["roles"]["compute"] and active).lower(),
               "taskforge.io/database": str(n["roles"]["database"]).lower()}

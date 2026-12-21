@@ -21,6 +21,7 @@
       "vpnAddress": "10.80.0.1",
       "sshHost": "pivasya@10.80.0.1",
       "roles": {
+        "controlPlane": true,
         "fullApi": true,
         "compute": true,
         "database": true
@@ -33,6 +34,7 @@
       "vpnAddress": "10.80.0.2",
       "sshHost": "pivasya@10.80.0.2",
       "roles": {
+        "controlPlane": true,
         "fullApi": true,
         "compute": true,
         "database": true
@@ -45,6 +47,7 @@
       "vpnAddress": "10.80.0.4",
       "sshHost": "pivasya@10.80.0.4",
       "roles": {
+        "controlPlane": true,
         "fullApi": true,
         "compute": true,
         "database": true

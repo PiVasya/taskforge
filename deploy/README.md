@@ -2,10 +2,16 @@
 
 Этот каталог заменяет прежние deployment/reconciler-модели. Есть два K3s-entrypoint:
 
-- `init-master.sh` — только на `controlPlaneNode`: минимальный pinned K3s server,
-  pgEdge/Spock, desired application resources и явный closed-world enforce;
-- `join-node.sh` — только на новой agent-ноде: pinned `k3s-agent`, без apply
-  TaskForge-ресурсов.
+- `init-master.sh` — только на bootstrap `controlPlaneNode`: первый pinned K3s
+  server с `cluster-init:true`, pgEdge/Spock, desired resources и closed-world enforce;
+- `join-node.sh` — на каждой другой ноде: при `roles.controlPlane:true` подключает
+  pinned K3s server к embedded etcd, при `false` запускает обычный `k3s-agent`.
+  В обоих случаях join не применяет TaskForge-ресурсы.
+
+Текущие `taskforge-91`, `taskforge-176` и `fedora` — три etcd voter-а. Кворум — два,
+допускается отказ одного control-plane узла. Дополнительные compute-only ноды не
+добавляются в etcd. `controlPlaneNode` обозначает только начальный bootstrap, а не
+единственный control plane.
 
 Отдельный `mesh/mesh.py` создаёт WireGuard full mesh для N серверов. Coordinator
 только распространяет публичный registry по authenticated SSH и не является relay.
@@ -27,6 +33,8 @@
 
 В `cluster.json` замените все адреса, SSH inventory, node names и placeholders.
 Namespace и `controlPlaneNode` должны соответствовать зафиксированной топологии.
+У всех трёх текущих нод установите `roles.controlPlane:true`; у будущих agents —
+`false`. Ровно три control-plane узла обязательны.
 В `images.json` замените каждый placeholder на immutable GHCR reference из
 успешного CI release: точный 40-символьный commit tag или SHA-256 digest. Runtime
 требует полный согласованный набор образов, а не частичный release.
@@ -96,47 +104,67 @@ distribution/sync и проверьте handshake.
 Render ничего не применяет. Output directory должна быть новой или пустой.
 Проверьте `desired/inventory.json` и YAML/JSON-манифесты перед запуском.
 
-## 5. Минимальный K3s control plane и TaskForge
+## 5. Первый embedded-etcd K3s server и TaskForge
 
 Сначала убедитесь, что WireGuard address `10.80.0.1` уже существует на
 `wg-taskforge`. Затем только на `taskforge-91`:
 
-Сначала подготовьте только host/control plane, чтобы agents могли получить token:
+Сначала подготовьте только bootstrap server, чтобы остальные ноды могли получить token:
 
 ```bash
 ( set -Eeuo pipefail; sudo bash deploy/init-master.sh --host-only --config deploy/cluster.json )
 ```
 
-`--host-only` не устанавливает pgEdge и не применяет TaskForge workloads; release
-images на этом этапе не требуются. Полный запуск выполняется после подключения
-всех трёх нод — иначе трём PostgreSQL primary некуда корректно запланироваться.
+`--host-only` включает `cluster-init:true` для первого embedded-etcd server, но не
+устанавливает pgEdge и не применяет TaskForge workloads; release images на этом
+этапе не требуются. Полный запуск выполняется после подключения всех трёх нод.
+Перед apply скрипт требует Ready и Kubernetes-роли `control-plane` + `etcd` у всех
+трёх настроенных server; без этого он останавливается.
 
 Скрипт отключает Traefik, ServiceLB и metrics-server, оставляет необходимые K3s
 компоненты и проверяет `kube-system` по `system/allowlist.json`. Он создаёт строго
 `taskforge-v2` и `taskforge-v2-db`, запускает reviewed three-primary pgEdge/Spock
 и применяет desired в порядке infra → migrations → APIs → web.
 
+Между тремя server по WireGuard должны быть доступны TCP `2379-2380` для etcd и
+TCP `6443` для Kubernetes API; для Flannel VXLAN между всеми нодами нужен UDP
+`8472`. Не открывайте эти порты в публичный интернет.
+
 Существующий чужой K3s не adopt-ится, не объединяется и не удаляется. При
 отсутствии совпадающего `/var/lib/taskforge/cluster-identity.json` установка на
 таком хосте блокируется. Этот patch не является миграцией текущего live cluster.
 
-## 6. Подключение K3s agents
+## 6. Подключение двух остальных K3s server
 
-На каждой новой ноде после готовности mesh, с её копией того же `cluster.json`:
+На `taskforge-176` и затем `fedora`, после готовности mesh и с одинаковой копией
+`cluster.json`:
 
 ```bash
 ( set -Eeuo pipefail; sudo bash deploy/join-node.sh --config deploy/cluster.json --coordinator root@10.80.0.1 --coordinator-port 22 )
 ```
 
-Agent получает K3s token по SSH без печати в log, устанавливает ту же pinned
-версию и запускает только `k3s-agent`. Он не применяет TaskForge workloads.
-После подключения всех нод выполните полный master run на control plane:
+Каждая из этих нод имеет `roles.controlPlane:true`, поэтому получает K3s token по
+SSH без печати в log, записывает `server:https://10.80.0.1:6443`, устанавливает ту
+же pinned версию и запускает `k3s` как дополнительный embedded-etcd server. Она
+не создаёт новый кластер и не применяет TaskForge workloads. Для будущей ноды с
+`controlPlane:false` тот же entrypoint запускает только `k3s-agent`, без etcd.
+
+Не превращайте два server в постоянную топологию: etcd требует нечётное число
+voter-ов, а здесь разрешены ровно три. Не запускайте повторно `cluster-init` на
+присоединяемых нодах. После подключения всех нод выполните полный master run на
+bootstrap server:
 
 ```bash
 ( set -Eeuo pipefail; sudo bash deploy/init-master.sh --config deploy/cluster.json --images deploy/images.json )
 ```
 
 Он обновит labels, установит three-primary pgEdge/Spock и применит desired.
+
+Все server получают TLS SAN для трёх control-plane VPN addresses, а NetworkPolicy
+разрешает PostgreSQL Pods обращаться к каждому Kubernetes API. При этом настроенный
+`apiEndpoint` остаётся адресом bootstrap server. Это не прозрачный client failover:
+для единого адреса при отказе `taskforge-91` нужен отдельно reviewed VIP или load
+balancer. Не выдавайте один etcd за отказоустойчивость внешнего API endpoint.
 
 ## 7. Повторный reconcile и closed-world deletion
 

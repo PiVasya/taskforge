@@ -190,7 +190,7 @@ def network_policy(c):
     if not api_access:
         api_ip = ipaddress.ip_network(c['serviceCIDR']).network_address + 1
         api_access = [{'ip': str(api_ip), 'port': 443},
-                      *[{'ip': n['vpnAddress'], 'port': 6443} for n in c['nodes'] if n['name'] == c['controlPlaneNode']]]
+                      *[{'ip': n['vpnAddress'], 'port': 6443} for n in c['nodes'] if n['roles']['controlPlane']]]
     api_egress = [{'to': [{'ipBlock': {'cidr': endpoint['ip'] + '/32'}}],
                    'ports': [{'protocol': 'TCP', 'port': endpoint['port']}]} for endpoint in api_access]
     return {
