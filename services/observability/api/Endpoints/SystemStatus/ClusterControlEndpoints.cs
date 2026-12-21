@@ -89,7 +89,7 @@ internal static partial class ObservabilityApiEndpoints
             if (old?.Compute == true && old.Enabled && !old.Draining && (!request.Compute || !request.Enabled || request.Draining)
                 && !nodes.Any(x => x.Id != nodeId && x.Compute && x.Enabled && !x.Draining)) return "LAST_COMPUTE_NODE_FENCE";
             if (old?.Database == true && old.Enabled && (!request.Database || !request.Enabled)
-                && nodes.Count(x => x.Id != nodeId && x.Database && x.Enabled) < 3) return "DATABASE_RF3_FENCE";
+                && nodes.Count(x => x.Id != nodeId && x.Database && x.Enabled) < 3) return "DATABASE_PRIMARY_FENCE";
             if (old is null || request.RotateToken) token = ClusterControlModel.NewToken();
             var digest = token is null ? old!.AgentTokenHash : ClusterControlModel.HashToken(token);
             if (old is not null) nodes.Remove(old);

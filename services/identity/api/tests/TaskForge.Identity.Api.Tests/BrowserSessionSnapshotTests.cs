@@ -12,7 +12,7 @@ namespace TaskForge.Identity.Api.Tests;
 public sealed class BrowserSessionSnapshotTests
 {
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     public async Task SessionReadsRolesBlockAndSettingsInOneCommandWithoutCreatingDefaults()
     {
         var counter = new ReaderCounter();

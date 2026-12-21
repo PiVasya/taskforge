@@ -1,0 +1,760 @@
+#!/usr/bin/env python3
+"""Manage TaskForge's three node-local PostgreSQL primaries and Spock links.
+
+Each application node connects only to its matching pgEdge read-write Service.
+Spock carries database changes between the three primary nodes; application
+connections never use a shared service or a remote database fallback.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+from security import (SERVICES, NAME, RELATIONS, db_name, role_name,
+                           init_credentials, read_credentials, require)
+from schema_transition import (CATALOG, HISTORY, HISTORY_SQL, catalog,
+                               classify, target_tables, verify_retired_shape)
+
+STATE = 'taskforge-pgedge-state'
+CONNECTIONS = 'taskforge-db-connections'
+CHART_REPO = 'https://pgedge.github.io/charts'
+CNPG_REPO = 'https://cloudnative-pg.github.io/charts'
+CERT_MANAGER_CHART = 'oci://quay.io/jetstack/charts/cert-manager'
+CLUSTER_ANNOTATION = 'taskforge.io/cluster-id'
+APP_OWNER = 'taskforge.io/use'
+APP_NAME = 'k3s-v2'
+
+
+def load_config(path):
+    c = json.loads(Path(path).expanduser().read_text())
+    require(isinstance(c, dict) and c.get('schemaVersion') == 2, 'Expected single-cluster configuration schemaVersion=2')
+    require(str(__import__('uuid').UUID(c['clusterId'])) == c['clusterId'], 'Invalid clusterId')
+    require(c.get('database', {}).get('engine') == 'pgedge', 'This manager only operates database.engine=pgedge')
+    d = c['database']
+    require(d.get('mode') == 'new',
+            'pgEdge bootstrap only creates a new empty target; import from the existing TaskForge PostgreSQL is a separate step')
+    require(d.get('chartVersion') == '1.2.0' and d.get('cnpgChartVersion') == '0.30.0'
+            and d.get('certManagerVersion') == 'v1.21.3', 'Unreviewed pgEdge operator/chart version')
+    require(isinstance(d.get('release'), str) and NAME.fullmatch(d['release']), 'Invalid pgEdge release name')
+    require(isinstance(d.get('appName'), str) and NAME.fullmatch(d['appName']) and len(d['appName']) <= 26,
+            'Invalid pgEdge appName')
+    require(isinstance(d.get('storageClass'), str) and NAME.fullmatch(d['storageClass']), 'Invalid PostgreSQL storage class')
+    require(isinstance(d.get('storage'), str) and re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', d['storage']),
+            'Invalid PostgreSQL storage size')
+    require(isinstance(c.get('nodes'), list), 'Missing node inventory')
+    nodes = [n for n in c['nodes'] if n.get('roles', {}).get('database') is True]
+    require(len(nodes) == 3 and len({n['name'] for n in nodes}) == 3,
+            'pgEdge requires exactly three distinct PostgreSQL primary nodes')
+    for node in nodes:
+        require(isinstance(node.get('name'), str) and NAME.fullmatch(node['name']),
+                'Invalid PostgreSQL node name')
+        require(len(d['appName']) + len(node['name']) + 4 <= 63,
+                'pgEdge appName and node name exceed the PostgreSQL Service DNS label limit')
+    require(all(n.get('roles', {}).get('fullApi') for n in nodes),
+            'Each PostgreSQL primary must be on a full-API node')
+    require(all(n.get('roles', {}).get('database') for n in c['nodes'] if n.get('roles', {}).get('fullApi')),
+            'Every full-API node must have its own PostgreSQL primary')
+    require(isinstance(c.get('dbNamespace'), str) and NAME.fullmatch(c['dbNamespace']), 'Invalid database namespace')
+    require(isinstance(c.get('namespace'), str) and NAME.fullmatch(c['namespace']), 'Invalid application namespace')
+    require(isinstance(c.get('clusterDomain'), str) and re.fullmatch(r'[a-z0-9][a-z0-9.-]*', c['clusterDomain']), 'Invalid cluster domain')
+    require(ipaddress.ip_network(c['podCIDR'], strict=True).version == 4, 'Invalid IPv4 pod CIDR')
+    require(isinstance(c.get('kubeconfig'), str) and c['kubeconfig'], 'One kubeconfig is required')
+    c['databaseNodes'] = nodes
+    c['kubeconfig'] = str(Path(c['kubeconfig']).expanduser().resolve())
+    return c
+
+
+def quote_ident(value):
+    return '"' + value.replace('"', '""') + '"'
+
+
+def sql_lit(value):
+    return "'" + value.replace("'", "''") + "'"
+
+
+def node_hostname(c, node):
+    return f"{c['database']['appName']}-{node['name']}-rw.{c['dbNamespace']}.svc.{c['clusterDomain']}"
+
+
+def cluster_name(c, node):
+    return f"{c['database']['appName']}-{node['name']}"
+
+
+def values(c):
+    d = c['database']
+    hba = [
+        'local all postgres peer',
+        'local all admin peer map=local',
+        'hostssl all pgedge 0.0.0.0/0 cert',
+        'hostssl all admin 0.0.0.0/0 cert',
+        'hostssl all streaming_replica all cert map=cnpg_streaming_replica',
+        *[f'hostssl {db_name(s)} {role_name(s)} {c["podCIDR"]} scram-sha-256' for s in SERVICES],
+        f'hostssl {db_name("identity")} {role_name("education")} {c["podCIDR"]} scram-sha-256',
+    ]
+    roles = [{'name': role_name(s), 'ensure': 'present', 'login': True,
+              'superuser': False, 'createdb': False, 'createrole': False,
+              'replication': False, 'bypassrls': False,
+              'passwordSecret': {'name': f'taskforge-pg-{s}-password'}}
+             for s in SERVICES if s != 'identity']
+    cluster = {
+        'instances': 1,
+        'imageName': 'ghcr.io/pgedge/pgedge-postgres:18-spock5-standard',
+        'storage': {'size': d['storage'], 'storageClass': d['storageClass']},
+        'bootstrap': {'initdb': {
+            'database': db_name('identity'), 'owner': role_name('identity'), 'encoding': 'UTF8',
+            'secret': {'name': 'taskforge-pg-identity-password'},
+        }},
+        'managed': {'roles': [
+            {'name': 'admin', 'ensure': 'present', 'login': True, 'superuser': True},
+            *roles,
+        ]},
+        'postgresql': {
+            'parameters': {
+                'wal_level': 'logical',
+                'max_worker_processes': '64',
+                'max_wal_senders': '32',
+                'max_replication_slots': '32',
+                'max_logical_replication_workers': '32',
+                'max_active_replication_origins': '32',
+                'track_commit_timestamp': 'on',
+                # PostgreSQL 18.6+ requires an explicit allowlist for logical decoding.
+                'output_plugin_libraries': 'pgoutput,test_decoding,spock_output',
+                'spock.enable_ddl_replication': 'on',
+                'spock.include_ddl_repset': 'on',
+                'spock.conflict_resolution': 'last_update_wins',
+            },
+            'pg_hba': hba,
+            'pg_ident': ['local postgres admin', f'local postgres {role_name("identity")}'],
+        },
+    }
+    db_nodes = []
+    for ordinal, node in enumerate(c['databaseNodes'], 1):
+        db_nodes.append({
+            'name': node['name'],
+            'hostname': f"{d['appName']}-{node['name']}-rw",
+            'internalHostname': f"{d['appName']}-{node['name']}-rw",
+            'ordinal': ordinal,
+            'clusterSpec': {
+                **cluster,
+                'affinity': {'nodeAffinity': {
+                    'requiredDuringSchedulingIgnoredDuringExecution': {
+                        'nodeSelectorTerms': [{'matchFields': [
+                            {'key': 'metadata.name', 'operator': 'In', 'values': [node['name']]}
+                        ]}]
+                    }
+                }},
+            },
+        })
+    return {'pgEdge': {
+        'appName': d['appName'],
+        'provisionCerts': True,
+        'initSpock': True,
+        'adminUser': 'admin',
+        'nodes': db_nodes,
+        'clusterSpec': cluster,
+    }}
+
+
+def metadata(c, name):
+    return {'name': name, 'namespace': c['dbNamespace'],
+            'labels': {APP_OWNER: APP_NAME, 'app.kubernetes.io/part-of': 'taskforge'},
+            'annotations': {CLUSTER_ANNOTATION: c['clusterId']}}
+
+
+def network_policy(c):
+    database_selector = {'matchExpressions': [{'key': 'cnpg.io/cluster', 'operator': 'In',
+                                               'values': [cluster_name(c, n) for n in c['databaseNodes']]}]}
+    app_names = [s + '-api' for s in SERVICES] + ['rating-worker']
+    database_ns = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': c['dbNamespace']}}}
+    app_ns = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': c['namespace']}},
+              'podSelector': {'matchExpressions': [{'key': 'app', 'operator': 'In', 'values': app_names}]}}
+    cnpg_ns = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'cnpg-system'}}}
+    dns = {'namespaceSelector': {'matchLabels': {'kubernetes.io/metadata.name': 'kube-system'}},
+           'podSelector': {'matchLabels': {'k8s-app': 'kube-dns'}}}
+    api_access = c.get('apiAccess')
+    if not api_access:
+        api_ip = ipaddress.ip_network(c['serviceCIDR']).network_address + 1
+        api_access = [{'ip': str(api_ip), 'port': 443},
+                      *[{'ip': n['vpnAddress'], 'port': 6443} for n in c['nodes'] if n['name'] == c['controlPlaneNode']]]
+    api_egress = [{'to': [{'ipBlock': {'cidr': endpoint['ip'] + '/32'}}],
+                   'ports': [{'protocol': 'TCP', 'port': endpoint['port']}]} for endpoint in api_access]
+    return {
+        'apiVersion': 'networking.k8s.io/v1', 'kind': 'NetworkPolicy', 'metadata': metadata(c, 'pgedge-node-isolation'),
+        'spec': {
+            'podSelector': database_selector,
+            'policyTypes': ['Ingress', 'Egress'],
+            'ingress': [
+                {'from': [database_ns], 'ports': [{'protocol': 'TCP', 'port': 5432}]},
+                {'from': [app_ns], 'ports': [{'protocol': 'TCP', 'port': 5432}]},
+                {'from': [cnpg_ns], 'ports': [{'protocol': 'TCP', 'port': 8000}]},
+            ],
+            'egress': [
+                {'to': [database_ns], 'ports': [{'protocol': 'TCP', 'port': 5432}]},
+                {'to': [dns], 'ports': [{'protocol': 'UDP', 'port': 53}, {'protocol': 'TCP', 'port': 53}]},
+                *api_egress,
+            ],
+        },
+    }
+
+
+def render(c, output):
+    out = Path(output)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / 'helm-values.json').write_text(json.dumps(values(c), indent=2) + '\n')
+    (out / 'network-policy.json').write_text(json.dumps(network_policy(c), indent=2) + '\n')
+    print('Rendered three pinned PostgreSQL primary clusters, one per database node, and replication-only node networking.')
+
+
+def run(command, *, data=None, timeout=120, label='Operation', env=None):
+    try:
+        result = subprocess.run(command, input=data, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout if isinstance(error.stdout, str) else (error.stdout or b'').decode(errors='replace')
+        stderr = error.stderr if isinstance(error.stderr, str) else (error.stderr or b'').decode(errors='replace')
+        require(False, f'{label} timed out after {timeout}s:\n\nstdout:\n{stdout}\nstderr:\n{stderr}')
+    except OSError as error:
+        require(False, f'{label} failed to start: {error}')
+    if result.returncode != 0:
+        sections = []
+        if result.stdout.strip():
+            sections.append('stdout:\n' + result.stdout.strip())
+        if result.stderr.strip():
+            sections.append('stderr:\n' + result.stderr.strip())
+        message = f'{label} failed with exit code {result.returncode}'
+        if sections:
+            message += ':\n\n' + '\n\n'.join(sections)
+        require(False, message)
+    return result.stdout.strip()
+
+
+def operator_env(c):
+    return {**os.environ, 'KUBECONFIG': c['kubeconfig']}
+
+
+def kubectl_args(c):
+    client = shutil.which('kubectl')
+    require(client is not None, 'kubectl is required for pgEdge management')
+    require(Path(c['kubeconfig']).is_file(), 'Configured kubeconfig file is missing')
+    return [client, '--kubeconfig', c['kubeconfig'], '--request-timeout=60s']
+
+
+def kubectl(c, *args, data=None, timeout=120, label='Kubernetes operation'):
+    return run([*kubectl_args(c), *args], data=data, timeout=timeout, label=label, env=operator_env(c))
+
+
+def state(c):
+    raw = kubectl(c, '-n', c['dbNamespace'], 'get', 'configmap', STATE, '--ignore-not-found', '-o', 'json')
+    if not raw:
+        return None
+    obj = json.loads(raw)
+    require(obj.get('metadata', {}).get('annotations', {}).get(CLUSTER_ANNOTATION) == c['clusterId'],
+            'pgEdge state belongs to another installation')
+    return obj
+
+
+def save_state(c, data, existing=None):
+    obj = {'apiVersion': 'v1', 'kind': 'ConfigMap', 'metadata': metadata(c, STATE), 'data': data}
+    operation = 'create'
+    if existing:
+        obj['metadata']['resourceVersion'] = existing['metadata']['resourceVersion']
+        operation = 'replace'
+    kubectl(c, operation, '-f', '-', data=json.dumps(obj), label='Pin pgEdge state')
+
+
+def mark_state(c, key, value='true'):
+    current = state(c)
+    require(current is not None, 'Missing pgEdge state while recording an installation phase')
+    data = dict(current['data'])
+    data[key] = value
+    save_state(c, data, current)
+
+
+def ensure_secret(c, name, values):
+    encoded = {key: base64.b64encode(value.encode()).decode() for key, value in values.items()}
+    raw = kubectl(c, '-n', c['dbNamespace'], 'get', 'secret', name, '--ignore-not-found', '-o', 'json')
+    if raw:
+        obj = json.loads(raw)
+        require(obj.get('metadata', {}).get('annotations', {}).get(CLUSTER_ANNOTATION) == c['clusterId']
+                and obj.get('data', {}) == encoded, 'Existing pgEdge credential Secret differs; no implicit rotation: ' + name)
+        return
+    obj = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': metadata(c, name), 'type': 'Opaque', 'data': encoded}
+    kubectl(c, 'create', '-f', '-', data=json.dumps(obj), label='Create pgEdge credentials')
+
+
+def helm_release_exists(c, release, namespace):
+    helm = shutil.which('helm')
+    raw = run([helm, '--kubeconfig', c['kubeconfig'], 'list', '-n', namespace, '-o', 'json'],
+              label='Inspect owned Helm release', env=operator_env(c))
+    return any(item.get('name') == release for item in json.loads(raw))
+
+
+def install_operators(c):
+    helm = shutil.which('helm')
+    require(helm is not None, 'Helm is required for pgEdge installation')
+    env = operator_env(c)
+    d = c['database']
+    cert_ns = 'cert-manager'
+    cnpg_ns = 'cnpg-system'
+    current = state(c)
+    if current['data'].get('certManagerReady') == 'true':
+        require(helm_release_exists(c, 'cert-manager', cert_ns), 'Recorded cert-manager release is missing')
+    else:
+        require(not helm_release_exists(c, 'cert-manager', cert_ns),
+                'Unrecorded cert-manager Helm release exists; refusing to adopt it')
+        run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', 'cert-manager', CERT_MANAGER_CHART,
+             '--version', d['certManagerVersion'], '--namespace', cert_ns, '--create-namespace',
+             '--set', 'crds.enabled=true', '--wait', '--timeout', '10m'], timeout=660,
+            label='Install pinned cert-manager', env=env)
+        mark_state(c, 'certManagerReady')
+    current = state(c)
+    if current['data'].get('cnpgReady') == 'true':
+        require(helm_release_exists(c, 'cnpg', cnpg_ns), 'Recorded CloudNativePG release is missing')
+    else:
+        require(not helm_release_exists(c, 'cnpg', cnpg_ns),
+                'Unrecorded CloudNativePG Helm release exists; refusing to adopt it')
+        run([helm, '--kubeconfig', c['kubeconfig'], 'repo', 'add', 'cnpg', CNPG_REPO, '--force-update'],
+            label='Register CloudNativePG chart repository', env=env)
+        run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', 'cnpg', 'cnpg/cloudnative-pg',
+             '--version', d['cnpgChartVersion'], '--namespace', cnpg_ns, '--create-namespace',
+             '--wait', '--timeout', '10m'], timeout=660,
+            label='Install pinned CloudNativePG operator', env=env)
+        mark_state(c, 'cnpgReady')
+    return state(c)
+
+
+def preflight_operator_ownership(c):
+    helm = shutil.which('helm')
+    require(helm is not None, 'Helm is required for pgEdge installation')
+    releases = json.loads(run([helm, '--kubeconfig', c['kubeconfig'], 'list', '-A', '-o', 'json'],
+                              label='Inspect existing Helm releases', env=operator_env(c)))
+    names = {item.get('name') for item in releases}
+    require(not names.intersection({'cert-manager', 'cnpg', c['database']['release']}),
+            'A pgEdge/operator Helm release name already exists; refusing to adopt or upgrade it')
+    for namespace in ('cert-manager', 'cnpg-system'):
+        existing = kubectl(c, 'get', 'namespace', namespace, '--ignore-not-found', '-o', 'json')
+        require(not existing, 'Operator namespace already exists; refusing to adopt it: ' + namespace)
+
+
+def install_pgedge(c, credentials):
+    helm = shutil.which('helm')
+    require(helm is not None, 'Helm is required for pgEdge installation')
+    for service in SERVICES:
+        credential = credentials[service]
+        secret = f'taskforge-pg-{service}-password'
+        ensure_secret(c, secret, {'username': role_name(service), 'password': credential['password']})
+    current = install_operators(c)
+    run([helm, '--kubeconfig', c['kubeconfig'], 'repo', 'add', 'pgedge', CHART_REPO, '--force-update'],
+        label='Register pgEdge chart repository', env=operator_env(c))
+    if current['data'].get('pgEdgeReady') == 'true':
+        require(helm_release_exists(c, c['database']['release'], c['dbNamespace']), 'Recorded pgEdge release is missing')
+    else:
+        # A Helm wait timeout leaves a failed release after this manager has
+        # already recorded the installation state. Preflight established that
+        # no such release existed before that state was created, so retrying
+        # the same pinned upgrade resumes our installation without adopting
+        # an unrelated release or recreating PostgreSQL volumes.
+        with tempfile.TemporaryDirectory(prefix='taskforge-pgedge-') as tmp:
+            values_path = Path(tmp) / 'values.json'
+            values_path.write_text(json.dumps(values(c)))
+            run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', c['database']['release'],
+                 'pgedge/pgedge', '--version', c['database']['chartVersion'], '--namespace', c['dbNamespace'],
+                 '--values', str(values_path), '--wait', '--timeout', '30m'], timeout=1860,
+                label='Install three pgEdge primary nodes', env=operator_env(c))
+        mark_state(c, 'pgEdgeReady')
+    policy = network_policy(c)
+    kubectl(c, 'apply', '-f', '-', data=json.dumps(policy), label='Restrict PostgreSQL node networking')
+    return state(c)
+
+
+def psql(c, node, database, query, *, timeout=120, script=False):
+    pod = cluster_name(c, node) + '-1'
+    arguments = ['psql', '-X', '-w', '-U', 'admin', '-d', database, '-Atq', '-v', 'ON_ERROR_STOP=1']
+    if script:
+        arguments.extend(['-f', '-'])
+    else:
+        arguments.extend(['-c', query])
+    return kubectl(c, '-n', c['dbNamespace'], 'exec', '-i', pod, '-c', 'postgres', '--',
+                   *arguments, data=query if script else None, timeout=timeout,
+                   label='Local PostgreSQL command')
+
+
+def database_exists(c, node, database):
+    result = psql(c, node, 'postgres',
+                  'SELECT 1 FROM pg_database WHERE datname=' + sql_lit(database) + ';')
+    return result == '1'
+
+
+def peer_dsn(c, node, database):
+    # The projected ca.crt is the pgEdge CLIENT CA. CloudNativePG signs each
+    # server's certificate with its own per-cluster CA, so verify-ca against
+    # the projected root can never succeed. The chart's own Spock subscriptions
+    # connect with sslmode=require and this client certificate; the server
+    # still authenticates the client through pg_hba cert mapping, and the
+    # channel stays TLS-encrypted.
+    return (f"host={node_hostname(c, node)} port=5432 dbname={database} user=pgedge "
+            'sslcert=/projected/pgedge/certificates/tls.crt '
+            'sslkey=/projected/pgedge/certificates/tls.key '
+            'sslmode=require')
+
+
+def repair_node_catalog(c):
+    """Ensure every application DB can build a full Spock mesh.
+
+    The pgEdge chart creates and owns the identity database; do not touch it.
+    In Spock 5, spock.node_create only creates the local node; remote provider
+    nodes are added to spock.node by spock.sub_create using the provider_dsn it
+    receives. Earlier failed runs left the local node's interface DSN set to
+    sslmode=verify-ca (the projected client CA cannot verify CNPG server certs),
+    and may have left remote node entries with stale DSNs. We repair the local
+    node's interface in place and drop any stale remote nodes (and their
+    subscriptions) so that sub_create recreates them with the current
+    sslmode=require DSN.
+    """
+    nodes = c['databaseNodes']
+    for node in nodes:
+        local = node['name']
+        for service in SERVICES:
+            if service == 'identity':
+                continue
+            database = db_name(service)
+            for target in nodes:
+                target_name = target['name']
+                expected = peer_dsn(c, target, database)
+                node_exists = psql(c, node, database,
+                                   'SELECT count(*) FROM spock.node WHERE node_name=' + sql_lit(target_name) + ';') == '1'
+                if target_name == local:
+                    if not node_exists:
+                        psql(c, node, database,
+                             f'SELECT spock.node_create({sql_lit(target_name)}, {sql_lit(expected)});')
+                        continue
+                    existing = psql(c, node, database,
+                                    'SELECT i.if_dsn FROM spock.node_interface i '
+                                    'JOIN spock.node n ON n.node_id = i.if_nodeid '
+                                    'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    if existing == expected:
+                        continue
+                    subs = psql(c, node, database,
+                                'SELECT s.sub_name FROM spock.subscription s '
+                                'JOIN spock.node n ON n.node_id IN (s.sub_origin, s.sub_target) '
+                                'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    for sub_name in (subs.split('\n') if subs else []):
+                        if sub_name:
+                            psql(c, node, database,
+                                 f'SELECT spock.sub_drop({sql_lit(sub_name)});')
+                    psql(c, node, database,
+                         'UPDATE spock.node_interface SET if_dsn = '
+                         + sql_lit(expected) +
+                         ' WHERE if_nodeid = (SELECT node_id FROM spock.node WHERE node_name = '
+                         + sql_lit(target_name) + ');')
+                else:
+                    if not node_exists:
+                        continue
+                    existing = psql(c, node, database,
+                                    'SELECT i.if_dsn FROM spock.node_interface i '
+                                    'JOIN spock.node n ON n.node_id = i.if_nodeid '
+                                    'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    if existing == expected:
+                        continue
+                    subs = psql(c, node, database,
+                                'SELECT s.sub_name FROM spock.subscription s '
+                                'JOIN spock.node n ON n.node_id IN (s.sub_origin, s.sub_target) '
+                                'WHERE n.node_name = ' + sql_lit(target_name) + ';')
+                    for sub_name in (subs.split('\n') if subs else []):
+                        if sub_name:
+                            psql(c, node, database,
+                                 f'SELECT spock.sub_drop({sql_lit(sub_name)});')
+                    psql(c, node, database,
+                         f'SELECT spock.node_drop({sql_lit(target_name)});')
+    print('Repaired Spock node catalog for application databases.', flush=True)
+
+
+def create_service_databases(c):
+    nodes = c['databaseNodes']
+    # Create all database shells before defining any subscriptions. Spock will
+    # then replicate schema and rows after the application migration Jobs run.
+    for node in nodes:
+        for service in SERVICES:
+            database, owner = db_name(service), role_name(service)
+            if not database_exists(c, node, database):
+                psql(c, node, 'postgres', f'CREATE DATABASE {quote_ident(database)} OWNER {quote_ident(owner)} ENCODING \'UTF8\';')
+            else:
+                actual_owner = psql(c, node, 'postgres',
+                                    'SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=' + sql_lit(database) + ';')
+                require(actual_owner == owner, f'Unexpected owner on {database} at {node["name"]}')
+            psql(c, node, 'postgres',
+                 f'REVOKE CONNECT, TEMPORARY ON DATABASE {quote_ident(database)} FROM PUBLIC; '
+                 f'GRANT CONNECT, TEMPORARY ON DATABASE {quote_ident(database)} TO {quote_ident(owner)};')
+            psql(c, node, database,
+                 f'REVOKE CREATE ON SCHEMA public FROM PUBLIC; '
+                 f'GRANT USAGE, CREATE ON SCHEMA public TO {quote_ident(owner)};')
+        psql(c, node, 'postgres',
+             f'GRANT CONNECT ON DATABASE {quote_ident(db_name("identity"))} TO {quote_ident(role_name("education"))};')
+    for node in nodes:
+        for service in SERVICES:
+            database = db_name(service)
+            psql(c, node, database, 'CREATE EXTENSION IF NOT EXISTS spock;')
+    repair_node_catalog(c)
+    # Full mesh: each primary subscribes to both peers. No application request
+    # is routed through these DSNs; PostgreSQL Spock workers own this traffic.
+    for subscriber in nodes:
+        for service in SERVICES:
+            database = db_name(service)
+            for provider in nodes:
+                if subscriber['name'] == provider['name']:
+                    continue
+                # Match the chart's canonical provider-to-subscriber name.
+                # Spock 5 stores subscriptions in its own catalog, not in
+                # PostgreSQL's pg_subscription.
+                sub = 'sub_' + '_'.join((provider['name'], subscriber['name'])).replace('-', '_')
+                present = psql(c, subscriber, database,
+                               'SELECT count(*) FROM spock.subscription WHERE sub_name=' + sql_lit(sub) + ';')
+                if present == '0':
+                    dsn = sql_lit(peer_dsn(c, provider, database))
+                    psql(c, subscriber, database,
+                         'SELECT spock.sub_create('
+                         f'subscription_name := {sql_lit(sub)}, provider_dsn := {dsn}, '
+                         "replication_sets := ARRAY['default','default_insert_only','ddl_sql'], "
+                         'synchronize_structure := false, synchronize_data := false, '
+                         "forward_origins := ARRAY[]::text[], apply_delay := '0', enabled := 'true');", timeout=300)
+                else:
+                    require(present == '1', f'Invalid Spock subscription inventory for {database} at {subscriber["name"]}')
+    print('Provisioned 11 service databases with three local primary endpoints and six Spock directions per database.', flush=True)
+
+
+def encoded_connection(c, service, credential):
+    # A missing per-pod local-host override must fail inside that pod, never
+    # send application SQL to another physical node.
+    return (f'Host=127.0.0.1;Port=5432;Database={db_name(service)};Username={role_name(service)};'
+            f'Password={credential["password"]};SSL Mode=Require;Pooling=true;Maximum Pool Size=8')
+
+
+def publish_connections(c, credentials):
+    payload = {service + '-api': encoded_connection(c, service, credentials[service]) for service in SERVICES}
+    payload['rating-worker'] = encoded_connection(c, 'solutions', credentials['solutions'])
+    encoded = {key: base64.b64encode(value.encode()).decode() for key, value in payload.items()}
+    raw = kubectl(c, '-n', c['namespace'], 'get', 'secret', CONNECTIONS, '--ignore-not-found', '-o', 'json')
+    if raw:
+        existing = json.loads(raw)
+        require(existing.get('metadata', {}).get('annotations', {}).get(CLUSTER_ANNOTATION) == c['clusterId']
+                and existing.get('data', {}) == encoded,
+                'Existing PostgreSQL connection Secret differs; no implicit rotation or cross-engine rewrite')
+        return
+    obj = {'apiVersion': 'v1', 'kind': 'Secret', 'metadata': {
+        'name': CONNECTIONS, 'namespace': c['namespace'], 'labels': {APP_OWNER: APP_NAME},
+        'annotations': {CLUSTER_ANNOTATION: c['clusterId']},
+    }, 'type': 'Opaque', 'data': encoded}
+    kubectl(c, 'create', '-f', '-', data=json.dumps(obj), label='Publish local PostgreSQL connection strings')
+
+
+def ensure(c, credential_file):
+    require(Path(c['kubeconfig']).is_file(), 'Configured kubeconfig is missing')
+    Path(credential_file).expanduser().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not Path(credential_file).expanduser().exists():
+        init_credentials(credential_file)
+    credentials = read_credentials(credential_file)
+    current = state(c)
+    config_hash = hashlib.sha256(json.dumps({
+        'clusterId': c['clusterId'], 'database': c['database'],
+        'nodes': [n['name'] for n in c['databaseNodes']],
+    }, sort_keys=True).encode()).hexdigest()
+    if current:
+        require(current.get('data', {}).get('configHash') == config_hash,
+                'pgEdge configuration changed after bootstrap; no implicit primary or credential replacement')
+        require(current.get('data', {}).get('phase') in ('installing', 'ready'), 'Unknown pgEdge state')
+    else:
+        inventory = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get',
+                                      'pods,pvc,services,secrets,configmaps', '-o', 'json'))
+        foreign = [o for o in inventory.get('items', [])
+                   if not (o['kind'] == 'ConfigMap' and o['metadata']['name'] == 'kube-root-ca.crt')]
+        # A fresh cluster has no CloudNativePG API yet. Query custom resources
+        # only when the CRD exists instead of failing before operator installation.
+        crd = kubectl(c, 'get', 'crd', 'clusters.postgresql.cnpg.io',
+                      '--ignore-not-found', '-o', 'name')
+        if crd:
+            clusters = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get',
+                                          'clusters.postgresql.cnpg.io', '-o', 'json'))
+            foreign.extend(clusters.get('items', []))
+        require(not foreign, 'Refusing pgEdge bootstrap in a non-empty database namespace')
+        preflight_operator_ownership(c)
+        save_state(c, {'phase': 'installing', 'configHash': config_hash,
+                       'chartVersion': c['database']['chartVersion'], 'primaryCount': '3'})
+        current = state(c)
+    current = install_pgedge(c, credentials)
+    create_service_databases(c)
+    verify(c, credentials)
+    publish_connections(c, credentials)
+    ready_state = dict(current['data'], phase='ready', configHash=config_hash,
+                       chartVersion=c['database']['chartVersion'], primaryCount='3')
+    save_state(c, ready_state, current)
+
+
+def schema_query(c, node, service):
+    database = db_name(service)
+    script = RELATIONS + r"""
+SELECT to_regclass('public."__EFMigrationsHistory"') IS NOT NULL AS tf_history \gset
+\if :tf_history
+""" + HISTORY_SQL + r"""
+\else
+SELECT '[]';
+\endif
+"""
+    raw = psql(c, node, database, script, script=True)
+    inventory, history = raw.rsplit('\n', 1)
+    rows, ids = json.loads(inventory), json.loads(history)
+    return rows, ids
+
+
+def verify_schema_mesh(c):
+    deadline = time.monotonic() + 180
+    while True:
+        baseline_node = c['databaseNodes'][0]
+        baseline = {service: schema_query(c, baseline_node, service) for service in SERVICES}
+        mismatch = None
+        for node in c['databaseNodes'][1:]:
+            for service in SERVICES:
+                if schema_query(c, node, service) != baseline[service]:
+                    mismatch = f'{node["name"]}:{service}'
+                    break
+            if mismatch:
+                break
+        if not mismatch:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError('PostgreSQL schema/history did not converge across the three primaries: ' + mismatch)
+        time.sleep(3)
+
+
+def schema_status(c):
+    expected, tables = catalog(ROOT), target_tables(ROOT)
+    result = {}
+    node = c['databaseNodes'][0]
+    for service in SERVICES:
+        rows, history = schema_query(c, node, service)
+        status = classify(service, rows, history, expected[service], tables[service])
+        if status == 'deferred':
+            def query(sql): return psql(c, node, db_name(service), sql)
+            verify_retired_shape(query)
+        result[service] = status
+    return result
+
+
+def verify_nodes(c):
+    for node in c['databaseNodes']:
+        cluster = cluster_name(c, node)
+        raw = kubectl(c, '-n', c['dbNamespace'], 'get', 'pods', '-l', 'cnpg.io/cluster=' + cluster, '-o', 'json')
+        pods = json.loads(raw).get('items', [])
+        require(len(pods) == 1, f'Expected exactly one PostgreSQL primary pod for {node["name"]}')
+        pod = pods[0]
+        require(pod.get('spec', {}).get('nodeName') == node['name'],
+                f'PostgreSQL primary escaped its physical node: {node["name"]}')
+        require(any(cnd.get('type') == 'Ready' and cnd.get('status') == 'True'
+                    for cnd in pod.get('status', {}).get('conditions', [])),
+                f'PostgreSQL primary is not Ready: {node["name"]}')
+        service = f"{c['database']['appName']}-{node['name']}-rw"
+        slices = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'endpointslices',
+                                    '-l', 'kubernetes.io/service-name=' + service, '-o', 'json'))
+        ready = [ep for item in slices.get('items', []) for ep in item.get('endpoints', [])
+                 if ep.get('conditions', {}).get('ready') is True]
+        require(len(ready) == 1 and ready[0].get('targetRef', {}).get('uid') == pod['metadata']['uid']
+                and ready[0].get('nodeName') == node['name'],
+                f'Local PostgreSQL Service is not pinned to its one primary: {service}')
+
+
+def wait_for_replication(c):
+    deadline = time.monotonic() + 180
+    while True:
+        mismatch = None
+        for node in c['databaseNodes']:
+            for service in SERVICES:
+                db = db_name(service)
+                inventory = psql(c, node, db,
+                                 'SELECT (SELECT count(*) FROM spock.node)::text || \'|\' || '
+                                 '(SELECT count(*) FROM spock.subscription WHERE sub_enabled)::text || \'|\' || '
+                                 "(SELECT count(*) FROM spock.sub_show_status() "
+                                 "WHERE status = 'replicating')::text;")
+                if inventory != '3|2|2':
+                    mismatch = f'{node["name"]}:{db} ({inventory})'
+                    break
+            if mismatch:
+                break
+        if not mismatch:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError('Spock full mesh did not become active on every database: ' + mismatch)
+        time.sleep(3)
+
+
+def verify(c, credentials=None):
+    verify_nodes(c)
+    for node in c['databaseNodes']:
+        for service in SERVICES:
+            db, role = db_name(service), role_name(service)
+            roles = psql(c, node, 'postgres',
+                         'SELECT count(*) FROM pg_roles WHERE rolname=' + sql_lit(role) +
+                         ' AND rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole '
+                         'AND NOT rolreplication AND NOT rolbypassrls;')
+            require(roles == '1', f'Missing least-privilege application role {role} on {node["name"]}')
+    wait_for_replication(c)
+    verify_schema_mesh(c)
+    for node in c['databaseNodes']:
+        if database_exists(c, node, db_name('identity')):
+            psql(c, node, db_name('identity'),
+                 f'GRANT CONNECT ON DATABASE {quote_ident(db_name("identity"))} TO {quote_ident(role_name("education"))};')
+            projection_tables = {
+                'Users': 'SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=\'public\' AND c.relname=\'Users\';',
+                'UserFeatureRoles': 'SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=\'public\' AND c.relname=\'UserFeatureRoles\';',
+                'FeatureRoles': 'SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=\'public\' AND c.relname=\'FeatureRoles\';',
+            }
+            if all(psql(c, node, db_name('identity'), query) == '1' for query in projection_tables.values()):
+                psql(c, node, db_name('identity'),
+                     f'GRANT SELECT ("Id", "Role") ON public."Users" TO {quote_ident(role_name("education"))}; '
+                     f'GRANT SELECT ("UserId", "Code") ON public."UserFeatureRoles" TO {quote_ident(role_name("education"))}; '
+                     f'GRANT SELECT ("Code", "Rank", "IsActive") ON public."FeatureRoles" TO {quote_ident(role_name("education"))};')
+    print('PASS: three pinned primaries; all 11 databases have two active peer subscriptions and matching schema/history.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='command', required=True)
+    p = sub.add_parser('render'); p.add_argument('config'); p.add_argument('output')
+    p = sub.add_parser('schema-status'); p.add_argument('config')
+    p = sub.add_parser('ensure'); p.add_argument('config'); p.add_argument('credentials')
+    p = sub.add_parser('verify'); p.add_argument('config'); p.add_argument('credentials')
+    p = sub.add_parser('check'); p.add_argument('config')
+    args = parser.parse_args()
+    try:
+        c = load_config(args.config)
+        if args.command == 'render':
+            render(c, args.output)
+        elif args.command == 'schema-status':
+            print(json.dumps(schema_status(c), sort_keys=True))
+        elif args.command == 'ensure':
+            ensure(c, args.credentials)
+        elif args.command == 'verify':
+            verify(c, read_credentials(args.credentials))
+        else:
+            verify(c)
+        return 0
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print('BLOCKED: ' + (str(error) if isinstance(error, ValueError) else type(error).__name__), file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

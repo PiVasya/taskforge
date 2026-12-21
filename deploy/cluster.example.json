@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 2,
+  "clusterId": "1d98c365-c3ee-4bbd-957d-60238d193959",
+  "clusterName": "taskforge",
+  "namespace": "taskforge-v2",
+  "dbNamespace": "taskforge-v2-db",
+  "kubeconfig": "~/.kube/taskforge.yaml",
+  "apiEndpoint": "https://10.80.0.1:6443",
+  "publicUrl": "http://127.0.0.1:18080",
+  "k3sVersion": "v1.37.2+k3s1",
+  "vpnInterface": "wg-taskforge",
+  "clusterDomain": "cluster.local",
+  "podCIDR": "10.52.0.0/16",
+  "serviceCIDR": "10.53.0.0/16",
+  "clusterDNS": "10.53.0.10",
+  "minecraftEnabled": false,
+  "storageNode": "taskforge-91",
+  "nodes": [
+    {
+      "name": "taskforge-91",
+      "vpnAddress": "10.80.0.1",
+      "sshHost": "pivasya@10.80.0.1",
+      "roles": {
+        "fullApi": true,
+        "compute": true,
+        "database": true
+      },
+      "enabled": true,
+      "draining": false
+    },
+    {
+      "name": "taskforge-176",
+      "vpnAddress": "10.80.0.2",
+      "sshHost": "pivasya@10.80.0.2",
+      "roles": {
+        "fullApi": true,
+        "compute": true,
+        "database": true
+      },
+      "enabled": true,
+      "draining": false
+    },
+    {
+      "name": "fedora",
+      "vpnAddress": "10.80.0.4",
+      "sshHost": "pivasya@10.80.0.4",
+      "roles": {
+        "fullApi": true,
+        "compute": true,
+        "database": true
+      },
+      "enabled": true,
+      "draining": false
+    }
+  ],
+  "database": {
+    "engine": "pgedge",
+    "mode": "new",
+    "release": "taskforge-pg",
+    "appName": "taskforge-pg",
+    "chartVersion": "1.2.0",
+    "cnpgChartVersion": "0.30.0",
+    "certManagerVersion": "v1.21.3",
+    "storageClass": "local-path",
+    "storage": "50Gi"
+  },
+  "sqlImages": {
+    "postgres": "postgres@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    "mysql": "mysql@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "controlPlaneNode": "taskforge-91",
+  "k3sInstallScriptSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "releaseId": "r1"
+}

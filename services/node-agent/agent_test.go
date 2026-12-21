@@ -61,7 +61,7 @@ func TestObserveWholeNodeAndRedact(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/apis/apps/v1/namespaces/db/statefulsets" {
-			io.WriteString(w, `{"items":[{"metadata":{"name":"yb-tserver","generation":1},"spec":{"replicas":1},"status":{"readyReplicas":1,"observedGeneration":1}}]}`)
+			io.WriteString(w, `{"items":[{"metadata":{"name":"postgres","generation":1},"spec":{"replicas":1},"status":{"readyReplicas":1,"observedGeneration":1}}]}`)
 			return
 		}
 		io.WriteString(w, `{"items":[]}`)

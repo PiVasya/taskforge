@@ -10,7 +10,6 @@ from unittest.mock import patch
 from local_gateway_contract import assert_admin_feed_gateway
 
 ROOT = Path(__file__).resolve().parents[2]
-LAB = 'infrastructure/k8s/taskforge-yugabyte/'
 
 
 def read(name):
@@ -23,22 +22,13 @@ def node(source):
 
 class Inventory(unittest.TestCase):
     def test_db_inventory_and_all_migrators_agree(self):
-        data = json.loads(node("import {DATABASE_SERVICES} from './tools/k3s/manifest.mjs'; console.log(JSON.stringify(DATABASE_SERVICES));"))
+        data = json.loads(node("import {DATABASE_SERVICES} from './deploy/runtime/manifest.mjs'; console.log(JSON.stringify(DATABASE_SERVICES));"))
         expected = {r['database'].removeprefix('taskforge_') for r in data}
         self.assertEqual(len(expected),11)
         self.assertEqual({r['connection'] for r in data},{'DefaultConnection'})
-        for path,prefix in [('db/create-databases.sql','taskforge_'),('db/create-k3s-lab-databases.sql','taskforge_k3s_')]:
-            names=re.findall(r"\('"+prefix+r"([a-z_]+)'\)", read(LAB+path))
-            self.assertCountEqual(names,expected,path)
-        self.assertCountEqual(re.search(r'^DBS=\((.*?)\)$',read(LAB+'local/init-secrets.sh'),re.M).group(1).split(),expected)
-        loops = re.findall(r'^for db in (.*?); do$', read(LAB+'local/run-local.sh'),re.M)
-        self.assertEqual(len(loops),2)
-        for value in loops:
-            self.assertCountEqual(value.split(),expected)
-        smoke=read('scripts/ci/yugabyte-smoke.sh')
-        self.assertCountEqual(re.findall(r"^\s*'([a-z_]+) services/[^']+ DefaultConnection'$",smoke,re.M),expected)
-        self.assertCountEqual(re.search(r'^\s*for db in (.*?)\; do$',smoke,re.M).group(1).split(),expected)
         self.assertEqual(set(json.loads(read('tools/database-splitter/table-ownership-map.json'))),expected)
+        rendered = json.loads(node("import {localImageNames} from './deploy/runtime/runtime.mjs'; console.log(JSON.stringify(localImageNames('all-api')));"))
+        self.assertNotIn('node-agent', rendered)
         migration_targets=re.findall(r'^\s*"([a-z-]+)\|services/',read('scripts/generate-migrations.sh'),re.M)
         self.assertCountEqual([('tasks' if name=='assignment' else name) for name in migration_targets],expected)
 
@@ -54,7 +44,7 @@ class Inventory(unittest.TestCase):
         self.assertNotIn('content-api',read('apps/gateway/snippets/api-routes.conf'))
 
     def test_sse_guard_rejects_wrong_owner_and_earlier_override(self):
-        config=node("import {gatewayConfig} from './tools/k3s/local/generate.mjs'; console.log(gatewayConfig());")
+        config=node("import {gatewayConfig} from './deploy/runtime/runtime.mjs'; console.log(gatewayConfig());")
         with patch('local_gateway_contract.subprocess.check_output',return_value=config):
             assert_admin_feed_gateway()
         for selector in ('solution-events','task-solution-events'):

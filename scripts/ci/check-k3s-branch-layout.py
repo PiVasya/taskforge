@@ -1,54 +1,36 @@
 #!/usr/bin/env python3
-"""Explain exactly why the isolated K3s branch fails the first CI gate."""
+"""Guard the clean two-script K3s replacement and legacy removal."""
 from pathlib import Path
 import sys
 
-ROOT=Path(__file__).resolve().parents[2]
-REQUIRED=(
-    'devops/cluster/tf',
-    'devops/cluster/tf.py',
-    'tools/k3s/cluster/generate.mjs',
-    'infrastructure/k8s/taskforge-yugabyte/cluster/manage.py',
-    'infrastructure/k8s/taskforge-yugabyte/local/run-local.sh',
-    'tools/k3s/local/generate.mjs',
-    'infrastructure/k8s/taskforge-yugabyte/db/create-databases.sql',
-    'infrastructure/k8s/taskforge-yugabyte/db/create-k3s-lab-databases.sql',
-    'scripts/ci/check-k3s-workflow-trigger.py',
+ROOT = Path(__file__).resolve().parents[2]
+REQUIRED = (
+    "deploy/init-master.sh", "deploy/join-node.sh", "deploy/cluster.py", "deploy/config.py",
+    "deploy/enforce.py", "deploy/kube.py", "deploy/secrets.py", "deploy/render.mjs",
+    "deploy/mesh/mesh.py", "deploy/system/allowlist.json", "deploy/database/manage.py",
+    "deploy/runtime/runtime.mjs", "deploy/runtime/manifest.mjs", "deploy/cluster.example.json",
+    "deploy/images.example.json", "scripts/ci/check-k3s-workflow-trigger.py",
 )
-FORBIDDEN=(
-    'services/ai/worker',
-    'apps/web-ct',
-    'services/tasks/quiz-api',
-    'services/content/api',
-    'services/bots/telegram-quiz-bot',
-    'deploy/prod',
-    'deploy/dev',
-    'deploy/cluster',
-    'scripts/prod',
-    '.github/workflows/develop-build.yml',
-    '.github/workflows/develop-full-rebuild.yml',
-    '.github/workflows/minecraft-plugins-build.yml',
+FORBIDDEN = (
+    "devops/cluster", "tools/k3s", "infrastructure/k8s", "deploy/prod", "deploy/dev", "deploy/cluster",
+    "services/ai/worker", "apps/web-ct", "services/tasks/quiz-api", "services/content/api",
+    "services/bots/telegram-quiz-bot", ".github/workflows/develop-build.yml",
+    ".github/workflows/develop-full-rebuild.yml", ".github/workflows/minecraft-plugins-build.yml",
 )
+
 
 def check():
-    missing=[p for p in REQUIRED if not (ROOT/p).is_file()]
-    ignore=(ROOT/'.gitignore').read_text(encoding='utf-8')
-    for path in ('infrastructure/k8s/taskforge-yugabyte/db/create-databases.sql',
-                 'infrastructure/k8s/taskforge-yugabyte/db/create-k3s-lab-databases.sql'):
-        if '!'+path not in ignore:
-            missing.append('.gitignore must UNIGNORE '+path)
-    leftovers=[p for p in FORBIDDEN if (ROOT/p).exists()]
-    for p in missing:
-        print(f'::error title=Missing sandbox source::{p}',file=sys.stderr)
-    for p in leftovers:
-        print(f'::error title=Legacy production content in cluster-v2::{p}',file=sys.stderr)
+    missing = [p for p in REQUIRED if not (ROOT / p).is_file()]
+    leftovers = [p for p in FORBIDDEN if (ROOT / p).exists()]
+    for path in missing:
+        print(f"::error title=Missing clean deployment source::{path}", file=sys.stderr)
+    for path in leftovers:
+        print(f"::error title=Legacy deployment path::{path}", file=sys.stderr)
     if missing or leftovers:
-        print('This is an incomplete Git branch replacement, NOT a compiler failure.',file=sys.stderr)
-        print('Uploading or copying a ZIP over a branch does not delete old Git-tracked files.',file=sys.stderr)
-        print('Remove the obsolete tracked files from the Git repository before running CI.',file=sys.stderr)
         return 1
-    print('PASS: single-cluster deployment and lab source; NO legacy CT, LLM worker, or production deployment paths')
+    print("PASS: two K3s entrypoints, explicit WireGuard mesh, pgEdge and no legacy K3s deployment tree")
     return 0
 
-if __name__=='__main__':
+
+if __name__ == "__main__":
     raise SystemExit(check())

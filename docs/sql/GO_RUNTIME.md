@@ -145,7 +145,7 @@ queues per exact runtime fingerprint, with manual ACK and bounded prefetch. A
 consumer claims only the ID/generation already delivered by the broker. Broker
 loss does not enable HTTP polling. The disposable RabbitMQ integration gate
 checks that a second subscriber receives an unacknowledged job after the first
-connection closes. See `docs/operations/distributed-compute-and-node-agent.md`.
+connection closes. See `deploy/runtime/runtime.mjs` and `scripts/sql/test-engines.sh`.
 
 ## Observability
 

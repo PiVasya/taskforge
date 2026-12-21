@@ -1,197 +1,154 @@
-# TaskForge — one K3s cluster
+# TaskForge — clean file-driven K3s
 
-This branch targets **one Kubernetes cluster** with one API, one scheduler and
-one application namespace across the physical nodes. `devops/cluster/` is the
-operator entrypoint and exports the deployment package for `taskforge-deploy`.
-Full-API nodes receive the entire API/frontend/gateway set; compute nodes share
-the same service discovery and RabbitMQ queues. Three independent K3s clusters
-are NOT the target architecture. The RF1 local lab remains a development fixture.
-This does not migrate the old production environment or its PostgreSQL data.
-Do not reintroduce retired production/dev Compose deployment scripts or depend on
-old `develop` workflows. Keep runtime source, docs and security controls for the
-K3s application and its explicit local lab. No automatic deployment from CI.
+This branch targets **one K3s cluster** with one control plane, one scheduler and
+one service network. The control plane is on `taskforge-91`; `taskforge-176` and
+`fedora` join as agents. Application and database namespaces are exactly
+`taskforge-v2` and `taskforge-v2-db`.
 
-## Independent installation boundary
+The old `devops/cluster`, `tools/k3s` and legacy K8s deployment managers were
+intentionally removed. Do not restore their reconcilers, strict
+control ConfigMaps, Node Agent writers, remote enrollment orchestration or legacy
+production workflows. CI/CD still builds, tests and publishes immutable images;
+CI never deploys onto hosts.
 
-Treat this as a new project, not an upgrade of a running TaskForge. Install
-only the new isolated namespaces and newly generated credentials. Never read
-legacy configuration/secrets, contact the old application, use old DB/queue/
-S3 endpoints, stop old containers, copy old volumes, or perform automatic
-imports or cutover. The only possible future connection is an explicitly
-requested, separately reviewed offline data transfer. The installed system
-must be usable without that transfer. Binary objects are stored outside SQL;
-any future import of their metadata must also have a deliberate object policy.
+## Only two K3s entrypoints
 
-The Fedora lab uses SeaweedFS 4.56 (mini, a single local PVC, authenticated S3),
-with independent `s3-credentials.env`, S3-only service and data-plane checks.
-The legacy storage service is not a dependency, and no existing host resources
-are cleaned up. `infrastructure/k8s/taskforge-yugabyte/` still contains the
-legacy database manager and migration utilities during the gradual transition.
-`infrastructure/k8s/pgedge/cluster/` owns the target three-primary PostgreSQL
-installation. Each application node connects to its PostgreSQL primary through
-the node-specific read-write Service; Spock replication is the database-node
-traffic path. `distributed/` and the Yugabyte single-cluster/local tools remain
-legacy inspection and development code during the gradual source transition.
-Never use legacy tools to create or alter the target pgEdge topology.
-Existing independent K3s installations cannot be joined by overwriting their
-configuration. Bootstrap must refuse existing state, PVCs and unknown cluster
-identity. A reviewed backup/restore and host transition precede live conversion.
+- `deploy/init-master.sh` runs on the configured control-plane node. It installs
+  the pinned minimal K3s server, creates the two namespaces, reconciles node
+  labels, installs the reviewed pgEdge topology, renders/applies desired and then
+  performs explicit closed-world enforcement. For a fresh three-node bootstrap,
+  `init-master.sh --host-only` prepares only K3s/namespaces so agents can join;
+  the ordinary master run follows after all agents are present.
+- `deploy/join-node.sh` runs on an agent. It verifies the existing WireGuard
+  address, obtains the K3s token through the explicit coordinator SSH connection,
+  installs the same pinned K3s version and starts only `k3s-agent`.
+
+The agent script never applies TaskForge workloads. There is no node-local
+Kubernetes writer and no background reconciliation service. Re-running the master
+script is the explicit reconcile/enforce operation.
+
+`deploy/cluster.example.json` and `deploy/images.example.json` are non-secret
+examples. Copy them outside the source tree or to ignored `deploy/cluster.json`
+and `deploy/images.json`, replace every placeholder and use immutable image refs.
+The K3s installer download must match `k3sInstallScriptSha256`.
+
+The installer refuses an existing K3s installation without a matching local
+TaskForge identity. It does not adopt, merge, reset or uninstall a live cluster.
+A fresh installation is the default; conversion of an existing installation is a
+separate reviewed operation.
+
+## Closed-world boundary
+
+The desired bundle and `inventory.json` define root resources. In
+`taskforge-v2`, an unapproved stateless root is physically deleted during an
+explicit master run with a server-enforced UID precondition. ReplicaSets, Pods,
+Endpoints and EndpointSlices survive only through the expected owner/controller
+relationship. Unknown kinds block mutation. Secrets, PVC/PV, StatefulSets and
+other stateful/sensitive objects are never automatically deleted.
+
+`taskforge-v2-db` is never pruned by this generic enforcer. Only
+`deploy/database/manage.py` owns its reviewed three-primary pgEdge installation.
+`kube-system` is checked against `deploy/system/allowlist.json`; system resources
+are not automatically deleted. K3s system resources are expected and are not
+TaskForge garbage. Traefik, ServiceLB and metrics-server are disabled; CoreDNS,
+CNI and required storage components remain explicit.
+
+This is enforce-on-explicit-run, not a claim that a root/cluster-admin can never
+write between runs. Do not add a background pruner or a new control-plane database.
+
+## WireGuard full mesh
+
+`deploy/mesh/mesh.py` manages a full mesh for N nodes:
+
+1. The first node runs `init`.
+2. A new node runs `join`; it generates its own key pair and sends only a public
+   join request over authenticated SSH.
+3. The coordinator explicitly runs `approve NAME`.
+4. The coordinator increments the registry generation and distributes it to every
+   approved node. Each node renders every other node as a WireGuard peer.
+5. An offline node is reported as a failed distribution; rerun `distribute` there
+   or run `sync` on that node. Never claim complete distribution after a failure.
+
+Private keys never enter requests, registries, logs or other hosts. AllowedIPs are
+only peer VPN `/32` addresses, never a default route. The coordinator distributes
+configuration but does not relay traffic. NAT keepalive is opt-in. Two isolated
+NAT-only nodes without reachable endpoints cannot magically form a direct link;
+provide a reachable endpoint or a separately reviewed relay.
+
+## Database and object storage
+
+The target is exactly three separate pgEdge/PostgreSQL clusters, one per database
+node, `instances=1`, three primaries and Spock full mesh. Each full-API node uses
+its matching local primary Service. Do not simplify this to one PostgreSQL or a
+Patroni failover cluster and do not start HA/etcd migration.
+
+SeaweedFS is pinned to 4.56. There are three independent persistent stores and
+three native filer.sync pairs. RabbitMQ remains one persistent member on the
+storage node. PVC identity and data are protected from ordinary stateless prune.
+Any backup/restore/import or topology change is a separate reviewed operation.
+
+## Effective node roles
+
+Configuration preserves the operator's roles and `computeReplicas`. Rendering
+uses effective roles:
+
+- full API = `fullApi && enabled && !draining`;
+- compute = `compute && enabled && !draining`.
+
+Disabling/draining removes rendered node workloads instead of leaving permanent
+zero-replica garbage. Database topology is not automatically drained or deleted.
 
 ## Data ownership
 
-- **Education** owns course maps, groups, access and education structure.
-- **Tasks** owns all five assignment definitions, typed grading specifications,
-  SQL datasets and test/math grading. It **must not store user attempts**.
-- **Solutions** owns user attempts for code, SQL, image, test and math; reviews,
-  quotas, leaderboard, rating and one durable admin solution event feed.
-- **Execution** owns technical execution jobs, not submission history.
+- Education owns course maps, groups, access and education structure.
+- Tasks owns all five assignment definitions, typed grading specifications, SQL
+  datasets and test/math grading; it must not store user attempts.
+- Solutions owns user attempts, reviews, quotas, leaderboard, rating and the
+  durable admin solution event feed.
+- Execution owns technical execution jobs, not submission history.
 
-The separate Russian-language exam catalog and its training bots are retired.
-Do not restore their services, seed content, routes, databases or images. Keep
-all five ordinary assignment types, course maps, course notes, support and
-account integrations.
+The Russian-language exam catalog and training bots are retired. Keep all five
+ordinary assignment types, course maps/notes, support and account integrations.
+There is no Ownership V2 relay/backfill/shadow attempt table.
 
-There is no Ownership V2 relay, backfill, shadow attempt table or duplicate
-owner. The K3s namespace, databases and credentials are isolated.
-
-## Required migration checks before deployment
-
-The Tasks and Solutions `ConsolidateAttempts` migrations are already committed.
-On a machine with .NET 10 SDK verify actual EF model drift:
-
-```bash
-python3 scripts/ci/check-database-table-ownership.py
-python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education
-```
-
-Generate new migrations only for new model changes. Keep existing databases;
-never reset the populated local lab. Dedicated migration Jobs apply pending migrations.
-
-Never hand-edit generated active EF migrations or ModelSnapshot files as a
-substitute for EF generation. The canceled, unapplied sandbox staging migration
-pairs may be removed together with their snapshots; applied migration history
-must never be rewritten. The pinned dotnet-ef CLI is in `.config/dotnet-tools.json`.
+The committed `ConsolidateAttempts` migrations are already present. Verify real
+EF model drift with the pinned .NET 10 SDK and generate new migrations only for
+new model changes. Never hand-edit generated active migrations or snapshots as a
+substitute for `dotnet-ef`. Dedicated migration Jobs apply pending migrations.
 
 ## Security and compatibility rules
 
 - Do not restore the retired LLM/agent/assistant UI, worker or providers.
-  Keep deterministic account analysis independent of browser automation.
-- Keep SQL student execution in the Go/CGO sandbox and never run submitted SQL
-  against TaskForge service databases. Immutable SQL runtime profiles must not
-  change identity on rebuild.
-- User-submitted code must pass code-analyzer and exact-source RSA attestation
-  before any runner execution; fail closed. Preserve per-runner resource isolation,
-  process cleanup, security policy and public/private key separation.
-- Browser API must reject arbitrary URLs, protect writable sessions with a
-  user access token, enforce same-origin restrictions and use controlled routes.
+- Keep deterministic account analysis independent of browser automation.
+- SQL student execution stays in the Go/CGO sandbox and never runs against
+  TaskForge service databases. Immutable SQL runtime profiles must not change
+  identity on rebuild.
+- User code must pass code-analyzer and exact-source RSA attestation before
+  runner execution; fail closed. Preserve per-runner isolation, process cleanup,
+  security policy and public/private key separation.
+- Browser API rejects arbitrary URLs, protects writable sessions and enforces
+  same-origin restrictions and controlled routes.
 - Role ranks: SuperAdmin > Admin > Editor/LearningEditor > Minecraft > User.
-  Only strictly lower roles may be granted or revoked; SuperAdmin cannot be
-  assigned via the public administrative API.
-- Public JSON graph exports use schema v5. Keep typed definition fields
-  (`code-test`, `sql-test`, `image-test`, `test`, `math`) and SQL datasets;
-  private verification data must be emitted only in the checks scope.
-- Keep Minecraft item/death recovery fail-closed on unknown or unlinked
-  accounts; preserve idempotent charges, exact UUID ownership, single-choice
-  offers and user-level shared balances. Keep only the supported plugins.
-- Keep all existing safe diagnostic logging enabled by default in build and
-  deployment, including Production. Do not force `TASKFORGE_DEBUG_LOGS=0`
-  unless the operator explicitly requests quiet logging. Minecraft is temporarily
-  paused in the unified cluster; its legacy raw logger stays off if explicitly
-  re-enabled. Preserve its database and integration code.
-- Do not log tokens, raw link codes, passwords, user-submitted private answers
-  or full item payloads. Diagnostics must be metadata-only: no raw paths, query values, headers, request/response bodies, source text or exception messages. Retain bounded counts, status, duration and server-generated trace IDs.
+  Only strictly lower roles may be granted/revoked; SuperAdmin cannot be assigned
+  through the public administrative API.
+- Public JSON graph exports use schema v5; private verification data stays in the
+  checks scope.
+- Minecraft recovery remains fail-closed on unknown/unlinked accounts. Preserve
+  idempotent charges, exact UUID ownership, single-choice offers and user-level
+  shared balances. Minecraft workload is paused unless explicitly enabled.
+- Keep safe diagnostics enabled by default. Do not log tokens, passwords, raw
+  link codes, private answers or full item payloads. Diagnostics are metadata-only:
+  no raw paths, query values, headers, bodies, source text or exception messages.
+- 1C is retired; never restore its runner or dispatch routes.
 
-## Handoff format
+## Tests and handoff
 
-- Supply direct links to downloadable patches or archives and concise commands.
-  Use ordinary text, tables and code blocks; no decorative diagrams or cards
-  in TaskForge work responses unless explicitly requested.
+`scripts/tests/repository-k3s.sh` validates source/CI boundaries and executes real
+renderer/mesh/enforce/pgEdge unit contracts. `--tooling` adds retained disposable
+fixture tests. Existing .NET, React, Go, SQL, Redis, gateway, SeaweedFS and pgEdge
+CI jobs remain release gates. Missing infrastructure is not a successful test;
+mocks do not prove live K3s behavior. No test command authorizes live mutation.
 
-## Single-cluster performance and deployment contract
-
-- Target the three-node RF3 installation. Preserve node-local gateway, frontend,
-  API traffic, Redis and YSQL TCP entrypoints. Use a healthy remote API only
-  when the matching local API is unavailable; the shared runner pool and
-  required database replication are exceptions. Do not silently add remote
-  traffic to a healthy local request path.
-- Keep ordinary permitted display reads local and bounded-stale where the
-  application contract allows. Preserve required strong reads for authentication,
-  registration, bans/revocation and operations that require current state for
-  authorization or correctness. Never change transactional write semantics to
-  improve a timing benchmark.
-- On the current Fedora / taskforge-91 / taskforge-176 RF3 installation, the
-  reviewed TServer memory target is **4 GiB requests and 4 GiB limits per
-  yb-tserver container**. Inspect the actual container resources and node
-  headroom. A pod-level cgroup limit is not proof of the TServer container
-  limit. The historical 2 GiB profile remains readable only for compatibility
-  with old pins and controlled transitions. Fresh installations must start
-  with 4 GiB and no experimental preload. Once the expanded profile is
-  installed, a catalog rollback must retain 4 GiB; never silently decrease
-  an installed memory allocation through Helm values, tf up or maintenance.
-- Treat DB resource settings and catalog flags as persisted, reviewed deployment
-  state. Any deliberate reduction of memory, version upgrade, replication,
-  PVC or master changes needs its own explicit reviewed operation. Use one
-  TServer at a time for RF3 changes; prove identity, ownership, readiness and
-  replication before continuing. Always compare actual rendered Helm resources
-  and live pod resources, not just the requested values.
-- Cold YSQL catalog lookups are especially expensive across the WAN. Use native
-  catalog caching and legitimate connection pools. Do not add application
-  query-shape warmups or arbitrary startup SELECT/ORDER BY lists. One initial
-  retained connection per active API is the current memory-conscious baseline.
-  Measure fresh total connection + query time as well as warm request time.
-  A catalog experiment must check concurrent connection memory and new restarts
-  before moving to the next TServer; observe actual application load after
-  resume. Isolated SQL timing alone is insufficient proof of stability.
-- Measure every deployment stage, controller and node with elapsed times.
-  Run independent steps in parallel within real dependency groups; do not
-  serialize by alphabet. Keep the existing migration and RF3 safety barriers.
-  Do not restart unchanged workloads because another image changed. Report
-  new OOM/restarts promptly and stop dependent rollout waves.
-- Keep the existing security and schema fences. A failed operation must not
-  require resetting PVCs, deleting database data or bypassing the operator lock.
-
-## Tests and scope
-
-- Behavior tests must exercise production implementation, not grep specific
-  method names. Structural checks are allowed for ownership, Docker, workflow
-  and migration boundaries; they are not evidence of runtime correctness.
-- `scripts/tests/repository.sh` checks source/CI architecture and generated manifests;
-  `--tooling` adds regression tests for deployment and migration utilities.
-  `scripts/tests/fast.sh` adds actual EF model drift, all .NET services, frontend models and Go;
-  `scripts/tests/all.sh` adds React interactions/build, runner/analyzer tests and
-  disposable Redis, YugabyteDB, SQL-provider, Nginx and S3 integrations. The S3
-  smoke retains its disposable GitHub Actions runner restriction; a local full
-  run reports that gate as blocked. Missing
-  infrastructure is not a successful test; optional integrations explicitly skip,
-  and required integration gates reject empty/skipped runs. A successful mock test
-  does **not** prove real YSQL or K3s end-to-end behavior. Coverage is diagnostic,
-  not a substitute for assertions or an arbitrary global release percentage.
-- Keep source security checks and real integration tests where applicable.
-  The `core` K3s profile does not deploy language runner containers; their
-  sandbox security must be verified separately before enabling them. The `all-api`
-  local profile deploys the analyzer, six language runners, execution worker,
-  image analyzer and SQL worker with SQLite, dedicated PostgreSQL and MySQL sandbox providers with split RSA secrets and scoped network
-  policies. It runs live signed/unsigned execution and selected network
-  isolation checks; it is not evidence of full sandbox safety or production
-  readiness. All three SQL profiles must be ready in `all-api`. 1C is retired; never restore its runner or dispatch routes.
-- Do not add release notes, historical stage summaries or extra installation
-  wrappers to this root. User-authored `Планы.txt` is not a generated artifact.
-
-For the unified cluster use `devops/cluster/tf`; see
-`docs/operations/SINGLE_CLUSTER_RU.md`. Keep a single persisted cluster config
-and kubeconfig; do not loop through independent contexts to deploy the same app.
-The deploy package must not require application source or build images on nodes.
-
-For an explicitly requested single-node Fedora development lab, use
-`infrastructure/k8s/taskforge-yugabyte/local/install-fedora.sh`.
-`--images local` builds the current
-checkout (default); `--images ghcr` uses only source-compatible SHA tags from
-successful branch CI publishing jobs, reusing unchanged image releases. Never
-silently deploy mutable branch tags, stale source images, or bypass a missing
-release by building in GHCR mode. Both modes use the same local lab and checks.
-It retains existing Docker and K3s state,
-checks live Pod/Service/DNS traffic before YugabyteDB, and only reconciles the
-validated cni0 binding. Do not remove unrelated host firewall or VPN rules.
-
-See `docs/README.md`, `docs/architecture/TASK_DATA_OWNERSHIP.md`,
-`docs/operations/README_K3S_BRANCH.md` and `docs/testing/README.md`.
+Supply a downloadable patch/archive and concise commands. Do not commit or push
+without an explicit user request. Do not modify `Планы.txt`; it is user-authored.
+See `deploy/README.md` for the actual operator workflow.

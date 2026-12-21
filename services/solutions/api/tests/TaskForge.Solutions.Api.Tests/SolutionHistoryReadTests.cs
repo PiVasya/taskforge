@@ -17,7 +17,7 @@ namespace TaskForge.Solutions.Api.Tests;
 public sealed class SolutionHistoryReadTests
 {
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     [Trait("Category", "SolutionHistory")]
     public async Task OneStatementPagesAllKindsWithoutForeignDraftsOrOffsetShifts()
     {

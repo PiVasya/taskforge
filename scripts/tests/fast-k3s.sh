@@ -39,4 +39,4 @@ if (( ${#failures[@]} > 0 )); then
   exit 1
 fi
 printf '\nPASS: K3s fast source, frontend, API and native SQL gates.\n'
-printf 'Real YugabyteDB/K3s and React production build still require the full integration gates.\n'
+printf 'Real pgEdge/K3s and React production build still require the full integration gates.\n'

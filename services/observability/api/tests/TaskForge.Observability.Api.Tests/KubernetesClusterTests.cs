@@ -110,13 +110,13 @@ public sealed class KubernetesClusterTests
     }
 
     [Fact]
-    public void CnpgTelemetryIsOptInForPgEdgeOnly()
+    public void CnpgTelemetryDefaultsToPgEdgeAndRejectsOtherEngines()
     {
         var pg = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         { ["KubernetesTelemetry:DatabaseEngine"] = "pgedge" }).Build();
-        var old = new ConfigurationBuilder().Build();
+        var defaults = new ConfigurationBuilder().Build();
         Assert.Equal("pgedge", KubernetesClusterService.ReadDatabaseEngine(pg));
-        Assert.Equal("yugabyte", KubernetesClusterService.ReadDatabaseEngine(old));
+        Assert.Equal("pgedge", KubernetesClusterService.ReadDatabaseEngine(defaults));
         var invalid = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         { ["KubernetesTelemetry:DatabaseEngine"] = "postgres" }).Build();
         Assert.Throws<InvalidOperationException>(() => KubernetesClusterService.ReadDatabaseEngine(invalid));

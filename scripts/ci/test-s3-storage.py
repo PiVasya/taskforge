@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qsl, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
-PROBE = ROOT / 'infrastructure/k8s/taskforge-yugabyte/local/s3-smoke.sh'
+PROBE = ROOT / 'deploy/runtime/s3-smoke.sh'
 ACCESS = 'tfprobe12345'
 SECRET = '1234567890abcdef0123456789abcdef'
 

@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def assert_admin_feed_gateway():
     config = subprocess.check_output(
         ['node', '--input-type=module', '-e',
-         "import {gatewayConfig} from './tools/k3s/local/generate.mjs'; process.stdout.write(gatewayConfig());"],
+         "import {gatewayConfig} from './deploy/runtime/runtime.mjs'; process.stdout.write(gatewayConfig());"],
         cwd=ROOT, text=True,
     )
     # The generated regex locations are flat, one block per route. Nginx uses

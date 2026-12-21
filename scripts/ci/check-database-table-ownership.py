@@ -46,7 +46,7 @@ def main():
         print('  python3 scripts/ci/refresh-database-table-ownership.py <owner>', file=sys.stderr)
         print('Then rerun this check; do not hand-edit the target table map.', file=sys.stderr)
         return 1
-    sys.path.insert(0, str(ROOT / 'infrastructure/k8s/taskforge-yugabyte'))
+    sys.path.insert(0, str(ROOT / 'deploy/database'))
     from schema_transition import validate_contract_source
     try:
         validate_contract_source(ROOT)

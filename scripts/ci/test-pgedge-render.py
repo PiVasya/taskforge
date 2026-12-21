@@ -10,8 +10,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-MANAGER = ROOT / "infrastructure/k8s/pgedge/cluster/manage.py"
-CONFIG = ROOT / "devops/cluster/cluster.example.json"
+MANAGER = ROOT / "deploy/database/manage.py"
+CONFIG = ROOT / "deploy/cluster.example.json"
 
 
 def require(condition: bool, message: str) -> None:
@@ -96,7 +96,7 @@ def main() -> int:
         port.get("protocol") == "TCP" and port.get("port") == 5433
         for rule in spec.get("egress", [])
         for port in rule.get("ports", [])
-    ), "the pgEdge policy must not retain Yugabyte YSQL TCP 5433")
+    ), "the pgEdge policy must not expose TCP 5433")
 
     print("PASS: three single-instance PostgreSQL primaries, active Spock initialization, and isolated mesh policy.")
     return 0

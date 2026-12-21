@@ -10,7 +10,7 @@ case "${1:-}" in
 esac
 if (( $# > 1 )); then echo "Usage: $0 [--tooling]" >&2; exit 2; fi
 
-printf '\n========== REPOSITORY, SECURITY AND DEPLOYMENT BOUNDARIES ==========\n'
+printf '\n========== REPOSITORY, SECURITY AND CLEAN DEPLOYMENT ==========\n'
 python3 scripts/ci/check-k3s-branch-layout.py
 python3 scripts/ci/check-k3s-workflow-trigger.py
 python3 scripts/ci/check-k3s-docker-context.py
@@ -29,42 +29,30 @@ for directory in \
   services/execution/api/Migrations; do
   python3 scripts/ci/check-ef-migration-history.py --dir "$directory"
 done
-# Cross-check actual generated resources and deployment inventories.
-node --test tools/k3s/local/local.test.mjs tools/k3s/local/sandbox.test.mjs tools/k3s/cluster/cluster.test.mjs
+
+python3 -m unittest discover -s deploy/tests -p 'test_*.py' -v
+node --test deploy/runtime/tests/runtime.test.mjs deploy/tests/renderer.test.mjs
+python3 scripts/ci/test-pgedge-render.py
 python3 scripts/ci/test-k3s-retired-language-contract.py
 bash scripts/tests/sql-engine-gate-readiness.sh
-for f in infrastructure/k8s/taskforge-yugabyte/{local,db}/*.sh scripts/ci/yugabyte-smoke.sh scripts/generate-migrations.sh; do
+for f in deploy/init-master.sh deploy/join-node.sh deploy/runtime/*.sh scripts/generate-migrations.sh; do
   bash -n "$f"
 done
-bash -n devops/cluster/tf
+python3 -m py_compile deploy/*.py deploy/mesh/mesh.py deploy/database/*.py
 
 if [[ "$tooling" == true ]]; then
-  printf '\n========== TOOLING REGRESSIONS (DISPOSABLE FIXTURES) ==========\n'
-  # Exercise the actual scripts/guards against controlled input, including
-  # refusing unsafe database/container/host mutations and failing closed.
+  printf '\n========== RETAINED TOOLING REGRESSIONS ==========\n'
   for check in \
     test-k3s-docker-context \
     test-k3s-image-impact \
     test-ef-migration-check \
     test-generate-migrations-cli \
-    test-yugabyte-smoke \
-    test-k3s-yugabyte-replication \
-    test-distributed-yugabyte \
-    test-single-cluster-yugabyte \
-    test-fedora-installer \
-    test-local-runtime \
-    test-site-e2e-local \
-    test-rabbitmq-identity \
-    test-local-release-images \
-    test-local-image-cache \
-    test-retire-language-workloads \
     test-s3-storage; do
     python3 "scripts/ci/$check.py"
   done
-  python3 -m unittest discover -s devops/cluster/tests -p 'test_*.py' -v
 else
-  echo 'NOTE: tooling regression suite not requested; run repository.sh --tooling after tooling changes.'
+  echo 'NOTE: extended tooling regression suite not requested; use --tooling after tooling changes.'
 fi
 
-printf '\nPASS: repository, ownership and generated deployment boundaries.\n'
-printf 'Runtime API, real EF model drift and integration are separate checks.\n'
+printf '\nPASS: clean deployment, mesh, ownership and runtime boundaries.\n'
+printf 'Live host/K3s integration is separate and is never performed by this gate.\n'

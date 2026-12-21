@@ -51,7 +51,7 @@ public sealed class SqlPayloadReadTests
     }
 
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     public async Task PinnedPayloadUsesOneDatabaseReadAndRejectsAnotherProfileOrInvalidReceipt()
     {
         var counter = new ReaderCounter();

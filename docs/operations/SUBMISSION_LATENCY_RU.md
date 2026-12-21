@@ -34,7 +34,7 @@
 предпочтение маршрута, поэтому compute-узел без API и временно отсутствующая
 локальная реплика могут обращаться к оставшимся endpoint. Headless-пулы с явным
 резервированием runner сохраняют собственный выбор исполнителя. Это не меняет
-маршрутизацию реплик, кворум и хранение YugabyteDB.
+local-primary routing и репликацию pgEdge/Spock.
 
 Источник поведения Kubernetes:
 https://kubernetes.io/docs/reference/networking/virtual-ips/#traffic-distribution-control
@@ -69,16 +69,16 @@ pending-запросов, поэтому постепенная выкладка
 Обычная последовательность запуска из корня репозитория:
 
 ```bash
-bash scripts/tests/repository.sh
+bash scripts/tests/repository-k3s.sh
 python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education,execution
 bash scripts/tests/stateful-api.sh
 bash scripts/tests/integration-k3s.sh
 ```
 
 Последние два скрипта требуют Docker и создают отдельные временные базы. Они не
-подключаются к установленному кластеру. Новый YSQL gate проверяет Education и
-Tasks на настоящем YugabyteDB, включая рекурсивный запрос контекста и объединённое
-чтение SQL payload. Успешные тесты на PostgreSQL не заменяют этот gate.
+подключаются к установленному кластеру. PostgreSQL gate проверяет Education и
+Tasks на одноразовом pgEdge/PostgreSQL, включая рекурсивный запрос контекста и
+объединённое чтение SQL payload. Source checks не заменяют этот gate.
 
 Изменений EF-моделей нет. Для этой оптимизации новые миграции не создаются.
 
@@ -93,7 +93,7 @@ Service. Если CI пересобирает другие API из-за общ�
 предпочтение маршрута:
 
 ```bash
-export KUBECONFIG="$HOME/.kube/taskforge.yaml"
+export KUBECONFIG=/var/lib/taskforge/kubeconfig
 kubectl -n taskforge-v2 get svc education-api tasks-api solutions-api execution-api code-analyzer \
   -o 'custom-columns=NAME:.metadata.name,PREFERENCE:.spec.trafficDistribution'
 ```
@@ -138,7 +138,7 @@ python3 scripts/diagnostics/latency.py collect submit-176
 попытки и job, учитывая часы разных машин. Основная итоговая метрика — от отправки
 в браузере до готового результата; отдельные этапы объясняют, где ушло время.
 
-Распределённые транзакции YugabyteDB и обязательные проверки по-прежнему имеют
+Локальные PostgreSQL-транзакции и последующая Spock-репликация по-прежнему имеют
 стоимость. Удаление фиксированных пауз не доказывает, что запрос длительностью
 несколько миллисекунд обязательно займёт большую часть всей проверки. Это
 проверяется сопоставимыми измерениями после выкладки, а не замером только runner.

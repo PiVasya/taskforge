@@ -19,7 +19,7 @@ public sealed class OperationDispatchFactAttribute : FactAttribute
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TASKFORGE_TEST_POSTGRES")) ||
             string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TASKFORGE_TEST_RABBIT_PORT")) ||
             string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TASKFORGE_TEST_RABBIT_PASSWORD")))
-            Skip = "Requires disposable PostgreSQL/YSQL and RabbitMQ; run scripts/tests/stateful-api.sh.";
+            Skip = "Requires disposable PostgreSQL and RabbitMQ; run scripts/tests/stateful-api.sh.";
     }
 }
 
@@ -53,7 +53,7 @@ public sealed class OperationDispatchTests
     }
 
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     [Trait("Category", "OperationDispatch")]
     public async Task TransactionAdmissionLockFencesExistingWorkerSessionLockUntilCommitOrRollback()
     {

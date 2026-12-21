@@ -9,11 +9,10 @@ namespace TaskForge.Ai.Api.Tests;
 public sealed class AccountWorkerAdvisoryLockTests
 {
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     public async Task OnlyOneReplicaCanOwnAnOperationAndDisposingReleasesItsLock()
     {
-        // The YSQL gate supplies a disposable YugabyteDB connection. PostgreSQL
-        // can also run this test, but does not prove YugabyteDB compatibility.
+        // The integration gate supplies a disposable pgEdge/PostgreSQL connection.
         // Advisory locks need no TaskForge schema objects.
         var connection = PostgresFactAttribute.ConnectionString();
 

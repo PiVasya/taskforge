@@ -51,7 +51,7 @@ python3 scripts/diagnostics/latency.py collect 176
 
 This produces a private ZIP in the home directory with current/available previous
 container logs from both namespaces since the mark, before/after Pod placement,
-image IDs, routing policy, optional read-only YSQL statistics and cgroup counters,
+image IDs, routing policy, optional read-only PostgreSQL statistics and cgroup counters,
 and a ranked `slowest.txt`. It bypasses the website's per-file 2 MiB limit, but
 cannot recover already rotated/deleted Pod logs. Treat the archive as sensitive.
 No database reset, migration, configuration change or installation is performed by

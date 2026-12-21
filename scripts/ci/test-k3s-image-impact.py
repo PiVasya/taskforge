@@ -54,7 +54,7 @@ class K3sImageImpactTests(unittest.TestCase):
 
     def test_no_code_changes_means_zero_builds(self):
         self.assertEqual(affected(), set())
-        self.assertEqual(affected('docs/operations/README_K3S_BRANCH.md'), set())
+        self.assertEqual(affected('deploy/README.md'), set())
         self.assertEqual(affected('.github/workflows/k3s-sandbox-ci.yml'), set())
         self.assertEqual(affected('scripts/ci/k3s-image-impact.py'), set())
 

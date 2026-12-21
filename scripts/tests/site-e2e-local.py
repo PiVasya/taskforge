@@ -12,7 +12,7 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
-GUARD = ROOT / 'infrastructure/k8s/taskforge-yugabyte/local/guard-local-context.sh'
+GUARD = ROOT / 'deploy/runtime/guard-taskforge-context.sh'
 ENGINES = ('sqlite', 'postgresql', 'mysql')
 KINDS = ('code', 'image', 'test', 'math')
 
@@ -202,7 +202,8 @@ def main():
         require(user and admin and user != admin, 'Separate test-user and admin access tokens required')
         subprocess.run(['bash', str(GUARD)], check=True, timeout=45)
         # Only our own loopback port-forward; never take a caller-supplied URL.
-        proc = subprocess.Popen(['kubectl', '-n', 'taskforge-k3s-lab', 'port-forward', '--address', '127.0.0.1', 'svc/local-gateway', ':8080'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        kubeconfig = os.environ.get('TASKFORGE_KUBECONFIG', '/var/lib/taskforge/kubeconfig')
+        proc = subprocess.Popen(['kubectl', '--kubeconfig', kubeconfig, '-n', 'taskforge-v2', 'port-forward', '--address', '127.0.0.1', 'svc/local-gateway', ':8080'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             with selectors.DefaultSelector() as sel:
                 sel.register(proc.stdout, selectors.EVENT_READ)

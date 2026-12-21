@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Strict validation for the file-driven TaskForge K3s configuration."""
+from __future__ import annotations
+
+import copy
+import ipaddress
+import json
+import re
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+DNS = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+HEX64 = re.compile(r"[a-f0-9]{64}\Z")
+VERSION = re.compile(r"v\d+\.\d+\.\d+\+k3s\d+\Z")
+
+
+def require(value, message):
+    if not value:
+        raise ValueError(message)
+
+
+def dns(value, field):
+    require(isinstance(value, str) and DNS.fullmatch(value), f"Invalid {field}")
+    return value
+
+
+def load(path):
+    source = Path(path).expanduser().resolve()
+    c = json.loads(source.read_text(encoding="utf-8"))
+    require(isinstance(c, dict) and c.get("schemaVersion") == 2, "Expected schemaVersion=2")
+    require(str(uuid.UUID(c.get("clusterId", ""))) == c.get("clusterId"), "Invalid clusterId")
+    dns(c.get("clusterName"), "clusterName")
+    require(c.get("namespace") == "taskforge-v2", "Application namespace must be taskforge-v2")
+    require(c.get("dbNamespace") == "taskforge-v2-db", "Database namespace must be taskforge-v2-db")
+    require(VERSION.fullmatch(c.get("k3sVersion", "")), "k3sVersion must be an exact vX.Y.Z+k3sN version")
+    require(HEX64.fullmatch(c.get("k3sInstallScriptSha256", "")) and
+            c["k3sInstallScriptSha256"] != "0" * 64,
+            "Set the reviewed SHA-256 of the K3s install script")
+    require(re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", c.get("vpnInterface", "")), "Invalid vpnInterface")
+    dns(c.get("releaseId"), "releaseId")
+    require(len(c["releaseId"]) <= 24, "releaseId is too long")
+    require(isinstance(c.get("clusterDomain"), str) and
+            re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+", c["clusterDomain"]),
+            "Invalid clusterDomain")
+    pod = ipaddress.ip_network(c.get("podCIDR"), strict=True)
+    service = ipaddress.ip_network(c.get("serviceCIDR"), strict=True)
+    require(pod.version == 4 and service.version == 4 and not pod.overlaps(service), "Invalid/overlapping cluster CIDRs")
+    cluster_dns = ipaddress.ip_address(c.get("clusterDNS"))
+    require(cluster_dns in service and cluster_dns != service.network_address, "clusterDNS must be inside serviceCIDR")
+    nodes = c.get("nodes")
+    require(isinstance(nodes, list) and 1 <= len(nodes) <= 100, "Expected 1..100 nodes")
+    names, addresses = set(), set()
+    for node in nodes:
+        require(isinstance(node, dict), "Invalid node entry")
+        dns(node.get("name"), "node name")
+        require(node["name"] not in names, "Duplicate node name")
+        names.add(node["name"])
+        address = ipaddress.ip_address(node.get("vpnAddress"))
+        require(address.version == 4 and address.is_private and not address.is_loopback and
+                not address.is_unspecified and not address.is_multicast,
+                "Node VPN addresses must be usable private IPv4")
+        require(str(address) not in addresses, "Duplicate node VPN address")
+        addresses.add(str(address))
+        roles = node.get("roles")
+        require(isinstance(roles, dict) and set(roles) == {"fullApi", "compute", "database"} and
+                all(type(v) is bool for v in roles.values()), "Each node needs explicit fullApi/compute/database roles")
+        require(type(node.get("enabled", True)) is bool and type(node.get("draining", False)) is bool,
+                "enabled/draining must be boolean")
+        replicas = node.get("computeReplicas", {})
+        require(isinstance(replicas, dict) and all(isinstance(k, str) and type(v) is int and 1 <= v <= 16
+                                                   for k, v in replicas.items()), "Invalid computeReplicas")
+    require(c.get("controlPlaneNode") in names, "controlPlaneNode must name an existing node")
+    require(c.get("storageNode") in names, "storageNode must name an existing node")
+    require(sum(n["roles"]["database"] for n in nodes) == 3, "Exactly three PostgreSQL primary nodes are required")
+    require(any(n["roles"]["fullApi"] for n in nodes), "At least one configured full-API node is required")
+    for node in nodes:
+        if node["roles"]["fullApi"]:
+            require(node["roles"]["database"], "Every full-API node must own its local PostgreSQL primary")
+    storage = next(n for n in nodes if n["name"] == c["storageNode"])
+    require(storage["roles"]["database"], "storageNode must own a PostgreSQL primary")
+    endpoint = urlsplit(c.get("apiEndpoint", ""))
+    require(endpoint.scheme == "https" and endpoint.port == 6443 and not endpoint.username and
+            not endpoint.password and endpoint.path in ("", "/") and not endpoint.query and not endpoint.fragment,
+            "apiEndpoint must be an HTTPS origin on port 6443")
+    control = next(n for n in nodes if n["name"] == c["controlPlaneNode"])
+    require(endpoint.hostname == control["vpnAddress"], "apiEndpoint must use the control-plane VPN address")
+    public = urlsplit(c.get("publicUrl", ""))
+    require(public.scheme in ("http", "https") and public.hostname and not public.username and not public.password and
+            not public.query and not public.fragment and public.path in ("", "/"), "publicUrl must be an origin")
+    require(public.scheme == "https" or public.hostname in ("127.0.0.1", "localhost", "::1"),
+            "Public HTTP is allowed only for a loopback lab origin")
+    database = c.get("database", {})
+    require(database.get("engine") == "pgedge" and database.get("mode") == "new",
+            "The only supported database topology is a new three-primary pgEdge/Spock mesh")
+    dns(database.get("appName"), "database.appName")
+    require(len(database["appName"]) <= 26, "database.appName is too long")
+    for node in nodes:
+        if node["roles"]["database"]:
+            require(len(database["appName"] + "-" + node["name"] + "-rw") <= 63,
+                    "PostgreSQL Service name exceeds 63 characters")
+    result = copy.deepcopy(c)
+    result["configPath"] = str(source)
+    result["apiAccess"] = [{"ip": str(service.network_address + 1), "port": 443},
+                           {"ip": control["vpnAddress"], "port": 6443}]
+    for node in result["nodes"]:
+        node["roles"]["server"] = node["name"] == c["controlPlaneNode"]
+    return result
+
+
+def effective(c):
+    """Runtime roles disappear when disabled/draining; configured replicas remain intact."""
+    result = copy.deepcopy(c)
+    for node in result["nodes"]:
+        active = node.get("enabled", True) and not node.get("draining", False)
+        node["roles"]["fullApi"] = node["roles"]["fullApi"] and active
+        node["roles"]["compute"] = node["roles"]["compute"] and active
+    return result
+
+
+def node(c, name):
+    matches = [n for n in c["nodes"] if n["name"] == name]
+    require(len(matches) == 1, "Unknown node: " + name)
+    return matches[0]
+
+
+def labels(c, n):
+    active = n.get("enabled", True) and not n.get("draining", False)
+    result = {"taskforge.io/member": "true", "taskforge.io/cluster-id": c["clusterId"],
+              "taskforge.io/full-api": str(n["roles"]["fullApi"] and active).lower(),
+              "taskforge.io/compute": str(n["roles"]["compute"] and active).lower(),
+              "taskforge.io/database": str(n["roles"]["database"]).lower()}
+    return result
+
+
+def load_images(path):
+    data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    require(isinstance(data, dict) and data, "Image map must be a non-empty object")
+    pattern = re.compile(r"ghcr\.io/pivasya/taskforge-k3s-lab/[a-z0-9-]+(?::[a-f0-9]{40}|@sha256:[a-f0-9]{64})\Z")
+    for name, image in data.items():
+        require(isinstance(name, str) and DNS.fullmatch(name) and isinstance(image, str) and pattern.fullmatch(image),
+                "Every application image must be an immutable reviewed GHCR reference: " + str(name))
+    return data

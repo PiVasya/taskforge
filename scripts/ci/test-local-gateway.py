@@ -124,7 +124,7 @@ class GatewayTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1',0)); cls.port=sock.getsockname()[1]
         site=subprocess.check_output(['node','--input-type=module','-e',
-             "import {gatewayConfig} from './tools/k3s/local/generate.mjs'; process.stdout.write(gatewayConfig())"],cwd=ROOT,text=True)
+             "import {gatewayConfig} from './deploy/runtime/runtime.mjs'; process.stdout.write(gatewayConfig())"],cwd=ROOT,text=True)
         site=site.replace('listen 8080;',f'listen 127.0.0.1:{cls.port};').replace('__DNS__',f'127.0.0.1:{cls.dns.server_address[1]}')
         for name,backend in cls.backends.items():
             site,n=re.subn(re.escape(name+SUFFIX)+r':\d+',name+SUFFIX+':'+str(backend.server_address[1]),site)
@@ -135,7 +135,7 @@ class GatewayTests(unittest.TestCase):
         args=['-p',str(p)+'/', '-c',str(config)]
         if docker:
             image,version=subprocess.check_output(['node','--input-type=module','-e',
-                 "import {GATEWAY_IMAGE,GATEWAY_VERSION} from './tools/k3s/local/generate.mjs'; console.log(GATEWAY_IMAGE); console.log(GATEWAY_VERSION)"],cwd=ROOT,text=True).splitlines()
+                 "import {GATEWAY_IMAGE,GATEWAY_VERSION} from './deploy/runtime/runtime.mjs'; console.log(GATEWAY_IMAGE); console.log(GATEWAY_VERSION)"],cwd=ROOT,text=True).splitlines()
             subprocess.run(['docker','pull',image],check=True,timeout=300)
             actual=subprocess.run(['docker','run','--rm','--entrypoint','nginx',image,'-v'],check=True,capture_output=True,text=True,timeout=30)
             if (actual.stdout+actual.stderr).strip()!=f'nginx version: nginx/{version}':
@@ -195,7 +195,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(h['x-request-id'],h['x-taskforge-gateway-request-id'])
 
     def test_http1_and_http2_protocols_are_negotiated(self):
-        helper=ROOT/'infrastructure/k8s/taskforge-yugabyte/local/check-gateway-protocol.sh'
+        helper=ROOT/'deploy/runtime/check-gateway-protocol.sh'
         p=subprocess.run(['bash',str(helper),'http://'+self.host],capture_output=True,text=True,timeout=25)
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         self.assertIn('PASS: HTTP/1.1 negotiated',p.stdout)
@@ -307,43 +307,6 @@ class GatewayTests(unittest.TestCase):
                 finally: backend.stream_gate.set(); conn.close()
 
 
-class TargetedUpdateTests(unittest.TestCase):
-    def test_only_owned_gateway_is_applied_and_verification_is_mandatory(self):
-        local='infrastructure/k8s/taskforge-yugabyte/local'
-        with tempfile.TemporaryDirectory(prefix='tf-gateway-update-') as tmp:
-            root=Path(tmp); lab=root/local; lab.mkdir(parents=True)
-            (root/'tools').symlink_to(ROOT/'tools',target_is_directory=True)
-            shutil.copy2(ROOT/local/'update-gateway.sh',lab/'update-gateway.sh')
-            mock=root/'bin'; mock.mkdir(); calls=root/'calls'; manifest=root/'manifest'
-            for name in ('guard-local-context','verify-storage','verify-gateway-http'):
-                path=lab/(name+'.sh')
-                path.write_text('#!/bin/sh\nprintf "%s %s\\n" "'+name+'" "$*" >> "$CALLS"\n'+('exit "${MOCK_HTTP_FAIL:-0}"\n' if name=='verify-gateway-http' else 'exit 0\n'))
-                path.chmod(0o755)
-            kubectl=mock/'kubectl'
-            kubectl.write_text('#!/bin/sh\nprintf "kubectl %s\\n" "$*" >> "$CALLS"\ncase "$*" in *"apply -f -") cat > "$MANIFEST";; esac\n')
-            kubectl.chmod(0o755)
-            k3s=mock/'k3s'; k3s.write_text('#!/bin/sh\nexit 0\n'); k3s.chmod(0o755)
-            sudo=mock/'sudo'
-            sudo.write_text('#!/bin/sh\ncase "$*" in *"crictl inspecti"*) echo "image inspect" >> "$CALLS"; exit "${MOCK_IMAGE_MISSING:-0}";; *"crictl pull"*) echo "image pull" >> "$CALLS"; exit "${MOCK_PULL_FAIL:-0}";; *) exit 9;; esac\n')
-            sudo.chmod(0o755)
-            env=dict(os.environ,PATH=str(mock)+os.pathsep+os.environ['PATH'],CALLS=str(calls),MANIFEST=str(manifest))
-            for fail,missing in ((False,False),(True,False),(False,True)):
-                with self.subTest(fail=fail,missing=missing):
-                    calls.write_text('')
-                    p=subprocess.run(['bash',str(lab/'update-gateway.sh')],env=dict(env,MOCK_HTTP_FAIL='1' if fail else '0',MOCK_IMAGE_MISSING='1' if missing else '0'),text=True,capture_output=True,timeout=10)
-                    self.assertEqual(p.returncode,1 if fail else 0,p.stdout+p.stderr)
-                    resources=[json.loads(x) for x in manifest.read_text().strip().split('\n---\n')]
-                    self.assertEqual({(r['kind'],r['metadata']['name'],r['metadata']['namespace']) for r in resources},{('ConfigMap','local-gateway-config','taskforge-k3s-lab'),('Deployment','local-gateway','taskforge-k3s-lab')})
-                    log=calls.read_text().splitlines()
-                    self.assertEqual(log,['guard-local-context ','kubectl -n taskforge-k3s-lab get configmap/local-gateway-config deployment/local-gateway service/local-gateway','image inspect',*(['image pull'] if missing else []),'kubectl -n taskforge-k3s-lab apply -f -','kubectl -n taskforge-k3s-lab rollout status deployment/local-gateway --timeout=300s','verify-storage gateway','verify-gateway-http '])
-                    self.assertEqual('SUCCESS:' in p.stdout,not fail)
-            calls.write_text('')
-            p=subprocess.run(['bash',str(lab/'update-gateway.sh')],env=dict(env,MOCK_IMAGE_MISSING='1',MOCK_PULL_FAIL='1'),text=True,capture_output=True,timeout=10)
-            self.assertEqual(p.returncode,1,p.stdout+p.stderr)
-            self.assertNotIn('apply -f -',calls.read_text())
-            self.assertIn('existing Gateway was not changed',p.stderr)
-
-
 class HttpProbeTests(unittest.TestCase):
     def test_http1_only_server_cannot_pass_http2_probe(self):
         class Handler(BaseHTTPRequestHandler):
@@ -353,7 +316,7 @@ class HttpProbeTests(unittest.TestCase):
                 self.send_response(200); self.send_header('Content-Length','2'); self.end_headers(); self.wfile.write(b'ok')
         server=start(ThreadingHTTPServer(('127.0.0.1',0),Handler))
         try:
-            helper=ROOT/'infrastructure/k8s/taskforge-yugabyte/local/check-gateway-protocol.sh'
+            helper=ROOT/'deploy/runtime/check-gateway-protocol.sh'
             p=subprocess.run(['bash',str(helper),f'http://127.0.0.1:{server.server_address[1]}'],capture_output=True,text=True,timeout=20)
             self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
             self.assertIn('PASS: HTTP/1.1 negotiated',p.stdout)
@@ -399,13 +362,13 @@ class HttpProbeTests(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory(prefix='tf-http-probe-') as tmp:
                 root=Path(tmp); lab=root/'local';lab.mkdir()
-                source=ROOT/'infrastructure/k8s/taskforge-yugabyte/local/verify-gateway-http.sh'
+                source=ROOT/'deploy/runtime/verify-gateway-http.sh'
                 shutil.copy2(source,lab/source.name)
                 # This fixture is deliberately HTTP/1.1-only; the protocol
                 # helper is exercised against real Nginx in GatewayTests.
                 helper=lab/'check-gateway-protocol.sh'; helper.write_text('#!/bin/sh\n[ "$1" = "http://127.0.0.1:$PORT" ]\n')
-                guard=lab/'guard-local-context.sh';guard.write_text('#!/bin/sh\nexit 0\n');guard.chmod(0o755)
-                mock=root/'kubectl';mock.write_text('#!/bin/sh\n[ "$*" = "-n taskforge-k3s-lab port-forward --address 127.0.0.1 svc/local-gateway :8080" ] || exit 9\nprintf "Forwarding from 127.0.0.1:%s -> 8080\\n" "$PORT"\nexec sleep 60\n');mock.chmod(0o755)
+                guard=lab/'guard-taskforge-context.sh';guard.write_text('#!/bin/sh\nexit 0\n');guard.chmod(0o755)
+                mock=root/'kubectl';mock.write_text('#!/bin/sh\n[ "$*" = "--kubeconfig /var/lib/taskforge/kubeconfig -n taskforge-v2 port-forward --address 127.0.0.1 svc/local-gateway :8080" ] || exit 9\nprintf "Forwarding from 127.0.0.1:%s -> 8080\\n" "$PORT"\nexec sleep 60\n');mock.chmod(0o755)
                 env=dict(os.environ,PATH=str(root)+os.pathsep+os.environ['PATH'],PORT=str(server.server_address[1]))
                 # Reproduce the real gateway's propagated 32-hex request ID,
                 # legacy locally generated IDs and debug-disabled responses.

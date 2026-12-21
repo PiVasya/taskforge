@@ -1,9 +1,10 @@
-# TaskForge K3s: single owner of attempts (local lab)
+# TaskForge K3s: single owner of attempts
 
 **Decision (2026-11-20): retain Solutions API and move test/math attempts out of Tasks.**
-This branch is for a **new, isolated YugabyteDB on the developer computer**, not
-for migration from production or a historical deployment. No production backfill is required. The source keeps the existing code/SQL/image
-submission owner (Solutions), and moves test/math attempt persistence to Solutions.
+This branch targets a new three-primary pgEdge/PostgreSQL installation, not an
+automatic migration from production or a historical deployment. No production
+backfill is implied. The source keeps the existing code/SQL/image submission owner
+(Solutions), and moves test/math attempt persistence to Solutions.
 
 ## One owner per data category
 
@@ -17,7 +18,7 @@ submission owner (Solutions), and moves test/math attempt persistence to Solutio
 | Rating, badges, quotas, administrative result feed | Solutions API | rating tables, `AdminSolutionFeedEvents` |
 | Running code and SQL | Execution API | execution jobs/results, not user submissions |
 
-The same physical YugabyteDB instance can host **separate logical service databases**.
+Each of the three pgEdge primaries hosts **separate logical service databases** with the same ownership boundaries.
 `taskforge_k3s_tasks` has no attempt or admin-feed tables in the *target EF
 model*. `taskforge_k3s_solutions` is the only source of truth for user results.
 
@@ -63,21 +64,20 @@ schema history and the existing Solutions admin-feed migration were retained.
 These migrations are safe to generate **without** a running database. Applying
 migrations is a separate explicit action against disposable lab databases.
 `scripts/ci/check-ef-migrations.py` must fail if EF reports pending model changes;
-CI and `yugabyte-smoke.sh verify` are meant to block an incomplete cutover.
+CI and `pgedge-smoke.sh verify` are meant to block an incomplete cutover.
 
 ## Required local validation before trusting this code
 
 1. Generate and inspect both EF migrations above; confirm no unrelated
    tables are dropped, and check migration history with CI scripts.
 2. Run `dotnet test` for Tasks, Solutions and rating-worker tests in Release.
-3. Start the disposable YugabyteDB, run migration jobs, and execute
-   `bash scripts/ci/yugabyte-smoke.sh verify` as part of the lab CI flow.
+3. Start disposable pgEdge/PostgreSQL, run migration jobs, and execute
+   `bash scripts/ci/pgedge-smoke.sh verify` as part of the CI flow.
 4. Test test/math: start, refresh draft, submit, retry same verdict, review,
    expire, attempt limit, bulk delete, account merge/delete.
 5. Test code, SQL and image: attempts, verdict changes, progress, rating,
    import/delete of an assignment, and admin SSE replay after reconnect.
 6. Check both Kubernetes generation profiles and front-end interactions.
 
-**Not performed in the patch-builder environment:** dotnet build/test and real
-YugabyteDB migration; that environment has neither .NET SDK nor Docker.
-The archive is SOURCE code, not a validated deployable image.
+Source checks alone do not prove .NET behavior or real pgEdge migrations. Use the
+CI gates and disposable integration environment before treating a release as ready.

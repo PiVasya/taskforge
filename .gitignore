@@ -652,10 +652,6 @@ Thumbs.db
 *.backup
 *.dump
 *.sql
-# The isolated K3s test cluster needs these TWO source-controlled YSQL bootstrap scripts.
-!infrastructure/k8s/taskforge-yugabyte/db/create-databases.sql
-!infrastructure/k8s/taskforge-yugabyte/db/create-k3s-lab-databases.sql
-!infrastructure/k8s/taskforge-yugabyte/local/verify-probe-replicas.sql
 *.sql.gz
 *.sqlite
 *.sqlite3
@@ -677,11 +673,9 @@ deploy/dev/build-logs/
 apps/web/public/monaco/
 # TaskForge local cluster state and node-specific topology
 .runtime/
-deploy/cluster/cluster.json
 taskforge-cluster-secrets*.enc
 
 # Local/public TaskForge cluster topology and join descriptors.
-deploy/cluster/inventory.json
 taskforge-cluster-topology.json
 taskforge-node-*.json
 
@@ -691,10 +685,13 @@ seaweedfs_data/
 s3-credentials.env
 credentials.env
 
-# Unified-cluster operator state and private export/restore material.
-devops/cluster/cluster.json
-devops/cluster/images.json
-devops/cluster/secrets.json
+# Clean K3s local release configuration and generated/private material.
+deploy/cluster.json
+deploy/images.json
+deploy/rendered/
+deploy/state/
+deploy/credentials*.json
+deploy/*.resolved.json
+deploy/database-config.json
+deploy/db-credentials.json
 energy-redis-credentials.json
-devops/cluster/rendered/
-devops/cluster/state/

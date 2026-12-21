@@ -1,23 +1,30 @@
 # Redis cache in TaskForge
 
-TaskForge uses Redis as a shared L2 cache between microservices.
-
-Main goal:
+TaskForge uses Redis as a shared L2 cache and for node-local session/energy state.
+Services fall back to PostgreSQL/internal APIs when an ordinary cache is empty.
+Cache loss must not be treated as permission to delete a PVC or business database.
 
 ```text
-service -> in-process memory/IDistributedCache -> Redis -> internal API/Postgres
+service -> in-process memory/IDistributedCache -> node-local Redis -> internal API/PostgreSQL
 ```
 
-What is cached first:
+## Clean K3s topology
 
-- `identity-api` internal user summaries: `/api/internal/users/summaries`.
-- `education-api` course metadata: `/api/internal/courses/metadata`.
-- `education-api` paged course catalog: `/api/courses?page=&pageSize=&q=`.
-- `tasks-api` assignment summaries: `/api/internal/assignments/summaries`.
+`deploy/render.mjs` creates exactly one disposable `cache-redis-*` Deployment per
+eligible node and one `node-cache-redis` ClusterIP Service with local traffic
+policy. Energy Redis is separately isolated and named deterministically. The old
+shared `redis` Deployment is not part of desired state.
 
-The cache is intentionally TTL-based. It is safe if Redis is empty: services fall back to Postgres/internal APIs.
+Node Agent does not create or reconcile Redis. Only an explicit master run applies
+desired and removes an unapproved stateless Redis root with exact UID precondition.
+Do not recreate Redis through ad-hoc node scripts: change the reviewed desired
+renderer/configuration and rerun `deploy/init-master.sh` on control plane.
 
-## Env variables
+## Environment contract
+
+Application configuration supplies cache TTLs and credentials through reviewed
+ConfigMaps/Secrets. Secret values are not printed by bootstrap or inventory.
+Typical non-secret settings are:
 
 ```env
 CACHE_ENABLED=true
@@ -26,58 +33,24 @@ CACHE_METADATA_TTL_SECONDS=300
 CACHE_USER_SUMMARIES_TTL_SECONDS=120
 CACHE_LEADERBOARD_TTL_SECONDS=30
 CACHE_ACTIVITY_TTL_SECONDS=30
-REDIS_PASSWORD=change_me_in_prod
 ```
 
-Dev uses Redis without a password inside Docker Compose:
+The exact generated values and node routing are in `deploy/runtime/runtime.mjs`
+and `deploy/render.mjs`.
 
-```text
-redis:6379
-```
+## Read-only checks
 
-Prod uses a password-protected Redis container bound to localhost by default:
-
-```text
-redis:6379,password=...
-```
-
-
-## Linux host tuning
-
-Redis can warn about `vm.overcommit_memory` on Linux. For production hosts, enable it once:
+Use the private control-plane kubeconfig and inspect metadata/status only:
 
 ```bash
-echo "vm.overcommit_memory=1" | sudo tee /etc/sysctl.d/99-taskforge-redis.conf
-sudo sysctl --system
+export KUBECONFIG=/var/lib/taskforge/kubeconfig
+kubectl -n taskforge-v2 get deployments,services,pods -l taskforge.io/node-cache-redis=true
+kubectl -n taskforge-v2 get deployments,pods -l taskforge.io/energy-redis=true
 ```
 
-Then Redis can be recreated if needed:
+An unexpected extra Redis Deployment will appear in the next explicit enforce plan.
+Unknown resources block the whole mutation instead of being adopted or guessed away.
+Secrets, database resources and PVCs are protected from this generic prune.
 
-```bash
-cd ~/Desktop/taskforge-prod-linux-v20
-kubectl -n taskforge-k3s-lab rollout restart deployment/redis
-```
-
-## Server checks
-
-```bash
-docker ps --filter name=redis
-
-docker logs --since 10m taskforge-prod-redis-1
-
-docker exec -it taskforge-prod-redis-1 sh -lc 'redis-cli -a "$REDIS_PASSWORD" ping'
-```
-
-A healthy answer is:
-
-```text
-PONG
-```
-
-## Reset cache
-
-```bash
-docker exec -it taskforge-prod-redis-1 sh -lc 'redis-cli -a "$REDIS_PASSWORD" FLUSHDB'
-```
-
-Use reset only during debugging or after a large data migration.
+Cache flush/reset is an application-level operation, not a routine deployment step.
+Do not include passwords in shell commands, logs or CI output.

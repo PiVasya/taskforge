@@ -65,7 +65,7 @@ func validateDesired(view controlView) error {
 // marker: once observed, the same operator request never restarts Pods again.
 func (a *agent) applyDesired(ctx context.Context, view controlView) (int64, error) {
 	if !a.singleCluster {
-		// The independent RF1 profile has no central node-label lifecycle. Keep
+		// The independent single-node profile has no central node-label lifecycle. Keep
 		// its existing loopback /control endpoint for explicit operator actions.
 		return view.Generation, validateDesired(view)
 	}

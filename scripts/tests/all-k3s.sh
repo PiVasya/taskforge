@@ -28,7 +28,7 @@ run_suite 'Real password-session revocation and compute outbox recovery' bash sc
 run_suite 'Real Nginx routing and streaming' env TF_GATEWAY_TEST_DOCKER=1 python3 scripts/ci/test-local-gateway.py
 run_suite 'Real SeaweedFS S3 access and persistence (disposable GitHub Actions runner required)' bash scripts/ci/seaweedfs-smoke.sh
 run_suite 'Real PostgreSQL/MySQL/RabbitMQ execution' bash scripts/sql/test-engines.sh
-run_suite 'Real YugabyteDB migrations and advisory locks' bash scripts/tests/integration-k3s.sh
+run_suite 'Real pgEdge migrations and advisory locks' bash scripts/tests/integration-k3s.sh
 
 if (( ${#failures[@]} )); then
   printf '\nFULL SUITE INCOMPLETE: %d failed or blocked gate(s)\n' "${#failures[@]}" >&2

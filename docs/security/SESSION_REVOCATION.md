@@ -47,4 +47,4 @@ races, failed SQL writes and failed revocation against disposable PostgreSQL and
 Redis. It rejects skipped integration tests. `scripts/tests/redis.sh` additionally
 checks atomic refresh/remember races, revocation across requests and the loss of
 a generation key. Per-API tests exercise the production request middleware.
-These gates do not prove live multi-server Redis/YSQL failover behavior.
+These gates do not prove live multi-server Redis/pgEdge replication or failover behavior.

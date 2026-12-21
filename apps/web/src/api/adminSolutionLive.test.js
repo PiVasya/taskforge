@@ -15,7 +15,7 @@ class FakeEventSource {
   close() { this.closed = true; }
 }
 
-describe('YugabyteDB-backed administrative SSE feeds', () => {
+describe('Solutions-owned administrative SSE feeds', () => {
   beforeEach(() => {
     FakeEventSource.instances = [];
     global.EventSource = FakeEventSource;

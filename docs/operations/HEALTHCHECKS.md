@@ -1,16 +1,32 @@
 # K3s: проверки работоспособности
 
-Для локальной Kubernetes-ветки используется namespace `taskforge-k3s-lab`.
-Проверить фактические статусы, readiness и одноразовые миграционные Job:
+Команды ниже предназначены для нового file-driven кластера и используют private
+kubeconfig control plane. Это read-only diagnostics; не запускайте их против
+старого production или `develop`.
 
 ```bash
-kubectl -n taskforge-k3s-lab get deploy,pods,svc,jobs
-kubectl -n taskforge-k3s-lab-db get pods,pvc
-kubectl -n taskforge-k3s-lab logs job/migrate-tasks-api-lab1 --tail=200
-curl -i http://127.0.0.1:18080/health/gateway
+export KUBECONFIG=/var/lib/taskforge/kubeconfig
+kubectl get nodes -o wide
+kubectl -n taskforge-v2 get deploy,daemonset,pods,svc,jobs
+kubectl -n taskforge-v2-db get pods,pvc
+kubectl -n taskforge-v2 get jobs -o custom-columns='NAME:.metadata.name,SUCCEEDED:.status.succeeded,FAILED:.status.failed'
 ```
 
-Эти проверки требуют предварительного запуска локального K3s и port-forward.
-Манифесты и probes смотри в `tools/k3s/manifest.mjs` и генераторе
-`tools/k3s/local/generate.mjs`. Документация по запуску:
-`docs/operations/README_K3S_BRANCH.md`.
+Для конкретного неуспешного migration Job сначала получите его имя из предыдущей
+команды, затем посмотрите ограниченный log без Secret values:
+
+```bash
+kubectl -n taskforge-v2 logs job/MIGRATION_JOB_NAME --tail=200
+```
+
+`Pending` во время начального scheduling или image pull сам по себе не является
+мусором. Смотрите owner chain, events и причину ожидания. Не удаляйте PVC, Secret,
+StatefulSet или ресурсы `taskforge-v2-db` как способ общего remediation.
+
+Манифесты и probes находятся в `deploy/runtime/runtime.mjs`,
+`deploy/runtime/manifest.mjs` и `deploy/render.mjs`. Порядок применения и явный
+closed-world enforce описаны в `deploy/README.md`.
+
+Дополнительные helpers создают только loopback port-forward и ограниченные
+проверки gateway/protocol. Они требуют явного operator action и не являются
+фоновым мониторингом или deployment entrypoint.

@@ -108,7 +108,7 @@ jobs:
               output.write(f'dotnet_count={dotnet_count}\n')
           # Tool regression suites only need to rerun when their inputs change.
           paths=open(sys.argv[3]).read().splitlines()
-          tooling_prefixes=('devops/', 'scripts/', 'tools/', 'infrastructure/', '.github/', '.config/', 'apps/gateway/', 'services/shared/')
+          tooling_prefixes=('deploy/', 'scripts/', 'tools/', 'infrastructure/', '.github/', '.config/', 'apps/gateway/', 'services/shared/')
           tooling_changed=sys.argv[4]=='true' or any(
               p.startswith(tooling_prefixes) or p.endswith(('/Dockerfile', '.csproj', '.dockerignore'))
               or p in ('Directory.Build.props', 'global.json', '.dockerignore', '.gitignore', '00_AI_READ_THIS_FIRST.md')
@@ -156,11 +156,17 @@ jobs:
         env:
           TF_GATEWAY_TEST_DOCKER: '1'
         run: python3 scripts/ci/test-local-gateway.py
-      - name: Export unified cluster deployment tools
+      - name: Export clean two-script deployment and WireGuard mesh
         run: |
           set -Eeuo pipefail
-          cp devops/cluster/cluster.example.json "$RUNNER_TEMP/cluster.json"
-          devops/cluster/tf --config "$RUNNER_TEMP/cluster.json" export "$RUNNER_TEMP/taskforge-deploy-k3s" --code-only
+          rm -rf "$RUNNER_TEMP/taskforge-deploy-k3s"
+          cp -a deploy "$RUNNER_TEMP/taskforge-deploy-k3s"
+          test ! -e "$RUNNER_TEMP/taskforge-deploy-k3s/cluster.json"
+          test ! -e "$RUNNER_TEMP/taskforge-deploy-k3s/images.json"
+          python3 "$RUNNER_TEMP/taskforge-deploy-k3s/cluster.py" render \
+            --config "$RUNNER_TEMP/taskforge-deploy-k3s/cluster.example.json" \
+            --images "$RUNNER_TEMP/taskforge-deploy-k3s/images.example.json" \
+            --output "$RUNNER_TEMP/rendered-release"
       - name: Upload deployment tools for taskforge-deploy
         uses: actions/upload-artifact@v6
         with:
@@ -420,7 +426,7 @@ jobs:
             report="artifacts/ci/postgres-tests/$service/postgres.trx"
             mkdir -p "$(dirname "$report")"
             rm -f -- "$report"
-            dotnet test "$project" -c Release --filter 'Category=Ysql' \
+            dotnet test "$project" -c Release --filter 'Category=Postgres' \
               --logger 'trx;LogFileName=postgres.trx' --results-directory "$(dirname "$report")"
             python3 scripts/tests/require-executed-tests.py "$report"
           }

@@ -162,7 +162,7 @@ func (a *agent) localNode(ctx context.Context) (node, error) {
 		}
 		return n, nil
 	}
-	// Compatibility for the isolated RF1 development profile only. Its
+	// Compatibility for the isolated single-node development profile only. Its
 	// unsuffixed Deployments are not node-scoped. The main single-cluster
 	// profile uses the explicit physical-node contract above.
 	var list kubeList[node]

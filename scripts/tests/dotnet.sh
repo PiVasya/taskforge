@@ -78,4 +78,4 @@ fi
 printf '\nPASS: all %d production .NET project(s) built and all %d test project(s) passed.\n' \
   "${#production_projects[@]}" "${#test_projects[@]}"
 printf 'Reports: %s\n' "$results"
-printf 'Redis/YSQL integration tests are reported as skipped without their explicit disposable endpoints.\n'
+printf 'Redis/PostgreSQL integration tests are reported as skipped without their explicit disposable endpoints.\n'

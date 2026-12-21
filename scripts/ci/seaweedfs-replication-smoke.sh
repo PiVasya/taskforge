@@ -24,8 +24,8 @@ export AWS_SECRET_ACCESS_KEY="$(openssl rand -hex 32)"
 export WEED_ADMIN_PASSWORD="$(openssl rand -hex 32)"
 export S3_BUCKET=taskforge-k3s-lab-files
 for key in "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$WEED_ADMIN_PASSWORD"; do echo "::add-mask::$key"; done
-STORAGE_IMAGE=$(node --input-type=module -e "import {STORAGE_IMAGE} from './tools/k3s/local/generate.mjs';console.log(STORAGE_IMAGE)")
-AUDIT_IMAGE=$(python3 -c 'import sys; sys.path.insert(0,"devops/cluster"); import storage; print(storage.AUDIT_IMAGE)')
+STORAGE_IMAGE=$(node --input-type=module -e "import {STORAGE_IMAGE} from './deploy/runtime/runtime.mjs';console.log(STORAGE_IMAGE)")
+AUDIT_IMAGE=$(python3 -c 'import sys; sys.path.insert(0,"deploy"); import storage_audit; print(storage_audit.AUDIT_IMAGE)')
 docker pull "$STORAGE_IMAGE"
 docker pull "$AUDIT_IMAGE"
 docker network create --label taskforge.io/use=disposable-s3-ci "$NET" >/dev/null; network=1
@@ -42,8 +42,8 @@ for i in 0 1 2; do
 done
 python3 - "$TMP" <<'PYTHON'
 import os, pathlib, sys
-sys.path.insert(0,'devops/cluster')
-import storage
+sys.path.insert(0,'deploy')
+import storage_audit as storage
 d=pathlib.Path(sys.argv[1])
 env=storage.remote_env(['http://store'+str(i)+':8333' for i in range(3)],os.environ['S3_BUCKET'])
 (d/'env').write_text(''.join(x['name']+'='+x['value']+'\n' for x in env))
@@ -52,7 +52,7 @@ for mode in ('seed','check','probe'):
 PYTHON
 node --input-type=module - "$TMP" <<'JS'
 import fs from 'node:fs';
-import {fileSyncArgs,fileSyncCommand} from './tools/k3s/cluster/generate.mjs';
+import {fileSyncArgs,fileSyncCommand} from './deploy/render.mjs';
 const dir=process.argv[2];
 fs.writeFileSync(dir+'/sync.sh',fileSyncCommand);
 for(const [a,b] of [[0,1],[0,2],[1,2]])

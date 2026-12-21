@@ -74,7 +74,7 @@ public sealed class CourseSubmissionContextTests
     }
 
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     public async Task DatabaseContextLoadsOnlyAncestorsWithoutMapAndFullTreeWithMap()
     {
         var counter = new ReaderCounter();

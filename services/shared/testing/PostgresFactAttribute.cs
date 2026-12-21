@@ -7,7 +7,7 @@ public sealed class PostgresFactAttribute : FactAttribute
     public PostgresFactAttribute()
     {
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TASKFORGE_TEST_POSTGRES")))
-            Skip = "Requires a disposable YSQL/PostgreSQL test database: set TASKFORGE_TEST_POSTGRES.";
+            Skip = "Requires a disposable PostgreSQL test database: set TASKFORGE_TEST_POSTGRES.";
     }
 
     public static string ConnectionString() =>

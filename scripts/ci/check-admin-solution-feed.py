@@ -10,7 +10,7 @@ def body(path):
 
 try:
     # The physical owner is also checked against every EF snapshot by
-    # check-database-table-ownership.py and against YSQL by yugabyte-smoke.sh.
+    # check-database-table-ownership.py and against PostgreSQL by pgedge-smoke.sh.
     route = body('services/solutions/api/Endpoints/Realtime/AdminSolutionEventsEndpoints.cs')
     assert 'IsAdmin(http, cfg)' in route, 'Admin SSE authorization guard is missing'
     assert_admin_feed_gateway()

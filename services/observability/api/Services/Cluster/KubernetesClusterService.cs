@@ -27,8 +27,8 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
     {
         var app = configuration["KubernetesTelemetry:Namespace"];
         var database = configuration["KubernetesTelemetry:DatabaseNamespace"];
-        // Keep the explicit RF1 development fixture compatible. A partial
-        // override must never mix the new cluster with the old lab database.
+        // Keep the explicit single-node development fixture compatible. A partial
+        // override must never mix namespaces from different database topologies.
         if (app is null && database is null) return [AppNamespace, DbNamespace];
         static bool Valid(string? value) => value is not null &&
             Regex.IsMatch(value, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z", RegexOptions.CultureInvariant);
@@ -39,9 +39,9 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
 
     internal static string ReadDatabaseEngine(IConfiguration configuration)
     {
-        var engine = configuration["KubernetesTelemetry:DatabaseEngine"] ?? "yugabyte";
-        if (engine is not ("yugabyte" or "pgedge"))
-            throw new InvalidOperationException("KubernetesTelemetry:DatabaseEngine must be yugabyte or pgedge.");
+        var engine = configuration["KubernetesTelemetry:DatabaseEngine"] ?? "pgedge";
+        if (engine is not "pgedge")
+            throw new InvalidOperationException("KubernetesTelemetry:DatabaseEngine must be pgedge.");
         return engine;
     }
 

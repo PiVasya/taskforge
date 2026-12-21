@@ -28,7 +28,6 @@ try:
         assert 'Database:MigrateOnStartup' in source, service
         assert 'Database:MigrationJobOnly' in source, service
         assert 'MigrationJobOnly requires MigrateOnStartup=true and EnsureCreated=false.' in source, service
-        assert 'Database:RequireYugabyte' not in source, service
         print('OK: pgEdge startup guard and one-off migration mode:', service)
 
     workflow = (root / '.github/workflows/k3s-sandbox-ci.yml').read_text(encoding='utf-8')
@@ -41,7 +40,7 @@ try:
     assert "Database__RequirePgEdge: 'true'" in workflow
     assert "Database__MigrationJobOnly: 'true'" in workflow
 
-    manifest = (root / 'tools/k3s/manifest.mjs').read_text(encoding='utf-8')
+    manifest = (root / 'deploy/runtime/manifest.mjs').read_text(encoding='utf-8')
     assert "boolEnv('Database__MigrationJobOnly',migration)" in manifest
     assert "boolEnv('Database__MigrateOnStartup',migration)" in manifest
     assert "boolEnv('Database__EnsureCreated',false)" in manifest
@@ -59,7 +58,7 @@ try:
     assert 'Multi-node SignalR requires a shared Redis connection' in signalr
     assert "{name:'Cluster__Namespace',value:options.namespace}" in manifest, \
         'Every multi-node pod requires a namespace'
-    assert 'Cluster__Namespace:LOCAL_NAMESPACE' in (root / 'tools/k3s/local/generate.mjs').read_text(encoding='utf-8'), \
+    assert 'Cluster__Namespace:LOCAL_NAMESPACE' in (root / 'deploy/runtime/runtime.mjs').read_text(encoding='utf-8'), \
         'Local K3s ConfigMap requires a namespace'
 
     print('OK: migration Jobs bypass SignalR/Redis; runtime APIs retain isolated Redis channel namespaces')

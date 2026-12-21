@@ -71,7 +71,7 @@ def inventory(folder, stage):
 
 
 # No CREATE EXTENSION, no reset, no query text, no statement parameter values.
-# pg_stat_statements can be absent or have an older time column on YSQL.
+# pg_stat_statements can be absent or have an older time column on PostgreSQL.
 SQL = r'''\set ON_ERROR_STOP on
 \pset pager off
 SET statement_timeout = '8s';
@@ -105,21 +105,19 @@ def db_snapshots(folder, stage, pods):
 for f in /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.events /sys/fs/cgroup/io.stat; do
   if [ -r "$f" ]; then echo "=== $f ==="; cat "$f"; fi
 done
-set -- /tmp/.yb.*
-[ "$#" -eq 1 ] && [ -d "$1" ]
-exec ysqlsh -X -w -h "$1" -p 5433 -U yugabyte -d taskforge_k3s_education -A -F '|' -v ON_ERROR_STOP=1
+exec psql -X -w -U postgres -d taskforge_k3s_education -A -F '|' -v ON_ERROR_STOP=1
 '''
         with out.open('wb') as stdout, errors.open('wb') as stderr:
             try:
-                r = subprocess.run(['kubectl', '-n', DB, 'exec', '-i', name, '-c', 'yb-tserver', '--', 'sh', '-ec', shell],
+                r = subprocess.run(['kubectl', '-n', DB, 'exec', '-i', name, '-c', 'postgres', '--', 'sh', '-ec', shell],
                                    input=SQL.encode(), stdout=stdout, stderr=stderr, timeout=30)
                 if r.returncode: print(f'NOTE: {name} {stage} SQL/metrics unavailable (see archive)', flush=True)
             except subprocess.TimeoutExpired:
                 stderr.write(b'\nCapture timed out\n')
                 print(f'NOTE: {name} {stage} SQL/metrics timed out', flush=True)
-    tservers = [p for p in pods if p['namespace'] == DB and any(c['name'] == 'yb-tserver' for c in p['containers']) and p['phase'] == 'Running']
+    databases = [p for p in pods if p['namespace'] == DB and any(c['name'] == 'postgres' for c in p['containers']) and p['phase'] == 'Running']
     with ThreadPoolExecutor(max_workers=3) as executor:
-        list(executor.map(capture, tservers))
+        list(executor.map(capture, databases))
 
 
 def collect_logs(folder, since, pods):

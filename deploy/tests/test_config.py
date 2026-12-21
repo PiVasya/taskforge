@@ -1,0 +1,68 @@
+import copy
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from config import effective, labels, load
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.base = json.loads((ROOT / "deploy/cluster.example.json").read_text())
+
+    def write(self, value):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "cluster.json"
+        path.write_text(json.dumps(value))
+        return load(path)
+
+    def test_effective_roles_do_not_rewrite_configuration(self):
+        c = self.write(copy.deepcopy(self.base))
+        c["nodes"][1]["computeReplicas"] = {"python-runner": 4}
+        c["nodes"][1]["draining"] = True
+        runtime = effective(c)
+        self.assertFalse(runtime["nodes"][1]["roles"]["fullApi"])
+        self.assertFalse(runtime["nodes"][1]["roles"]["compute"])
+        self.assertTrue(runtime["nodes"][1]["roles"]["database"])
+        self.assertEqual(c["nodes"][1]["computeReplicas"], {"python-runner": 4})
+        self.assertEqual(labels(c, c["nodes"][1])["taskforge.io/compute"], "false")
+
+    def test_single_control_plane_and_fixed_namespaces(self):
+        value = copy.deepcopy(self.base)
+        value["controlPlaneNode"] = "missing"
+        with self.assertRaisesRegex(ValueError, "controlPlaneNode"):
+            self.write(value)
+        value = copy.deepcopy(self.base)
+        value["namespace"] = "other"
+        with self.assertRaisesRegex(ValueError, "taskforge-v2"):
+            self.write(value)
+
+    def test_exactly_three_primaries_and_no_mutable_installer_pin(self):
+        value = copy.deepcopy(self.base)
+        value["nodes"][2]["roles"]["database"] = False
+        with self.assertRaisesRegex(ValueError, "Exactly three"):
+            self.write(value)
+        value = copy.deepcopy(self.base)
+        value["k3sInstallScriptSha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            self.write(value)
+
+    def test_vpn_identity_is_unique_and_api_uses_control_plane(self):
+        value = copy.deepcopy(self.base)
+        value["nodes"][1]["vpnAddress"] = value["nodes"][0]["vpnAddress"]
+        with self.assertRaisesRegex(ValueError, "Duplicate node VPN"):
+            self.write(value)
+        value = copy.deepcopy(self.base)
+        value["apiEndpoint"] = "https://10.80.0.2:6443"
+        with self.assertRaisesRegex(ValueError, "control-plane"):
+            self.write(value)
+
+
+if __name__ == "__main__":
+    unittest.main()

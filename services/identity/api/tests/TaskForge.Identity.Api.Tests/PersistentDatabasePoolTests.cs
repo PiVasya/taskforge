@@ -52,7 +52,7 @@ public sealed class PersistentDatabasePoolTests
     }
 
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     public async Task WarmupRetainsDistinctSessionsAndReturnsEveryLease()
     {
         var cs = new NpgsqlConnectionStringBuilder(PostgresFactAttribute.ConnectionString())
@@ -74,7 +74,7 @@ public sealed class PersistentDatabasePoolTests
     }
 
     [PostgresFact]
-    [Trait("Category", "Ysql")]
+    [Trait("Category", "Postgres")]
     public async Task PersistentSourceReusesPhysicalConnectionsWithoutAnExtraWarmupQuery()
     {
         var cs = new NpgsqlConnectionStringBuilder(PostgresFactAttribute.ConnectionString())

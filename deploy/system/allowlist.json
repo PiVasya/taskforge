@@ -1,0 +1,41 @@
+{
+  "ClusterRole": [
+    "coredns",
+    "local-path-provisioner"
+  ],
+  "ClusterRoleBinding": [
+    "coredns",
+    "local-path-provisioner"
+  ],
+  "ConfigMap": [
+    "cluster-dns",
+    "coredns",
+    "kube-root-ca.crt",
+    "kube-flannel-cfg",
+    "local-path-config"
+  ],
+  "DaemonSet": [
+    "kube-flannel-ds"
+  ],
+  "Deployment": [
+    "coredns",
+    "local-path-provisioner"
+  ],
+  "Role": [
+    "coredns",
+    "local-path-provisioner"
+  ],
+  "RoleBinding": [
+    "coredns",
+    "local-path-provisioner"
+  ],
+  "Service": [
+    "kube-dns"
+  ],
+  "ServiceAccount": [
+    "coredns",
+    "default",
+    "kube-flannel",
+    "local-path-provisioner"
+  ]
+}

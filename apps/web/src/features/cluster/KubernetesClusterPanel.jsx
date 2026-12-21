@@ -47,11 +47,7 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
   const activePods = pods.filter(p => p.phase !== 'Succeeded');
   const readyPods = activePods.filter(p => p.ready && p.phase === 'Running' && !p.deletionTimestamp).length;
   const workloadProblems = workloads.filter(w => w.desired === 0 || w.ready < w.desired || w.available < w.desired);
-  const pgEdge = data?.databaseEngine === 'pgedge';
-  const dbWorkloads = workloads.filter(w => w.namespace === databaseNamespace && (pgEdge || /yb-(master|tserver)/.test(w.name)));
-  const dbReady = pgEdge
-    ? data.databaseClusters?.length > 0 && data.databaseClusters.every(c => c.ready)
-    : dbWorkloads.length >= 2 && dbWorkloads.every(w => w.desired > 0 && w.ready === w.desired);
+  const dbReady = data?.databaseClusters?.length > 0 && data.databaseClusters.every(c => c.ready);
   const healthy = !!data && !error && nodes.length > 0 && readyNodes === nodes.length && nodes.every(n => !n.warnings?.length)
     && readyPods === activePods.length && workloadProblems.length === 0 && dbReady;
   const visiblePods = pods.filter(p => (scope === 'all' || p.namespace === scope) && (!issuesOnly || (!p.ready && p.phase !== 'Succeeded') || p.deletionTimestamp));
@@ -103,7 +99,7 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
         <Overview icon={Server} label="Узлы Ready" value={`${readyNodes}/${nodes.length}`} hint="Фактические узлы" good={nodes.length > 0 && readyNodes === nodes.length} />
         <Overview icon={Box} label="Pod готовы" value={`${readyPods}/${activePods.length}`} hint="Без завершённых Jobs" good={readyPods === activePods.length} />
         <Overview icon={Activity} label="Workload готовы" value={`${workloads.length - workloadProblems.length}/${workloads.length}`} hint="Deployment, DaemonSet и StatefulSet" good={workloadProblems.length === 0} />
-        <Overview icon={Database} label={pgEdge ? 'pgEdge / CNPG' : 'YugabyteDB'} value={dbReady ? 'Готово' : 'Проверить'} hint={pgEdge ? 'CNPG Cluster readiness; Spock показан по нодам' : 'Готовность master / tserver, не SQL health'} good={dbReady} />
+        <Overview icon={Database} label="pgEdge / CNPG" value={dbReady ? 'Готово' : 'Проверить'} hint="CNPG Cluster readiness; Spock показан по нодам" good={dbReady} />
       </section>
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Серверы</h2><Tag>{nodes.length} узел(ов)</Tag></div>
@@ -124,7 +120,7 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
       </section>
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Микросервисы и базы данных</h2><div className="flex flex-wrap gap-3 items-center">
-          <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? (pgEdge ? 'pgEdge / PostgreSQL' : 'YugabyteDB') : ns}</option>)}</select>
+          <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? 'pgEdge / PostgreSQL' : ns}</option>)}</select>
           <label className="flex items-center gap-2"><input type="checkbox" checked={issuesOnly} onChange={e => setIssuesOnly(e.target.checked)} /> Только проблемы</label>
         </div></div>
         <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Workload</th><th>Тип</th><th>Ready / желаемое</th><th>Состояние</th></tr></thead><tbody>

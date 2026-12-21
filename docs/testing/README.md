@@ -53,10 +53,10 @@ SeaweedFS smoke сохраняет существующее ограничени
 | `bash scripts/tests/sandbox.sh` | Go-модули поддерживаемых раннеров; Rust-анализатор, C-защита, исполняемые .NET-проверки политик и Java-правила Minecraft |
 | `bash scripts/tests/redis.sh` | Реальный Redis: ротация/отзыв сессий, однократные билеты, лимит интерактивных сессий, атомарная энергия tasks/top, dedup и межрепличные completion signals |
 | `bash scripts/tests/stateful-api.sh` | Одноразовые PostgreSQL, Redis и RabbitMQ: восстановление compute outbox, отзыв сессий, admission с компенсацией Redis после подтверждённого rollback, энергия tasks/top и событийная доставка операций; пропуски тестов запрещены |
-| `bash scripts/tests/integration-k3s.sh` | Одноразовая YugabyteDB: миграции, запись/чтение, владение таблицами и advisory locks на независимых соединениях |
+| `bash scripts/tests/integration-k3s.sh` | Одноразовый pgEdge/PostgreSQL 18 со Spock: миграции, запись/чтение, владение таблицами и advisory locks на независимых соединениях |
 | `bash scripts/sql/test-engines.sh` | Одноразовые PostgreSQL, MySQL и RabbitMQ для SQL-worker; пользовательский SQL не направляется в БД приложения |
 | `bash scripts/tests/fast.sh` | Границы репозитория, EF drift, все .NET-проекты/наборы тестов, Node-модели и локальный SQL-worker |
-| `bash scripts/tests/all.sh` | Fast с tooling, React/build, sandbox, контент, Python-утилиты, Redis, Nginx, SeaweedFS, SQL-движки и YugabyteDB |
+| `bash scripts/tests/all.sh` | Fast с tooling, React/build, sandbox, контент, Python-утилиты, Redis, Nginx, SeaweedFS, SQL-движки и pgEdge |
 | `npm --prefix apps/web run check:content` | Контракты новостей, клавиатурных подсказок и медиа |
 
 `dotnet-k3s.sh` вызывает полный .NET-набор; прежнего ограничения пятью основными
@@ -174,12 +174,12 @@ React interactions выполняются перед production build. .NET-ма
 после неудачного промежуточного запуска.
 
 Модельные тесты не должны возвращать успешный результат из-за отсутствующей
-зависимости. Опциональные Redis/YSQL тесты в обычном .NET-прогоне имеют явный
+зависимости. Опциональные Redis/PostgreSQL тесты (category `Postgres`) в обычном .NET-прогоне имеют явный
 `Skip` с причиной. Обязательные integration entrypoints дополнительно проверяют
 TRX: ноль обнаруженных тестов, пропуск или неуспешный тест завершают этап ошибкой.
 Для ручного подключения используются только явно заданные
 `TASKFORGE_TEST_REDIS`/`TASKFORGE_TEST_POSTGRES` одноразового стенда. Полный набор
-умеет создавать свой Redis и всегда создаёт свою YugabyteDB.
+умеет создавать свой Redis и всегда создаёт свою одноразовую pgEdge/PostgreSQL БД.
 
 Отдельные проверки компилятора/песочницы могут иметь `Skip`, если локальная
 платформа или linker не поддерживают нужный сценарий. Такой результат не
@@ -188,14 +188,14 @@ TRX: ноль обнаруженных тестов, пропуск или не�
 
 EF drift и ownership — разные проверки. Если модель требует миграцию,
 генерируйте её штатной командой для нужных контекстов, просматривайте результат и
-проверяйте применение на одноразовой YugabyteDB. Активные EF migrations и
+проверяйте применение на одноразовой pgEdge/PostgreSQL БД. Активные EF migrations и
 ModelSnapshot не редактируются вручную ради зелёного теста.
 
 Тесты `OperationDispatch` в `stateful-api.sh` используют настоящий RabbitMQ:
 проверяют откат записи при недоступном брокере, отсутствие повторного поиска
 работы в простое и повторную доставку существующего сообщения до терминального
 состояния. Тест совместимости transaction/session advisory locks входит также
-в `Category=Ysql`. До развёртывания выполнить оба интеграционных gate и
+в `Category=Postgres`. До развёртывания выполнить оба интеграционных gate и
 отдельно проверить потерю соединения, остановку процесса между publisher confirm
 и COMMIT, остановку процесса после COMMIT перед ACK, повторную доставку на другой
 реплике и восстановление незавершённых операций при перезапуске подписчика.

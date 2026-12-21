@@ -20,5 +20,5 @@ python3 scripts/ci/check-database-table-ownership.py
 python3 scripts/ci/check-ef-migrations.py --targets assignment,solutions,education
 ```
 
-These are source checks, not YugabyteDB DDL execution. CI runs EF migrations
-on an isolated disposable YugabyteDB separately.
+These are source checks, not PostgreSQL DDL execution. CI runs EF migrations
+on isolated disposable pgEdge/PostgreSQL databases separately.
