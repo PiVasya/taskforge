@@ -161,6 +161,7 @@ jobs:
           set -Eeuo pipefail
           rm -rf "$RUNNER_TEMP/taskforge-deploy-k3s"
           cp -a deploy "$RUNNER_TEMP/taskforge-deploy-k3s"
+          cp -a infrastructure "$RUNNER_TEMP/infrastructure"
           test ! -e "$RUNNER_TEMP/taskforge-deploy-k3s/cluster.json"
           test ! -e "$RUNNER_TEMP/taskforge-deploy-k3s/images.json"
           python3 "$RUNNER_TEMP/taskforge-deploy-k3s/cluster.py" render \
