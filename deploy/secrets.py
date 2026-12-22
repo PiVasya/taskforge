@@ -6,7 +6,6 @@ import base64
 import json
 import os
 import re
-import secrets as random
 import stat
 import subprocess
 import tempfile
@@ -15,6 +14,10 @@ from pathlib import Path
 from config import require
 
 OWNER = "taskforge.io/cluster-id"
+
+
+def token_hex(length):
+    return os.urandom(length).hex()
 
 
 def private(path):
@@ -65,7 +68,7 @@ class Secrets:
         path = self.state / file_name
         if not path.exists():
             require(self.get(secret_name) is None, "Restore the original credential for " + secret_name)
-            write_private(path, {"password": random.token_hex(32)})
+            write_private(path, {"password": token_hex(32)})
         private(path)
         value = json.loads(path.read_text())
         require(set(value) == {"password"} and re.fullmatch(r"[a-f0-9]{64}", value["password"]),
@@ -79,7 +82,7 @@ class Secrets:
         if not path.exists():
             for name in ("taskforge-app-secrets", "taskforge-s3-secrets", "taskforge-sql-secrets"):
                 require(self.get(name) is None, "Existing Secret requires its original private credentials: " + name)
-            write_private(path, {key: random.token_hex(48 if key == "jwt" else 32) for key in fields})
+            write_private(path, {key: token_hex(48 if key == "jwt" else 32) for key in fields})
         private(path)
         raw = json.loads(path.read_text())
         require(set(raw) == set(fields) and all(re.fullmatch(r"[a-f0-9]+", v) and len(v) >= 48 for v in raw.values()),
