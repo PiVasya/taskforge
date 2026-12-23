@@ -365,7 +365,12 @@ export function kubernetesTelemetryResources(apiAccess=null){
  const subject={kind:'ServiceAccount',name:account,namespace:LOCAL_NAMESPACE};
  const resources=[{apiVersion:'v1',kind:'ServiceAccount',metadata:{name:account,namespace:LOCAL_NAMESPACE},automountServiceAccountToken:false}];
  const nodeRole='taskforge-k3s-lab-observability-nodes';
- resources.push({apiVersion:rbac,kind:'ClusterRole',metadata:{name:nodeRole},rules:[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]},
+ resources.push({apiVersion:rbac,kind:'ClusterRole',metadata:{name:nodeRole},rules:[
+  {apiGroups:[''],resources:['nodes'],verbs:['get','list']},
+  // Kubelet resource summaries are read through the API server's node proxy.
+  // Keep this to GET on the proxy subresource; no node mutation or exec access.
+  {apiGroups:[''],resources:['nodes/proxy'],verbs:['get']}
+ ]},
   {apiVersion:rbac,kind:'ClusterRoleBinding',metadata:{name:nodeRole},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'ClusterRole',name:nodeRole},subjects:[subject]});
  for(const namespace of [LOCAL_NAMESPACE,'taskforge-k3s-lab-db']){
   const name=`${namespace}-observability-read`;

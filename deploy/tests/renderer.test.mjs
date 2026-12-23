@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {buildClusterManifests,writeClusterFiles,workloadName,energyRedisName,fileStoreName,filePeerName,fileSyncName,fileStoreLabel,fileControlLabel} from '../render.mjs';
 import {DATABASE_SERVICES} from '../runtime/manifest.mjs';
-import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX} from '../runtime/runtime.mjs';
+import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX,kubernetesTelemetryResources} from '../runtime/runtime.mjs';
 
 const images=Object.fromEntries(localImageNames('all-api').map(name=>[name,`${LOCAL_IMAGE_PREFIX}/${name}:${'a'.repeat(40)}`]));
 function config(){return {schemaVersion:2,clusterId:'11111111-2222-3333-4444-555555555555',clusterName:'taskforge',namespace:'taskforge-v2',dbNamespace:'taskforge-v2-db',releaseId:'r-test',clusterDomain:'cluster.local',k3sVersion:'v1.37.2+k3s1',
@@ -52,6 +52,17 @@ test('pgEdge release enables the local primary read policy',()=>{
  assert.ok(!roles.filter(r=>r.metadata.namespace===c.namespace).some(r=>r.rules.some(rule=>rule.apiGroups.includes('postgresql.cnpg.io'))));
  assert.ok(roles.every(r=>r.rules.some(rule=>rule.resources.includes('persistentvolumeclaims'))));
  assert.throws(()=>buildClusterManifests({...config(),database:{engine:'unknown'}},images),/pgEdge/);
+});
+test('observability can read kubelet summaries with only GET access to the node proxy',()=>{
+ const resources=kubernetesTelemetryResources();
+ const role=resources.find(o=>o.kind==='ClusterRole'&&o.metadata.name==='taskforge-k3s-lab-observability-nodes');
+ assert.deepEqual(role.rules,[
+  {apiGroups:[''],resources:['nodes'],verbs:['get','list']},
+  {apiGroups:[''],resources:['nodes/proxy'],verbs:['get']}
+ ]);
+ assert.ok(role.rules.every(rule=>!rule.verbs.includes('*')&&!rule.resources.includes('*')));
+ const binding=resources.find(o=>o.kind==='ClusterRoleBinding'&&o.metadata.name===role.metadata.name);
+ assert.deepEqual(binding.subjects,[{kind:'ServiceAccount',name:'taskforge-lab-observability',namespace:'taskforge-k3s-lab'}]);
 });
 test('node tasks and top energy has one standalone endpoint per full API node and no shared-secret or remote fallback',()=>{
  const c=config();c.nodes[2].roles.fullApi=true;
