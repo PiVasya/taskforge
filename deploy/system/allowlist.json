@@ -7,9 +7,20 @@
     "coredns",
     "local-path-provisioner"
   ],
+  "Addon": [
+    "ccm",
+    "coredns",
+    "gateway-api-crd",
+    "local-storage",
+    "rolebindings",
+    "runtimes"
+  ],
   "ConfigMap": [
+    "chart-content-gateway-api-crd",
     "cluster-dns",
     "coredns",
+    "extension-apiserver-authentication",
+    "kube-apiserver-legacy-service-account-token-tracking",
     "kube-root-ca.crt",
     "kube-flannel-cfg",
     "local-path-config"
@@ -21,21 +32,79 @@
     "coredns",
     "local-path-provisioner"
   ],
+  "Job": [
+    "helm-install-gateway-api-crd"
+  ],
+  "HelmChart": [
+    "gateway-api-crd"
+  ],
   "Role": [
     "coredns",
-    "local-path-provisioner"
+    "extension-apiserver-authentication-reader",
+    "local-path-provisioner",
+    "system::leader-locking-kube-controller-manager",
+    "system::leader-locking-kube-scheduler",
+    "system:controller:bootstrap-signer",
+    "system:controller:cloud-provider",
+    "system:controller:token-cleaner"
   ],
   "RoleBinding": [
     "coredns",
-    "local-path-provisioner"
+    "k3s-cloud-controller-manager-authentication-reader",
+    "local-path-provisioner",
+    "system::extension-apiserver-authentication-reader",
+    "system::leader-locking-kube-controller-manager",
+    "system::leader-locking-kube-scheduler",
+    "system:controller:bootstrap-signer",
+    "system:controller:cloud-provider",
+    "system:controller:token-cleaner"
   ],
   "Service": [
     "kube-dns"
   ],
   "ServiceAccount": [
+    "attachdetach-controller",
+    "certificate-controller",
+    "clusterrole-aggregation-controller",
     "coredns",
+    "cronjob-controller",
+    "daemon-set-controller",
     "default",
-    "kube-flannel",
-    "local-path-provisioner"
+    "deployment-controller",
+    "device-taint-eviction-controller",
+    "disruption-controller",
+    "endpoint-controller",
+    "endpointslice-controller",
+    "endpointslicemirroring-controller",
+    "ephemeral-volume-controller",
+    "expand-controller",
+    "generic-garbage-collector",
+    "helm-gateway-api-crd",
+    "horizontal-pod-autoscaler",
+    "job-controller",
+    "kube-apiserver-serving-clustertrustbundle-publisher",
+    "legacy-service-account-token-cleaner",
+    "local-path-provisioner-service-account",
+    "namespace-controller",
+    "node-controller",
+    "persistent-volume-binder",
+    "pod-garbage-collector",
+    "podcertificaterequestcleaner",
+    "pv-protection-controller",
+    "pvc-protection-controller",
+    "replicaset-controller",
+    "replication-controller",
+    "resource-claim-controller",
+    "resourcequota-controller",
+    "root-ca-cert-publisher",
+    "service-account-controller",
+    "service-cidrs-controller",
+    "statefulset-controller",
+    "storage-version-migrator-controller",
+    "token-cleaner",
+    "ttl-after-finished-controller",
+    "ttl-controller",
+    "validatingadmissionpolicy-status-controller",
+    "volumeattributesclass-protection-controller"
   ]
 }

@@ -595,7 +595,12 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                     return;
                 }
                 if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.NotFound)
+                {
+                    logger.LogWarning("[TFQUEUE] COMPLETE_REJECTED_BY_API worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} httpStatus={HttpStatus} sendAttempt={SendAttempt} durationMs={DurationMs:F1}",
+                        _workerInstance, jobId, job.SubmissionId, job.AttemptCount, (int)response.StatusCode, attempt,
+                        Stopwatch.GetElapsedTime(sentAt).TotalMilliseconds);
                     throw new ExecutionClaimLostException();
+                }
                 lastStatus = (int)response.StatusCode;
 
                 logger.LogWarning(

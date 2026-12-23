@@ -28,7 +28,7 @@ function PodState({ pod }) {
 // A real Kubernetes snapshot, not an imitation of the retired HA/Patroni panel.
 // A completed migration Job is not a broken Pod; scaled-down deployments are
 // shown explicitly even when no Pod exists for them.
-export default function KubernetesClusterPanel({ data, loading, error, auto, onAuto, onRefresh }) {
+export default function KubernetesClusterPanel({ data, loading, updating = false, error, auto, onAuto, onRefresh, onUpdate }) {
   const notify = useNotify();
   const [scope, setScope] = useState('all');
   const [issuesOnly, setIssuesOnly] = useState(false);
@@ -88,7 +88,11 @@ export default function KubernetesClusterPanel({ data, loading, error, auto, onA
         <span className="tf-cluster-updated">Снимок · {dateTime(data?.generatedAt)}</span>
         <button type="button" className="tf-cluster-button tf-cluster-diagnostics-control" disabled={!data || exporting} onClick={exportLogs}><FileArchive size={15} />{exporting ? `Сбор / загрузка${downloaded ? ` · ${bytes(downloaded)}` : '…'}` : 'Скачать логи ZIP'}</button>
         <button type="button" className="tf-cluster-button" onClick={onAuto} aria-pressed={auto}>{auto ? <Pause size={14} /> : <Play size={14} />}{auto ? 'Авто · 10 с' : 'Авто выключено'}</button>
-        <button type="button" className="tf-cluster-button is-primary" disabled={loading} onClick={onRefresh}><RefreshCw size={15} className={loading ? 'tf-cluster-spin' : ''} />Обновить</button>
+        <button type="button" className="tf-cluster-button" disabled={loading || updating} onClick={onRefresh}><RefreshCw size={15} className={loading ? 'tf-cluster-spin' : ''} />Обновить состояние</button>
+        <button type="button" className="tf-cluster-button is-primary" disabled={updating} onClick={onUpdate}
+          title="Запустить rolling restart управляемых Deployment, DaemonSet и StatefulSet в taskforge-v2 на всех узлах. Используются текущие образы; K3s и pgEdge не изменяются.">
+          <RefreshCw size={15} className={updating ? 'tf-cluster-spin' : ''} />{updating ? 'Запускаю обновление…' : 'Обновить кластер'}
+        </button>
       </div>
     </div>
     {error && <div role="alert" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{error}</div>}

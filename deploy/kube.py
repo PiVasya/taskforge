@@ -14,6 +14,16 @@ from urllib.parse import quote, urlencode, urlsplit
 from config import require
 
 
+def command_summary(args):
+    parts = ["kubectl"]
+    for value in args[:6]:
+        part = str(value)
+        if len(part) > 120:
+            part = part[:117] + "..."
+        parts.append(part)
+    return " ".join(parts)
+
+
 class Kube:
     def __init__(self, c, kubeconfig):
         self.c = c
@@ -25,10 +35,18 @@ class Kube:
             result = subprocess.run(command, input=data, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     timeout=timeout)
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise ValueError("Kubernetes command failed to complete: " + " ".join(args[:2])) from error
+            raise ValueError("Kubernetes command failed to complete: " + command_summary(args)) from error
         if result.returncode:
-            raise ValueError("Kubernetes command failed with exit " + str(result.returncode) + ": " +
-                             " ".join(args[:2]))
+            message = "Kubernetes command failed with exit " + str(result.returncode) + ": " + command_summary(args)
+            # kubectl's stderr contains the useful API reason (for example an
+            # ImagePullBackOff rollout), while stdin-backed create/apply may
+            # contain secret-bearing manifests and must stay out of errors.
+            if data is None and result.stderr:
+                detail = " ".join(result.stderr.split())
+                if len(detail) > 400:
+                    detail = detail[:397] + "..."
+                message += ": " + detail
+            raise ValueError(message)
         return result.stdout
 
     def get(self, kind, name, namespace=None):
@@ -72,7 +90,7 @@ class Kube:
             connection.close()
         return status, raw
 
-    def list_metadata(self, api_version, resource, namespace):
+    def list_metadata(self, api_version, resource, namespace, resource_kind):
         if "/" in api_version:
             group, version = api_version.split("/", 1)
             prefix = "/apis/" + group + "/" + version
@@ -89,14 +107,22 @@ class Kube:
             require(status == 200, "Metadata inventory failed with HTTP " + str(status) + " for " + resource)
             result = json.loads(raw)
             require(result.get("kind") == "PartialObjectMetadataList", "API did not honor metadata-only inventory for " + resource)
-            for item in result.get("items", []):
+            page_items = result.get("items")
+            require(page_items is None or isinstance(page_items, list),
+                    "Metadata inventory returned invalid items for " + resource)
+            page_items = page_items or []
+            for item in page_items:
                 item["apiVersion"] = api_version
                 item["resource"] = resource
                 item["namespace"] = namespace
+                # PartialObjectMetadata deliberately omits the concrete kind.
+                # Restore it from API discovery so closed-world audits compare
+                # resources against their real Kinds (Deployment, Service, etc.).
+                item["kind"] = resource_kind
                 item["name"] = item.get("metadata", {}).get("name")
                 item["uid"] = item.get("metadata", {}).get("uid")
-            items.extend(result.get("items", []))
-            continuation = result.get("metadata", {}).get("continue")
+            items.extend(page_items)
+            continuation = (result.get("metadata") or {}).get("continue")
             if not continuation:
                 return items
         raise ValueError("Metadata inventory exceeded 20 bounded pages for " + resource)

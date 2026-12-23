@@ -6,10 +6,95 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cluster import await_system, require_ready_control_planes, wait_ready, write_k3s_config
+from cluster import (await_system, k3s_wireguard_dropin, reconcile_core_dns, require_ready_control_planes,
+                     wait_ready, write_k3s_config)
+from kube import Kube
 
 
 class ClusterTests(unittest.TestCase):
+    def test_k3s_units_follow_wireguard_restart_and_start_after_interface(self):
+        dropin = k3s_wireguard_dropin("wg-taskforge")
+        self.assertIn("Requires=wg-quick@wg-taskforge.service", dropin)
+        self.assertIn("After=wg-quick@wg-taskforge.service", dropin)
+        self.assertIn("PartOf=wg-quick@wg-taskforge.service", dropin)
+
+    def test_core_dns_replicas_follow_active_api_nodes_and_exclude_etcd_only_nodes(self):
+        c = {"nodes": [
+            {"roles": {"fullApi": True, "compute": False}},
+            {"roles": {"fullApi": True, "compute": False}},
+            {"roles": {"fullApi": False, "compute": False}},
+        ]}
+        current = {"spec": {"replicas": 1, "template": {"spec": {"nodeSelector": {
+            "kubernetes.io/os": "linux"}}}}, "status": {"readyReplicas": 1}}
+        calls = []
+
+        class FakeKube:
+            def run(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                if args[:5] == ("-n", "kube-system", "get", "deployment", "coredns"):
+                    return json.dumps(current)
+                if args[:5] == ("-n", "kube-system", "patch", "deployment", "coredns"):
+                    patch = json.loads(args[-1])
+                    current["spec"].update(patch["spec"])
+                    current["status"]["readyReplicas"] = patch["spec"]["replicas"]
+                    return "{}"
+                if args[:5] == ("-n", "kube-system", "rollout", "status", "deployment/coredns"):
+                    return "deployment \"coredns\" successfully rolled out"
+                raise AssertionError(args)
+
+        result = reconcile_core_dns(c, FakeKube())
+        self.assertEqual(result, {"replicas": 2, "ready": 2})
+        patch_call = next(args for args, _ in calls if args[:3] == ("-n", "kube-system", "patch"))
+        patch = json.loads(patch_call[-1])
+        self.assertEqual(patch["spec"]["replicas"], 2)
+        self.assertEqual(patch["spec"]["template"]["spec"]["nodeSelector"], {
+            "kubernetes.io/os": "linux", "taskforge.io/full-api": "true"})
+        spread = patch["spec"]["template"]["spec"]["topologySpreadConstraints"]
+        self.assertEqual(spread[0]["minDomains"], 2)
+        self.assertEqual(spread[0]["topologyKey"], "kubernetes.io/hostname")
+
+    def test_metadata_inventory_treats_null_items_as_an_empty_page(self):
+        kube = Kube({"apiEndpoint": "https://10.80.0.1:6443"}, "/var/lib/taskforge/kubeconfig")
+        with patch.object(kube, "api_request", return_value=(200, json.dumps({
+                "kind": "PartialObjectMetadataList", "items": None, "metadata": None}).encode())):
+            self.assertEqual(kube.list_metadata("v1", "configmaps", "kube-system", "ConfigMap"), [])
+
+    def test_metadata_inventory_restores_concrete_kind_from_api_discovery(self):
+        kube = Kube({"apiEndpoint": "https://10.80.0.1:6443"}, "/var/lib/taskforge/kubeconfig")
+        metadata = {"name": "coredns", "uid": "uid-1"}
+        payload = {"kind": "PartialObjectMetadataList", "items": [{"kind": "PartialObjectMetadata",
+                   "metadata": metadata}], "metadata": {}}
+        with patch.object(kube, "api_request", return_value=(200, json.dumps(payload).encode())):
+            items = kube.list_metadata("v1", "deployments", "kube-system", "Deployment")
+        self.assertEqual(items[0]["kind"], "Deployment")
+        self.assertEqual(items[0]["name"], "coredns")
+
+    def test_kubernetes_errors_identify_the_operation_without_dumping_stdin(self):
+        with patch("kube.subprocess.run", return_value=type("Result", (), {
+                "returncode": 1, "stdout": "", "stderr": "secret payload must stay hidden"})()):
+            kube = Kube({}, "/var/lib/taskforge/kubeconfig")
+            with self.assertRaisesRegex(ValueError,
+                                        r"kubectl -n taskforge-v2 rollout status daemonset/front --timeout=10m") as error:
+                kube.run("-n", "taskforge-v2", "rollout", "status", "daemonset/front", "--timeout=10m",
+                         data="secret payload must stay hidden")
+        self.assertNotIn("secret payload", str(error.exception))
+
+    def test_kubernetes_errors_include_bounded_stderr_for_read_only_commands(self):
+        detail = "deployment frontend exceeded its progress deadline"
+        with patch("kube.subprocess.run", return_value=type("Result", (), {
+                "returncode": 1, "stdout": "", "stderr": detail})()):
+            kube = Kube({}, "/var/lib/taskforge/kubeconfig")
+            with self.assertRaisesRegex(ValueError, "progress deadline"):
+                kube.run("-n", "taskforge-v2", "rollout", "status", "deployment/frontend")
+
+    def test_kubernetes_error_stderr_is_bounded(self):
+        with patch("kube.subprocess.run", return_value=type("Result", (), {
+                "returncode": 1, "stdout": "", "stderr": "x" * 1000})()):
+            kube = Kube({}, "/var/lib/taskforge/kubeconfig")
+            with self.assertRaises(ValueError) as error:
+                kube.run("get", "pods")
+        self.assertLessEqual(len(str(error.exception)), 600)
+
     def test_embedded_etcd_bootstrap_and_join_configs_are_distinct(self):
         root = Path(__file__).resolve().parents[2]
         c = json.loads((root / "deploy/cluster.example.json").read_text())

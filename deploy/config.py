@@ -96,6 +96,15 @@ def load(path):
             not public.query and not public.fragment and public.path in ("", "/"), "publicUrl must be an origin")
     require(public.scheme == "https" or public.hostname in ("127.0.0.1", "localhost", "::1"),
             "Public HTTP is allowed only for a loopback lab origin")
+    proxy_cidrs = c.get("gatewayProxyCidrs", [])
+    require(isinstance(proxy_cidrs, list) and all(isinstance(item, str) for item in proxy_cidrs) and
+            len(proxy_cidrs) == len(set(proxy_cidrs)), "gatewayProxyCidrs must be a unique string list")
+    for item in proxy_cidrs:
+        network = ipaddress.ip_network(item, strict=True)
+        require(network.version == 4 and network.is_private, "gatewayProxyCidrs must be private IPv4 networks")
+    if "gatewayNodePort" in c:
+        require(type(c["gatewayNodePort"]) is int and 30000 <= c["gatewayNodePort"] <= 32767 and proxy_cidrs,
+                "gatewayNodePort requires a valid port and gatewayProxyCidrs")
     database = c.get("database", {})
     require(database.get("engine") == "pgedge" and database.get("mode") == "new",
             "The only supported database topology is a new three-primary pgEdge/Spock mesh")

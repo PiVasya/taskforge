@@ -27,6 +27,23 @@ for attempt in $(seq 1 30); do
 done
 [[ -n "$PORT" ]] || { cat "$TMP/port-forward.log" >&2; echo 'FAIL: could not start gateway HTTP probe' >&2; exit 1; }
 BASE="http://127.0.0.1:$PORT"
+ORIGIN="${TASKFORGE_PUBLIC_ORIGIN:-}"
+if [[ -z "$ORIGIN" ]]; then
+  CONFIG="${TASKFORGE_CONFIG:-$THIS/../cluster.json}"
+  if [[ -f "$CONFIG" ]]; then
+    ORIGIN=$(python3 - "$CONFIG" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as stream:
+    print(json.load(stream).get('publicUrl', ''))
+PY
+)
+  else
+    # Source-level probe fixtures have no operator config. Production runs use
+    # the publicUrl from cluster.json, matching the Host set by Nginx.
+    ORIGIN="$BASE"
+  fi
+fi
+[[ "$ORIGIN" =~ ^https?://[^/]+$ ]] || { echo 'BLOCKED: public origin must be an HTTP(S) origin' >&2; exit 2; }
 curl -q --noproxy '*' -fsS --retry 3 --retry-all-errors --connect-timeout 3 --max-time 15 "$BASE/health/gateway" -o /dev/null
 curl -q --noproxy '*' -fsS --retry 3 --retry-all-errors --connect-timeout 3 --max-time 15 "$BASE/register" -o "$TMP/front.html"
 [[ -s "$TMP/front.html" ]] || { echo 'FAIL: empty frontend' >&2; exit 1; }
@@ -98,7 +115,7 @@ if not valid:
 print(f'PASS: {label} (HTTP {actual}; diagnostic trace present={trace_present})')
 PY
 }
-probe 'registration: missing CSRF header rejected' 403 "$BASE" register
+probe 'registration: missing CSRF header rejected' 403 "$ORIGIN" register
 probe 'registration: foreign origin rejected' 403 'http://127.0.0.1:1' register -H 'X-TaskForge-CSRF: 1'
-probe 'same origin accepted by auth middleware' 200 "$BASE" logout -H 'X-TaskForge-CSRF: 1' -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Host: forged.invalid'
+probe 'same origin accepted by auth middleware' 200 "$ORIGIN" logout -H 'X-TaskForge-CSRF: 1' -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-Host: forged.invalid'
 echo 'PASS: frontend, Identity and browser-origin contract through loopback gateway'

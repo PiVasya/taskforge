@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -7,16 +8,18 @@ using System.Text.RegularExpressions;
 
 namespace TaskForge.Observability.Api.Services.Cluster;
 
-// Read-only Kubernetes API client. No host mounts, exec, secret listing, Docker
-// socket or user-supplied URLs. The projected account is scoped to the two
-// explicitly configured namespaces in ONE Kubernetes cluster.
+// Kubernetes API client with read access to the configured app/database
+// namespaces and one explicit, app-namespace-only rollout patch permission.
+// No host mounts, exec, secret listing, Docker socket or user-supplied URLs.
+// The projected account is scoped to ONE Kubernetes cluster.
 internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger, IConfiguration configuration)
 {
-    internal const string ClientName = "taskforge-kubernetes-readonly";
+    internal const string ClientName = "taskforge-kubernetes-api";
     internal const string CredentialDirectory = "/var/run/secrets/taskforge-kube-api";
     internal const string AppNamespace = "taskforge-k3s-lab";
     internal const string DbNamespace = "taskforge-k3s-lab-db";
     private readonly string[] _namespaces = ReadNamespaceConfiguration(configuration);
+    private readonly string _clusterName = configuration["KubernetesTelemetry:ClusterName"] ?? string.Empty;
     private readonly string _databaseEngine = ReadDatabaseEngine(configuration);
     internal const int PerLogBytes = 2 * 1024 * 1024;
     internal const int TotalLogBytes = 256 * 1024 * 1024;
@@ -88,6 +91,15 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         string AppNamespace, string DatabaseNamespace, string DatabaseEngine, DatabaseCluster[] DatabaseClusters,
         VolumeClaim[] VolumeClaims, string StorageNote);
     internal sealed record LogResult(string Path, string Status, int Bytes, bool MayBeTruncated);
+    internal sealed record RolloutStart(string UpdateId, string Namespace, int WorkloadCount, string[] Workloads);
+    internal sealed class RolloutStartException(string updateId, int started, string workload, int? statusCode)
+        : Exception("A managed workload rejected its rollout request.")
+    {
+        internal string UpdateId { get; } = updateId;
+        internal int Started { get; } = started;
+        internal string Workload { get; } = workload;
+        internal int? StatusCode { get; } = statusCode;
+    }
 
     internal async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct)
     {
@@ -115,6 +127,85 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
             (await clusterTask).Select(ParseDatabaseCluster).OrderBy(x => x.Name).ToArray(),
             (await claimTask).Select(x => ParseVolumeClaim(x, podItems)).OrderBy(x => x.Namespace).ThenBy(x => x.Name).ToArray(),
             "Готовность SeaweedFS Pod/PVC не доказывает побайтовую синхронизацию объектов. Проверяйте репликацию и audit отдельно.");
+    }
+
+    // This is an explicit rolling restart of the already-rendered application
+    // workloads. It does not change image references, the K3s control plane or
+    // PostgreSQL resources in the separate database namespace.
+    internal async Task<RolloutStart> StartApplicationRolloutAsync(CancellationToken ct)
+    {
+        if (!Regex.IsMatch(_clusterName, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException("Kubernetes cluster name is not configured.");
+
+        var updateId = Guid.NewGuid().ToString("N");
+        var groups = new[]
+        {
+            (Resource: "deployments", Kind: "Deployment"),
+            (Resource: "daemonsets", Kind: "DaemonSet"),
+            (Resource: "statefulsets", Kind: "StatefulSet")
+        };
+        var listed = new List<(string Resource, string Kind, JsonElement Item)>();
+        foreach (var group in groups)
+        {
+            var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/{group.Resource}";
+            var items = await ListAsync(path, ct);
+            foreach (var item in items)
+                listed.Add((group.Resource, group.Kind, item));
+        }
+
+        var targets = new List<(string Resource, string Kind, string Name)>();
+        foreach (var item in listed)
+        {
+            var metadata = Field(item.Item, "metadata");
+            var labels = Field(metadata, "labels");
+            if (Text(labels, "taskforge.io/cluster") != _clusterName) continue;
+            var name = Text(metadata, "name");
+            if (!string.IsNullOrWhiteSpace(name)) targets.Add((item.Resource, item.Kind, name));
+        }
+
+        var requested = new List<string>();
+        foreach (var target in targets)
+        {
+            var (resource, kind, name) = target;
+            var workload = $"{kind}/{name}";
+            try
+            {
+                var patch = JsonContent.Create(new
+                {
+                    spec = new
+                    {
+                        template = new
+                        {
+                            metadata = new
+                            {
+                                annotations = new Dictionary<string, string>
+                                {
+                                    ["taskforge.io/rollout-requested"] = updateId
+                                }
+                            }
+                        }
+                    }
+                }, mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+                using var client = clients.CreateClient(ClientName);
+                using var request = await RequestAsync(
+                    $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/{resource}/{Uri.EscapeDataString(name)}",
+                    ct, HttpMethod.Patch, patch);
+                using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+                if (!response.IsSuccessStatusCode)
+                    throw new RolloutStartException(updateId, requested.Count, workload, (int)response.StatusCode);
+                requested.Add(workload);
+            }
+            catch (RolloutStartException) { throw; }
+            catch (Exception ex) when (!ct.IsCancellationRequested &&
+                (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException))
+            {
+                throw new RolloutStartException(updateId, requested.Count, workload, null);
+            }
+        }
+
+        logger.LogInformation("[TFK8S] ROLLOUT_REQUESTED updateId={UpdateId} cluster={Cluster} namespace={Namespace} workloadCount={WorkloadCount}",
+            updateId, _clusterName, _namespaces[0], requested.Count);
+        return new RolloutStart(updateId, _namespaces[0], requested.Count, requested.ToArray());
     }
 
     private async Task<JsonElement[]> ReadNamespacesAsync(string prefix, string resource, CancellationToken ct)
@@ -145,11 +236,11 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         return items.ToArray();
     }
 
-    private static async Task<HttpRequestMessage> RequestAsync(string path, CancellationToken ct)
+    private static async Task<HttpRequestMessage> RequestAsync(string path, CancellationToken ct, HttpMethod? method = null, HttpContent? content = null)
     {
         var token = (await File.ReadAllTextAsync(Path.Combine(CredentialDirectory, "token"), ct)).Trim();
         if (token.Length == 0) throw new InvalidOperationException("Kubernetes service account token is empty.");
-        var request = new HttpRequestMessage(HttpMethod.Get, path);
+        var request = new HttpRequestMessage(method ?? HttpMethod.Get, path) { Content = content };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return request;
     }

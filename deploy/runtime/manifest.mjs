@@ -65,7 +65,9 @@ export function makeMigrationJob(service,options){
   return {
     apiVersion:'batch/v1',kind:'Job',
     metadata:{name,namespace:options.namespace,labels:labels(service,options)},
-    spec:{backoffLimit:0,template:{metadata:{labels:{app:service.name,'taskforge.io/role':'migration'}},spec:podSpec(service,options,true)}},
+    // Kubernetes retries transient startup/network failures; cluster.py recreates
+    // only a failed Job when an operator reruns the same desired release.
+    spec:{backoffLimit:2,template:{metadata:{labels:{app:service.name,'taskforge.io/role':'migration'}},spec:podSpec(service,options,true)}},
   };
 }
 export function makeDeployment(service,options){

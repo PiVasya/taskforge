@@ -39,6 +39,20 @@ class EnforceTests(unittest.TestCase):
         result = plan([deployment], [deployment, rs, pod, orphan], "taskforge-v2", "taskforge-v2-db")
         self.assertEqual([x["name"] for x in result["delete"]], ["lost-pod"])
 
+    def test_daemonset_controller_revision_is_generated_only_with_desired_owner(self):
+        daemonset = obj("DaemonSet", "front", "ds1", resource="daemonsets")
+        revision = obj("ControllerRevision", "front-abc", "cr1", api="apps/v1", resource="controllerrevisions",
+                       owners=[{"uid": "ds1", "controller": True}])
+        result = plan([daemonset], [daemonset, revision], "taskforge-v2", "taskforge-v2-db")
+        self.assertEqual(result["delete"], [])
+        self.assertEqual([x["name"] for x in result["generated"]], ["front-abc"])
+
+        stale = obj("DaemonSet", "stale", "ds2", resource="daemonsets")
+        stale_revision = obj("ControllerRevision", "stale-abc", "cr2", api="apps/v1",
+                             resource="controllerrevisions", owners=[{"uid": "ds2", "controller": True}])
+        result = plan([], [stale, stale_revision], "taskforge-v2", "taskforge-v2-db")
+        self.assertEqual([x["name"] for x in result["delete"]], ["stale", "stale-abc"])
+
     def test_database_and_secret_data_are_never_auto_deleted(self):
         pvc = obj("PersistentVolumeClaim", "data", "v1", api="v1", resource="persistentvolumeclaims")
         db = obj("Deployment", "postgres", "d1", namespace="taskforge-v2-db")

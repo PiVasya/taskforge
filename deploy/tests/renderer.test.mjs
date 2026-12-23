@@ -87,6 +87,7 @@ test('node tasks and top energy has one standalone endpoint per full API node an
  assert.equal(env.Services__SolutionsEnergyApi,'http://solutions-api-energy:8080');
  assert.equal(env.Services__TasksEnergyApi,'http://tasks-api-energy:8080');
  const configText=m.web.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='local-gateway-config').data['site.conf'];
+ assert.match(configText,/resolver __DNS__ valid=60s ipv6=off;/);
  assert.ok(configText.indexOf('solutions-api-energy.') < configText.indexOf('location ~* ^/api/(?:solutions|judge|judge2|leaderboard|badges|quotas)'));
  assert.match(configText,/location ~\* \^\/api\/image-assignments[^\n]*\n\s+set \$tf_backend 'tasks-api-energy\./);
  assert.match(configText,/location ~\* \^\/api\/compiler\/sessions[^\n]*\n\s+set \$tf_backend 'execution-api-energy\./);
@@ -192,10 +193,18 @@ test('replicated APIs and runtimes prefer the same node while retaining remote f
   assert.equal(service.spec.trafficDistribution,undefined,service.metadata.name);
  assert.throws(()=>buildClusterManifests({...config(),k3sVersion:'v1.34.0+k3s1'},images),/K3s v1.35/);
 });
-test('no Node Agent or node-local Kubernetes writer is rendered',()=>{
+test('no Node Agent is rendered and only the app namespace gets rollout patch access',()=>{
  const m=buildClusterManifests(config(),images);
  assert.ok(!JSON.stringify(all(m)).includes('taskforge-node-agent'));
- assert.ok(!all(m).some(o=>o.kind==='Role'&&o.rules.some(r=>r.verbs.some(v=>['patch','create','delete'].includes(v)))));
+ const roles=all(m).filter(o=>o.kind==='Role'&&o.metadata.name.endsWith('observability-read'));
+ const appRole=roles.find(o=>o.metadata.namespace===config().namespace);
+ const dbRole=roles.find(o=>o.metadata.namespace===config().dbNamespace);
+ const rolloutNames=all(m).filter(o=>o.metadata.namespace===config().namespace&&['Deployment','DaemonSet','StatefulSet'].includes(o.kind)).map(o=>o.metadata.name).sort();
+ assert.deepEqual(appRole.rules.filter(r=>r.verbs.includes('patch')),[
+  {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],resourceNames:rolloutNames,verbs:['patch']}
+ ]);
+ assert.ok(roles.every(o=>o.rules.every(r=>!r.verbs.some(v=>['create','delete'].includes(v)))));
+ assert.ok(dbRole.rules.every(r=>!r.verbs.includes('patch')));
 });
 test('single cluster retains isolated runner security and does not give runtimes broker or Kubernetes credentials',()=>{
  const m=buildClusterManifests(config(),images);
@@ -231,9 +240,21 @@ test('all nodes pull exact release images, including init containers; gateway DN
 });
 test('optional ingress accepts traffic only through a local full-api gateway; default stays private',()=>{
  const c=config();assert.ok(!all(buildClusterManifests(c,images)).some(o=>o.kind==='Service'&&o.spec.type==='NodePort'));
- c.gatewayNodePort=30080;const m=buildClusterManifests(c,images);
+ c.nodes.forEach((n,i)=>n.vpnAddress=`10.80.0.${i+1}`);
+ c.gatewayNodePort=30080;c.gatewayProxyCidrs=['172.27.0.0/16'];const m=buildClusterManifests(c,images);
  const s=m.web.find(o=>o.kind==='Service'&&o.metadata.name==='local-gateway');
  assert.equal(s.spec.externalTrafficPolicy,'Local');assert.equal(s.spec.ports[0].nodePort,30080);
+ const policy=m.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='gateway-http-ingress');
+ assert.deepEqual(policy.spec.ingress[0].from,[{ipBlock:{cidr:'10.80.0.1/32'}},{ipBlock:{cidr:'10.80.0.2/32'}},{ipBlock:{cidr:'172.27.0.0/16'}}]);
+ const configMap=m.web.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='local-gateway-config');
+ assert.ok(configMap.data['site.conf'].includes('set_real_ip_from 172.27.0.0/16;'));
+ assert.ok(configMap.data['site.conf'].includes('default "stage.taskforge.example";'));
+ const bad={...c,gatewayProxyCidrs:['0.0.0.0/0']};assert.throws(()=>buildClusterManifests(bad,images),/private IPv4 CIDRs/);
+});
+test('public origin changes roll app pods so proxy-aware S3 URLs take effect',()=>{
+ const before=config(),after={...before,publicUrl:'https://taskforge.by'};
+ const pick=c=>buildClusterManifests(c,images).apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='identity-api').spec.template.metadata.annotations['taskforge.io/app-config-sha256'];
+ assert.match(pick(before),/^[a-f0-9]{64}$/);assert.notEqual(pick(before),pick(after));
 });
 test('rejects partial releases, mutable refs and unsafe namespaces',()=>{
  const c=config();

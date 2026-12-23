@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { getSystemStatus } from '../../api/systemStatus';
+import { getSystemStatus, updateKubernetesCluster } from '../../api/systemStatus';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import KubernetesClusterPanel from '../../features/cluster/KubernetesClusterPanel';
@@ -9,6 +9,7 @@ export default function AdminSystemStatusPage() {
   const notify = useNotify();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [updating, setUpdating] = useState(false);
   const [error, setError] = useState('');
   const [auto, setAuto] = useState(true);
   const request = useRef(null);
@@ -43,6 +44,20 @@ export default function AdminSystemStatusPage() {
     }
   }, []);
 
+  const updateCluster = useCallback(async () => {
+    if (updating) return;
+    setUpdating(true);
+    try {
+      const result = await updateKubernetesCluster();
+      notifyRef.current.success(`Запущен rolling restart ${result.workloadCount} ресурсов в ${result.namespace}.`);
+      await load(true);
+    } catch (e) {
+      handleApiError(e, notifyRef.current, 'Не удалось запустить обновление кластера');
+    } finally {
+      setUpdating(false);
+    }
+  }, [load, updating]);
+
   useEffect(() => {
     load();
     return () => { request.current?.abort(); request.current = null; };
@@ -59,6 +74,6 @@ export default function AdminSystemStatusPage() {
     };
   }, [load, auto]);
 
-  return <KubernetesClusterPanel data={data} loading={loading} error={error} auto={auto}
-    onAuto={() => setAuto(value => !value)} onRefresh={() => load()} />;
+  return <KubernetesClusterPanel data={data} loading={loading} updating={updating} error={error} auto={auto}
+    onAuto={() => setAuto(value => !value)} onRefresh={() => load()} onUpdate={updateCluster} />;
 }

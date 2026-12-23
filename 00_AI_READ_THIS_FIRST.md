@@ -27,11 +27,16 @@ CI never deploys onto hosts.
   same embedded etcd cluster. For `controlPlane:false` it starts `k3s-agent`.
 
 The join script never applies TaskForge workloads. There is no node-local
-Kubernetes application writer and no background reconciliation service.
-Re-running the master script is the explicit reconcile/enforce operation. The
-configured API endpoint remains the bootstrap server address: etcd membership is
-highly available, but transparent client API failover requires a separately
-reviewed VIP/load balancer and is not claimed here.
+Kubernetes application writer or background reconciliation service. The
+SuperAdmin cluster page has one explicit operation: it can request rolling
+restarts of cluster-labelled Deployments, DaemonSets and StatefulSets in the
+application namespace using their current image references. It cannot change
+images, apply a release bundle, or touch the database namespace or K3s control
+plane. Deploying a new immutable release and closed-world reconciliation still
+require an explicit master-script run. The configured API endpoint remains the
+bootstrap server address: etcd membership is highly available, but transparent
+client API failover requires a separately reviewed VIP/load balancer and is not
+claimed here.
 
 `deploy/cluster.example.json` and `deploy/images.example.json` are non-secret
 examples. Copy them outside the source tree or to ignored `deploy/cluster.json`

@@ -320,7 +320,8 @@ server {
   listen 8080;
   http2 on;
   server_name _;
-  resolver __DNS__ valid=10s ipv6=off;
+  # Kubernetes Service ClusterIPs are stable; cache longer to tolerate brief DNS packet loss.
+  resolver __DNS__ valid=60s ipv6=off;
   resolver_timeout 5s;
   client_max_body_size 80m;
   absolute_redirect off;

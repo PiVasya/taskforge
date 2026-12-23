@@ -24,10 +24,14 @@ internal static class PersistentDatabasePool
         var connection = new NpgsqlConnectionStringBuilder(connectionString);
         if (config.GetValue("Database:RequirePgEdge", false))
         {
-            var localHost = config["Database:LocalHost"];
-            if (string.IsNullOrWhiteSpace(localHost))
-                throw new InvalidOperationException("Database:LocalHost is required for the local pgEdge route.");
-            connection.Host = localHost;
+            // Most APIs use their node-local pgEdge primary. Execution queue
+            // leases are different: claims must serialize on one PostgreSQL
+            // instance because a row lock on one Spock primary cannot fence a
+            // concurrent claim on another primary.
+            var host = config["Database:WriterHost"] ?? config["Database:LocalHost"];
+            if (string.IsNullOrWhiteSpace(host))
+                throw new InvalidOperationException("Database:LocalHost or Database:WriterHost is required for the pgEdge route.");
+            connection.Host = host;
         }
         var builder = new NpgsqlDataSourceBuilder(connection.ConnectionString);
         var retained = RetainedConnections(config, desired);

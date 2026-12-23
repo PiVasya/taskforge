@@ -18,6 +18,16 @@ const clone=value=>structuredClone(value);
 const dns=value=>typeof value==='string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
 const assert=(ok,message)=>{if(!ok)throw new Error(message);};
 const immutable=image=>typeof image==='string' && /^ghcr\.io\/pivasya\/taskforge-k3s-lab\/[a-z0-9-]+(?::[a-f0-9]{40}|@sha256:[a-f0-9]{64})$/.test(image);
+function privateIpv4Cidr(value){
+ const match=/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(value||'');
+ if(!match)return false;
+ const octets=match.slice(1,5).map(Number),prefix=Number(match[5]);
+ if(octets.some(n=>n<0||n>255)||prefix<8||prefix>32)return false;
+ const [a,b,c,d]=octets,number=((a<<24)|(b<<16)|(c<<8)|d)>>>0;
+ const mask=prefix===0?0:(0xffffffff<<(32-prefix))>>>0;
+ const privateRange=a===10 || a===172&&b>=16&&b<=31 || a===192&&b===168;
+ return privateRange && ((number&mask)>>>0)===number;
+}
 
 export function workloadName(name,node){
  const full=`${name}--${node}`;
@@ -73,6 +83,13 @@ export function validateClusterOptions(c,images){
  assert(!url.username&&!url.password&&!url.search&&!url.hash&&url.pathname==='/'&&
   (url.protocol==='https:' || (url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))),'publicUrl must be HTTPS (HTTP only for loopback)');
  if(c.gatewayVpnPort!==undefined)assert(url.protocol==='http:'&&['127.0.0.1','localhost'].includes(url.hostname),'VPN HTTP access is for an isolated loopback-configured lab only');
+ const proxyCidrs=c.gatewayProxyCidrs??[];
+ assert(Array.isArray(proxyCidrs)&&proxyCidrs.every(privateIpv4Cidr)&&new Set(proxyCidrs).size===proxyCidrs.length,
+  'gatewayProxyCidrs must contain unique private IPv4 CIDRs');
+ if(c.gatewayNodePort!==undefined){
+  assert(Number.isInteger(c.gatewayNodePort)&&c.gatewayNodePort>=30000&&c.gatewayNodePort<=32767,'Invalid gatewayNodePort');
+  assert(proxyCidrs.length>0,'gatewayNodePort requires explicit gatewayProxyCidrs');
+ }
  for(const name of ['postgres','mysql'])assert(new RegExp(`^(?:docker.io/library/)?${name}@sha256:[a-f0-9]{64}$`).test(c.sqlImages?.[name]||''),'Student SQL images must be immutable digests');
  const expected=localImageNames('all-api');
  assert(images&&typeof images==='object'&&!Array.isArray(images)&&JSON.stringify(Object.keys(images).sort())===JSON.stringify(expected),'Release image inventory must contain the complete application set');
@@ -300,10 +317,14 @@ function nodeLocalFiles(files,c){
   policy('file-audit-isolation',control('audit'),{ingress:[],egress:[{to:[{podSelector:scope}],ports:tcp(8333)},dnsEgress]}));
 }
 
-function configuredGateway(source, publicUrl){
+function configuredGateway(source, publicUrl, trustedProxyCidrs=[]){
  const origin=new URL(publicUrl),https=origin.protocol==='https:',port=origin.port||(https?'443':'80');
  // The public origin is operator configuration, never a request-supplied
  // forwarding header. This works behind TLS termination and over loopback HTTP.
+ if(trustedProxyCidrs.length){
+  const trusted=trustedProxyCidrs.map(cidr=>`  set_real_ip_from ${cidr};`).join('\n');
+  source=source.replace('  server_name _;',`  server_name _;\n${trusted}\n  real_ip_header X-Forwarded-For;\n  real_ip_recursive off;`);
+ }
  const map=(name,value)=>`map $host ${name} {\n  default "${value}";\n}`;
  return source.replace('# One-node K3s direct HTTP edge. Never trust client-supplied forwarding headers.',
    '# Single-cluster edge. Public origin comes from cluster.json, never forwarding headers.')
@@ -356,7 +377,7 @@ export function buildClusterManifests(config,imageMap){
  const appConfig=files.infra.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='taskforge-app-config');
  const pgEdgeDatabase=config.database?.engine==='pgedge';
  Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',Database__RequirePgEdge:String(pgEdgeDatabase),Database__LocalIdentityReadEnabled:String(pgEdgeDatabase),AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
-  KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,
+  KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,KubernetesTelemetry__ClusterName:config.clusterName,
   KubernetesTelemetry__DatabaseEngine:config.database.engine,
   S3__PublicEndpoint:config.publicUrl.replace(/\/$/,''),Jwt__Issuer:`TaskForge/${config.clusterName}`,Jwt__Audience:`TaskForge/${config.clusterName}`});
  if(pgEdgeDatabase){
@@ -380,6 +401,11 @@ export function buildClusterManifests(config,imageMap){
   // Rating projects one durable stream; its existing singleton semantics stay.
   const item=clone(obj);pin(podOf(item),config.storageNode);return [item];
  });
+ const appConfigHash=createHash('sha256').update(JSON.stringify(appConfig.data)).digest('hex');
+ for(const obj of files.apps.filter(item=>['Deployment','DaemonSet'].includes(item.kind))){
+  obj.spec.template.metadata.annotations={...(obj.spec.template.metadata.annotations||{}),
+   'taskforge.io/app-config-sha256':appConfigHash};
+ }
  files.web=files.web.map(obj=>obj.kind==='Deployment'?asDaemonSet(obj):obj);
  // APIs exist on every full-API node. Avoid routing a local hop through another
  // country, but retain healthy remote endpoints on rollout/node loss and for
@@ -398,6 +424,7 @@ export function buildClusterManifests(config,imageMap){
  for(const obj of files.infra)if(podOf(obj))pin(podOf(obj),config.storageNode);
  if(pgEdgeDatabase){
   const localHost=`${config.database.appName}-$(TASKFORGE_NODE_NAME)-rw.${config.dbNamespace}.svc.${config.clusterDomain}`;
+  const writerHost=`${config.database.appName}-${config.storageNode}-rw.${config.dbNamespace}.svc.${config.clusterDomain}`;
   for(const object of [...files.jobs,...files.apps]){
    const pod=podOf(object);if(!pod)continue;
    for(const container of [...(pod.initContainers||[]),...(pod.containers||[])]){
@@ -406,6 +433,8 @@ export function buildClusterManifests(config,imageMap){
     container.env=[...(container.env||[]),
      {name:'TASKFORGE_NODE_NAME',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}},
      {name:'Database__LocalHost',value:localHost}];
+    if(object.kind==='DaemonSet'&&object.metadata.name==='execution-api')
+     container.env.push({name:'Database__WriterHost',value:writerHost});
    }
   }
  }
@@ -415,7 +444,7 @@ export function buildClusterManifests(config,imageMap){
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
  const rawSite=rebase(renderGatewayConfig(minecraftEnabled,true),config);
- const site=configuredGateway(rawSite,config.publicUrl);
+ const site=configuredGateway(rawSite,config.publicUrl,config.gatewayProxyCidrs||[]);
  // The ordinary gateway DaemonSet uses its own node identity from the
  // Downward API. VPN gateways render the same header as a fixed literal.
  const gatewayContainer=podOf(gateway).containers[0];
@@ -452,16 +481,25 @@ export function buildClusterManifests(config,imageMap){
   assert(Number.isInteger(config.gatewayNodePort)&&config.gatewayNodePort>=30000&&config.gatewayNodePort<=32767,'Invalid gatewayNodePort');
   const service=files.web.find(x=>x.kind==='Service'&&x.metadata.name==='local-gateway');
   service.spec.type='NodePort';service.spec.externalTrafficPolicy='Local';service.spec.ports[0].nodePort=config.gatewayNodePort;
+  const allowed=[...config.nodes.filter(n=>n.roles.fullApi).map(n=>n.vpnAddress+'/32'),...(config.gatewayProxyCidrs||[])];
   files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'gateway-http-ingress',namespace:config.namespace},
-   spec:{podSelector:{matchLabels:{app:'local-gateway'}},policyTypes:['Ingress'],ingress:[{ports:[{protocol:'TCP',port:8080}]}]}});
+   spec:{podSelector:{matchLabels:{app:'local-gateway'}},policyTypes:['Ingress'],ingress:[{from:allowed.map(cidr=>({ipBlock:{cidr}})),ports:[{protocol:'TCP',port:8080}]}]}});
  }
  // Observability sees local Pods, storage claims and (only for pgEdge) CNPG
  // Cluster resources. Only the pgEdge profile queries the CNPG CRD.
+ const rolloutWorkloadNames=[...files.infra,...files.apps,...files.web]
+  .filter(o=>o.metadata.namespace===config.namespace&&['Deployment','DaemonSet','StatefulSet'].includes(o.kind))
+  .map(o=>o.metadata.name).sort();
  for(const r of files.infra.filter(r=>r.kind==='Role'&&r.metadata.name.endsWith('observability-read'))){
   for(const rule of r.rules){
    if(rule.apiGroups.includes('apps')&&!rule.resources.includes('daemonsets'))rule.resources.push('daemonsets');
    if(rule.apiGroups.includes('')&&rule.resources.includes('pods')&&!rule.resources.includes('persistentvolumeclaims'))rule.resources.push('persistentvolumeclaims');
   }
+  // The cluster page can explicitly request a rolling restart of this
+  // cluster's managed application workloads. Keep the write scope in the app
+  // namespace and limited to Pod-template patches; the DB namespace stays read-only.
+  if(r.metadata.namespace===config.namespace&&rolloutWorkloadNames.length)
+   r.rules.push({apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],resourceNames:rolloutWorkloadNames,verbs:['patch']});
   if(pgEdgeDatabase&&r.metadata.namespace===config.dbNamespace)r.rules.push({apiGroups:['postgresql.cnpg.io'],resources:['clusters'],verbs:['get','list']});
  }
  for(const job of files.jobs){

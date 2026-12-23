@@ -5,6 +5,14 @@ export async function getSystemStatus({ signal } = {}) {
   return data;
 }
 
+export async function updateKubernetesCluster({ signal } = {}) {
+  const { data } = await api.post('/api/admin/cluster/update', {}, {
+    signal,
+    timeout: 2 * 60 * 1000,
+  });
+  return data;
+}
+
 function downloadFileName(response, fallback) {
   const disposition = response.headers?.['content-disposition'] || '';
   const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];

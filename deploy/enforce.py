@@ -9,7 +9,7 @@ from config import require
 ROOT_DELETE_ORDER = ("Deployment", "DaemonSet", "Job", "Service", "NetworkPolicy", "ConfigMap",
                      "ServiceAccount", "Role", "RoleBinding")
 ROOT_DELETE = set(ROOT_DELETE_ORDER)
-CHILD_DELETE = {"ReplicaSet", "Pod"}
+CHILD_DELETE = {"ReplicaSet", "Pod", "ControllerRevision"}
 PROTECTED = {"Secret", "PersistentVolumeClaim", "PersistentVolume", "StatefulSet"}
 EXTERNAL = {("ConfigMap", "kube-root-ca.crt"), ("ServiceAccount", "default"),
             ("Secret", "taskforge-app-secrets"), ("Secret", "taskforge-s3-secrets"),
@@ -65,7 +65,7 @@ def plan(desired, observed, app_namespace, db_namespace):
         if (kind, name) in EXTERNAL or kind == "Event":
             generated.append({**public(item), "reason": "explicit platform default or event"})
             continue
-        if kind in ("ReplicaSet", "Pod") and owned_by_desired(item, by_uid, desired_uids):
+        if kind in CHILD_DELETE and owned_by_desired(item, by_uid, desired_uids):
             generated.append({**public(item), "reason": "controller owner UID chain reaches desired workload"})
             continue
         if kind == "Endpoints" and name in desired_services:
@@ -102,7 +102,7 @@ def discover(kube, namespace):
     for api_version, resource in sorted(resources, key=lambda x: (x[0], x[1]["name"])):
         if not resource.get("namespaced") or "/" in resource["name"] or "list" not in resource.get("verbs", []):
             continue
-        result.extend(kube.list_metadata(api_version, resource["name"], namespace))
+        result.extend(kube.list_metadata(api_version, resource["name"], namespace, resource["kind"]))
     return result
 
 

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib import error as urlerror, parse as urlparse, request as urlrequest
 from urllib.parse import urlsplit
 
 from config import effective, labels, load, load_images, node, require
@@ -59,6 +60,50 @@ def installer(c):
     except Exception:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
+
+
+def verify_registry_images(images):
+    accept = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
+              "application/vnd.docker.distribution.manifest.list.v2+json, "
+              "application/vnd.docker.distribution.manifest.v2+json")
+    for name, image in sorted(images.items()):
+        reference = image.removeprefix("ghcr.io/")
+        if "@" in reference:
+            repository, digest = reference.split("@", 1)
+            tag = digest
+        else:
+            repository, tag = reference.rsplit(":", 1)
+        token_url = "https://ghcr.io/token?" + urlparse.urlencode({
+            "service": "ghcr.io", "scope": "repository:" + repository + ":pull"})
+        try:
+            with registry_open(token_url) as response:
+                token = json.load(response).get("token")
+            require(isinstance(token, str) and token, "GHCR did not issue a pull token for " + name)
+            request = urlrequest.Request(
+                "https://ghcr.io/v2/" + repository + "/manifests/" + tag, method="HEAD",
+                headers={"Authorization": "Bearer " + token, "Accept": accept})
+            with registry_open(request) as response:
+                require(response.status == 200, "GHCR returned HTTP " + str(response.status) + " for " + name)
+        except urlerror.HTTPError as error:
+            if error.code == 404:
+                raise ValueError("Immutable GHCR image reference does not exist: " + name + " -> " + image) from error
+            raise ValueError("GHCR image preflight failed for " + name + " with HTTP " + str(error.code)) from error
+        except (urlerror.URLError, TimeoutError, OSError) as error:
+            raise ValueError("Could not verify GHCR image " + name + ": " + str(error)) from error
+
+
+def registry_open(request):
+    last_error = None
+    for attempt in range(3):
+        try:
+            return urlrequest.urlopen(request, timeout=20)
+        except urlerror.HTTPError:
+            raise
+        except (urlerror.URLError, TimeoutError, OSError) as error:
+            last_error = error
+            if attempt < 2:
+                time.sleep(attempt + 1)
+    raise last_error
 
 
 def install_k3s(c, mode):
@@ -122,10 +167,169 @@ def write_k3s_config(c, n, mode):
         else:
             lines.append(f"{key}: {json.dumps(str(value))}")
     target = K3S_ROOT / "config.yaml"
+    content = "\n".join(lines) + "\n"
+    if target.is_file() and target.read_text(encoding="utf-8") == content:
+        target.chmod(0o600)
+        return False
     temporary = target.with_name(".config.yaml.tmp")
-    temporary.write_text("\n".join(lines) + "\n")
+    temporary.write_text(content)
     temporary.chmod(0o600)
     os.replace(temporary, target)
+    return True
+
+
+def write_host_file(path, content, ownership_marker):
+    path = Path(path)
+    require(not path.is_symlink(), "Refusing to replace a symlink: " + str(path))
+    if path.exists():
+        require(path.is_file(), "Refusing to replace a non-file: " + str(path))
+        existing = path.read_text(encoding="utf-8")
+        require(ownership_marker in existing, "Refusing to replace unmanaged host configuration: " + str(path))
+        if existing == content:
+            return False
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+    return True
+
+
+def ensure_ufw_flannel(c, n):
+    ufw = shutil.which("ufw")
+    if not ufw:
+        return
+    status = subprocess.run([ufw, "status"], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, check=False, timeout=30)
+    if status.returncode or not status.stdout.startswith("Status: active"):
+        return
+    for peer in c["nodes"]:
+        if peer["name"] == n["name"] or not peer.get("enabled", True):
+            continue
+        # `ufw status` prints peer rules in a different order than the CLI
+        # arguments (and drops the optional comment), so match the actual
+        # interface, UDP port, allow action, and peer address as tokens.
+        expected = f'8472/udp on {c["vpnInterface"]}'
+        present = any(expected in line and "ALLOW" in line and
+                      any(peer["vpnAddress"] in token for token in line.split())
+                      for line in status.stdout.splitlines())
+        if present:
+            continue
+        run([ufw, "allow", "in", "on", c["vpnInterface"], "proto", "udp", "from", peer["vpnAddress"],
+             "to", "any", "port", "8472", "comment", "TaskForge K3s Flannel"], timeout=30)
+        status.stdout += f'\n{expected} ALLOW {peer["vpnAddress"]}'
+
+
+def ensure_firewalld_pod_mesh(c):
+    firewall = shutil.which("firewall-cmd")
+    if not firewall:
+        return
+    state = subprocess.run([firewall, "--state"], text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, check=False, timeout=30)
+    if state.returncode or state.stdout.strip() != "running":
+        return
+    policies = run([firewall, "--get-policies"], capture=True, timeout=30).split()
+    permanent = run([firewall, "--permanent", "--get-policies"], capture=True, timeout=30).split()
+    policy = ("taskforge-k3s-db" if "taskforge-k3s-db" in policies or "taskforge-k3s-db" in permanent
+              else "taskforge-k3s-pod-mesh")
+    policy_changed = False
+    if policy not in permanent:
+        run([firewall, "--permanent", "--new-policy=" + policy], timeout=30)
+        zone = run([firewall, "--get-default-zone"], capture=True, timeout=30).strip()
+        require(zone, "firewalld returned an empty default zone")
+        run([firewall, "--permanent", "--policy=" + policy, "--add-ingress-zone=" + zone], timeout=30)
+        run([firewall, "--permanent", "--policy=" + policy, "--add-egress-zone=" + zone], timeout=30)
+        policy_changed = True
+    elif policy not in policies:
+        policy_changed = True
+    rule = (f'rule family="ipv4" source address="{c["podCIDR"]}" '
+            f'destination address="{c["podCIDR"]}" accept')
+    permanent_rules = run([firewall, "--permanent", "--policy=" + policy, "--list-rich-rules"],
+                          capture=True, timeout=30).splitlines()
+    if rule not in permanent_rules:
+        run([firewall, "--permanent", "--policy=" + policy, "--add-rich-rule=" + rule], timeout=30)
+        policy_changed = True
+    if policy_changed:
+        run([firewall, "--reload"], timeout=30)
+    runtime_rules = run([firewall, "--policy=" + policy, "--list-rich-rules"],
+                        capture=True, timeout=30).splitlines()
+    if rule not in runtime_rules:
+        run([firewall, "--policy=" + policy, "--add-rich-rule=" + rule], timeout=30)
+
+
+def k3s_wireguard_dropin(vpn_interface):
+    require(isinstance(vpn_interface, str) and vpn_interface and
+            all(ch.isalnum() or ch in "_.-" for ch in vpn_interface), "Invalid WireGuard interface")
+    vpn_unit = f"wg-quick@{vpn_interface}.service"
+    return ("# Managed by TaskForge deploy/cluster.py\n"
+            "[Unit]\n"
+            f"Requires={vpn_unit}\n"
+            f"After={vpn_unit}\n"
+            f"PartOf={vpn_unit}\n")
+
+
+def ensure_host_network(c, n):
+    nft = shutil.which("nft")
+    require(nft is not None, "nft is required to restrict K3s Flannel VXLAN")
+    peers = sorted(x["vpnAddress"] for x in c["nodes"]
+                   if x["name"] != n["name"] and x.get("enabled", True))
+    require(peers, "K3s Flannel needs at least one enabled peer")
+    peer_set = ", ".join(peers)
+    guard = ("table inet taskforge_flannel_guard {\n"
+             "  chain input {\n"
+             "    type filter hook input priority -10; policy accept;\n"
+             f'    iifname "{c["vpnInterface"]}" ip saddr {{ {peer_set} }} '
+             f'ip daddr {n["vpnAddress"]} udp dport 8472 accept\n'
+             "    udp dport 8472 drop\n"
+             "  }\n"
+             "}\n")
+    unit = ("[Unit]\n"
+            "Description=TaskForge VPN-only Flannel input guard\n"
+            "Before=k3s.service k3s-agent.service\n"
+            "\n[Service]\n"
+            "Type=oneshot\n"
+            "RemainAfterExit=yes\n"
+            f"ExecStart={nft} -f /etc/taskforge-flannel-guard.nft\n"
+            f"ExecStop=-{nft} delete table inet taskforge_flannel_guard\n"
+            "\n[Install]\n"
+            "WantedBy=multi-user.target\n")
+    config_changed = write_host_file("/etc/taskforge-flannel-guard.nft", guard,
+                                     "table inet taskforge_flannel_guard")
+    unit_changed = write_host_file("/etc/systemd/system/taskforge-flannel-guard.service", unit,
+                                   "Description=TaskForge VPN-only Flannel input guard")
+    # wg-quick removes the underlay link on restart; embedded Flannel must rebuild
+    # the remote pod routes, neighbors, and VXLAN FDB after the link returns.
+    vpn_dropin = k3s_wireguard_dropin(c["vpnInterface"])
+    systemd_changed = unit_changed
+    systemd_root = Path("/etc/systemd/system")
+    for service in ("k3s.service", "k3s-agent.service"):
+        dropin_dir = systemd_root / (service + ".d")
+        dropin_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        systemd_changed |= write_host_file(dropin_dir / "taskforge-wireguard.conf", vpn_dropin,
+                                           "# Managed by TaskForge deploy/cluster.py")
+    if systemd_changed:
+        run(["systemctl", "daemon-reload"], timeout=30)
+    service = "taskforge-flannel-guard.service"
+    active = subprocess.run(["systemctl", "is-active", "--quiet", service], check=False).returncode == 0
+    loaded = subprocess.run([nft, "list", "table", "inet", "taskforge_flannel_guard"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False).returncode == 0
+    if active and (config_changed or unit_changed or not loaded):
+        run(["systemctl", "restart", service], timeout=30)
+    elif not active:
+        if loaded:
+            subprocess.run([nft, "delete", "table", "inet", "taskforge_flannel_guard"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=15)
+        run(["systemctl", "enable", "--now", service], timeout=30)
+    else:
+        run(["systemctl", "enable", service], timeout=30)
+    ensure_ufw_flannel(c, n)
+    ensure_firewalld_pod_mesh(c)
 
 
 def setup_kubeconfig(c):
@@ -203,11 +407,65 @@ def objects(desired):
     return json.loads((desired / "inventory.json").read_text())["resources"]
 
 
+def apply_migration_jobs(c, kube, desired):
+    raw = (desired / "02-migrations.json.yaml").read_text(encoding="utf-8")
+    jobs = [json.loads(document) for document in raw.split("\n---\n") if document.strip()]
+    jobs = [x for x in jobs if x["kind"] == "Job" and x.get("metadata", {}).get("namespace") == c["namespace"]]
+    pending = []
+    for wanted in jobs:
+        name = wanted["metadata"]["name"]
+        current = kube.get("job", name, c["namespace"])
+        if current is None:
+            pending.append(wanted)
+            continue
+        current_metadata = current.get("metadata", {})
+        current_labels = current_metadata.get("labels", {})
+        expected_labels = wanted["metadata"].get("labels", {})
+        require(all(current_labels.get(key) == value for key, value in expected_labels.items()),
+                "Refusing to adopt a foreign migration Job: " + name)
+        conditions = current.get("status", {}).get("conditions", [])
+        failed = any(x.get("type") in ("Failed", "FailureTarget") and x.get("status") == "True"
+                     for x in conditions)
+        if failed:
+            require(current_metadata.get("uid"), "Failed migration Job has no UID: " + name)
+            kube.delete_exact({"apiVersion": current.get("apiVersion", "batch/v1"), "kind": "Job",
+                               "resource": "jobs", "namespace": c["namespace"], "name": name,
+                               "uid": current_metadata.get("uid")})
+            deadline = time.monotonic() + 60
+            while kube.get("job", name, c["namespace"]) is not None:
+                require(time.monotonic() < deadline, "Failed migration Job did not delete: " + name)
+                time.sleep(1)
+            pending.append(wanted)
+    if pending:
+        payload = {"apiVersion": "v1", "kind": "List", "items": pending}
+        kube.run("apply", "-f", "-", data=json.dumps(payload), timeout=300)
+
+
 def wait_ready(c, kube, desired, *, workloads=True):
     inventory = json.loads((desired / "inventory.json").read_text())
     for job in [x for x in inventory["resources"] if x["kind"] == "Job"]:
-        kube.run("-n", c["namespace"], "wait", "--for=condition=Complete", "job/" + job["name"],
-                 "--timeout=15m", timeout=960)
+        name = job["name"]
+        deadline = time.monotonic() + 15 * 60
+        while True:
+            try:
+                kube.run("-n", c["namespace"], "wait", "--for=condition=Complete", "job/" + name,
+                         "--timeout=2s", timeout=5)
+                break
+            except ValueError:
+                observed = json.loads(kube.run("-n", c["namespace"], "get", "job", name, "-o", "json"))
+            conditions = observed.get("status", {}).get("conditions", [])
+            failed = next((x for x in conditions
+                           if x.get("type") in ("Failed", "FailureTarget") and x.get("status") == "True"), None)
+            if failed:
+                reason = failed.get("reason", "JobFailed")
+                message = failed.get("message", "No failure details from the Job controller")
+                raise ValueError(f'Kubernetes Job {name} failed ({reason}): {message}')
+            complete = any(x.get("type") == "Complete" and x.get("status") == "True" for x in conditions)
+            if complete:
+                break
+            if time.monotonic() >= deadline:
+                raise ValueError(f'Kubernetes Job {name} did not complete within 15 minutes')
+            time.sleep(1)
     if workloads:
         for item in inventory["resources"]:
             if item["kind"] in ("Deployment", "DaemonSet") and item.get("namespace") == c["namespace"]:
@@ -248,6 +506,40 @@ def await_system(kube):
             time.sleep(3)
 
 
+def reconcile_core_dns(c, kube):
+    api_nodes = [n for n in effective(c)["nodes"] if n["roles"]["fullApi"]]
+    replicas = len(api_nodes)
+    require(replicas > 0, "CoreDNS needs at least one active full-API node")
+    node_selector = {"kubernetes.io/os": "linux", "taskforge.io/full-api": "true"}
+    current = json.loads(kube.run("-n", "kube-system", "get", "deployment", "coredns", "-o", "json"))
+    spec = current.get("spec", {})
+    template_spec = spec.get("template", {}).get("spec", {})
+    existing_selector = template_spec.get("nodeSelector", {})
+    topology_spread = copy.deepcopy(template_spec.get("topologySpreadConstraints", []))
+    host_spread = {"labelSelector": {"matchLabels": {"k8s-app": "kube-dns"}}, "maxSkew": 1,
+                   "minDomains": replicas, "topologyKey": "kubernetes.io/hostname",
+                   "whenUnsatisfiable": "DoNotSchedule"}
+    host_index = next((i for i, constraint in enumerate(topology_spread)
+                       if constraint.get("topologyKey") == "kubernetes.io/hostname"), None)
+    if host_index is None:
+        topology_spread.append(host_spread)
+    else:
+        topology_spread[host_index] = host_spread
+    if (spec.get("replicas") != replicas or
+            any(existing_selector.get(k) != v for k, v in node_selector.items()) or
+            template_spec.get("topologySpreadConstraints", []) != topology_spread):
+        patch = {"spec": {"replicas": replicas,
+                          "template": {"spec": {"nodeSelector": {**existing_selector, **node_selector},
+                                                  "topologySpreadConstraints": topology_spread}}}}
+        kube.run("-n", "kube-system", "patch", "deployment", "coredns", "--type=merge",
+                 "--patch", json.dumps(patch, separators=(",", ":")))
+    kube.run("-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=3m", timeout=195)
+    current = json.loads(kube.run("-n", "kube-system", "get", "deployment", "coredns", "-o", "json"))
+    ready = current.get("status", {}).get("readyReplicas", 0)
+    require(ready >= replicas, f"CoreDNS has {ready} Ready replicas; expected {replicas}")
+    return {"replicas": replicas, "ready": ready}
+
+
 def command_init(args):
     require(os.geteuid() == 0, "init-master must run as root")
     c = load(args.config)
@@ -257,11 +549,15 @@ def command_init(args):
     images = None if args.host_only else load_images(args.images)
     for command in ("python3", "node", "kubectl", "helm", "openssl", "systemctl"):
         require(shutil.which(command) is not None, "Missing dependency: " + command)
+    if images is not None:
+        verify_registry_images(images)
     guard_host(c, control, "server")
-    write_k3s_config(c, control, "server")
-    if subprocess.run(["systemctl", "is-active", "--quiet", "k3s"], check=False).returncode != 0:
+    ensure_host_network(c, control)
+    config_changed = write_k3s_config(c, control, "server")
+    active = subprocess.run(["systemctl", "is-active", "--quiet", "k3s"], check=False).returncode == 0
+    if not active:
         install_k3s(c, "server")
-    else:
+    elif config_changed:
         run(["systemctl", "restart", "k3s"], timeout=120)
     kube = setup_kubeconfig(c)
     deadline = time.monotonic() + 180
@@ -281,6 +577,7 @@ def command_init(args):
         print("PASS: embedded-etcd bootstrap server is ready. Join the other control-plane servers and agents, then rerun without --host-only.")
         return
     require_ready_control_planes(c, kube)
+    dns = reconcile_core_dns(c, kube)
     Secrets(c, kube, STATE).ensure_all()
     database_config = copy.deepcopy(c)
     database_config["kubeconfig"] = str(STATE / "kubeconfig")
@@ -292,13 +589,13 @@ def command_init(args):
     with tempfile.TemporaryDirectory(prefix="taskforge-render-") as temporary:
         desired = render(effective(c), images, Path(temporary))
         kube.apply(desired / "01-infra.json.yaml")
-        kube.apply(desired / "02-migrations.json.yaml")
+        apply_migration_jobs(c, kube, desired)
         wait_ready(c, kube, desired, workloads=False)
         kube.apply(desired / "03-apis.json.yaml")
         kube.apply(desired / "04-web.json.yaml")
         wait_ready(c, kube, desired)
         result = execute(kube, c, objects(desired), apply_deletes=True)
-    print("PASS: desired applied; deleted stale stateless roots=" + str(len(result["delete"])) +
+    print("PASS: CoreDNS Ready replicas=" + str(dns["ready"]) + "; desired applied; deleted stale stateless roots=" + str(len(result["delete"])) +
           "; protected database/stateful objects=" + str(len(result["protected"])))
 
 
@@ -310,6 +607,7 @@ def command_join(args):
     local_vpn(c, n)
     mode = "server" if n["roles"]["controlPlane"] else "agent"
     guard_host(c, n, mode)
+    ensure_host_network(c, n)
     coordinator = args.coordinator or c["controlPlaneNode"] + "@" + c["controlPlaneNode"]
     if "@" not in coordinator:
         coordinator = args.ssh_user + "@" + next(x["vpnAddress"] for x in c["nodes"] if x["name"] == c["controlPlaneNode"])
@@ -322,15 +620,32 @@ def command_join(args):
         require(token_path.read_text().strip() == token, "Existing K3s token differs; refusing cluster merge")
     else:
         write_private(token_path, token + "\n")
-    write_k3s_config(c, n, mode)
+    config_changed = write_k3s_config(c, n, mode)
     service = "k3s" if mode == "server" else "k3s-agent"
-    if subprocess.run(["systemctl", "is-active", "--quiet", service], check=False).returncode != 0:
+    active = subprocess.run(["systemctl", "is-active", "--quiet", service], check=False).returncode == 0
+    if not active:
         install_k3s(c, mode)
-    else:
+    elif config_changed:
         run(["systemctl", "restart", service], timeout=120)
     run(["systemctl", "is-active", "--quiet", service], timeout=30)
     role = "embedded-etcd control-plane server" if mode == "server" else "agent"
     print("PASS: K3s " + role + " is active. No TaskForge workload was applied by this node.")
+
+
+def command_host_network(args):
+    require(os.geteuid() == 0, "host-network must run as root")
+    c = load(args.config)
+    n = node(c, socket.gethostname())
+    local_vpn(c, n)
+    mode = "server" if n["roles"]["controlPlane"] else "agent"
+    marker = identity_path()
+    require(marker.is_file(), "TaskForge K3s identity is missing; use init-master or join-node first")
+    private(marker)
+    identity = json.loads(marker.read_text())
+    require(identity.get("clusterId") == c["clusterId"] and identity.get("node") == n["name"] and
+            identity.get("mode") == mode, "This host belongs to another TaskForge K3s installation")
+    ensure_host_network(c, n)
+    print("PASS: TaskForge Flannel guard and host firewall rules reconciled for " + n["name"])
 
 
 def command_render(args):
@@ -352,7 +667,8 @@ def command_audit(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name, handler in (("init", command_init), ("join", command_join), ("render", command_render), ("audit", command_audit)):
+    for name, handler in (("init", command_init), ("join", command_join), ("host-network", command_host_network),
+                          ("render", command_render), ("audit", command_audit)):
         p = sub.add_parser(name)
         p.set_defaults(handler=handler)
         p.add_argument("--config", default=str(HERE / "cluster.json"))
@@ -372,7 +688,13 @@ def main(argv=None):
         args.handler(args)
         return 0
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
-        print("BLOCKED: " + (str(error) if isinstance(error, ValueError) else type(error).__name__), file=sys.stderr)
+        if isinstance(error, ValueError):
+            detail = str(error)
+        elif isinstance(error, KeyError):
+            detail = "missing field " + repr(error.args[0])
+        else:
+            detail = type(error).__name__
+        print("BLOCKED: " + detail, file=sys.stderr)
         return 2
 
 

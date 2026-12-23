@@ -38,6 +38,15 @@ CERT_MANAGER_CHART = 'oci://quay.io/jetstack/charts/cert-manager'
 CLUSTER_ANNOTATION = 'taskforge.io/cluster-id'
 APP_OWNER = 'taskforge.io/use'
 APP_NAME = 'k3s-v2'
+REPLICATION_TIMEOUTS = {'wal_receiver_timeout': '30min', 'wal_sender_timeout': '30min'}
+POSTGRES_REPLICATION_SETTINGS = {
+    **REPLICATION_TIMEOUTS,
+    # Keep conflict resolution active, but don't persist full local/remote row
+    # images for every resolved conflict in spock.resolutions.
+    'spock.save_resolutions': 'off',
+}
+REPLICATION_MAX_LAG_BYTES = 64 * 1024 * 1024
+REPLICATION_CATCHUP_TIMEOUT_SECONDS = 2 * 60 * 60
 
 
 def load_config(path):
@@ -47,7 +56,9 @@ def load_config(path):
     require(c.get('database', {}).get('engine') == 'pgedge', 'This manager only operates database.engine=pgedge')
     d = c['database']
     require(d.get('mode') == 'new',
-            'pgEdge bootstrap only creates a new empty target; import from the existing TaskForge PostgreSQL is a separate step')
+            'pgEdge bootstrap only creates a new empty target; when importing existing data, '
+            'restore each snapshot to exactly one primary after the mesh is ready and let Spock replicate it; '
+            'never restore the same snapshot independently to all three primaries')
     require(d.get('chartVersion') == '1.2.0' and d.get('cnpgChartVersion') == '0.30.0'
             and d.get('certManagerVersion') == 'v1.21.3', 'Unreviewed pgEdge operator/chart version')
     require(isinstance(d.get('release'), str) and NAME.fullmatch(d['release']), 'Invalid pgEdge release name')
@@ -132,6 +143,11 @@ def values(c):
                 'max_logical_replication_workers': '32',
                 'max_active_replication_origins': '32',
                 'track_commit_timestamp': 'on',
+                # Large one-time imports can keep Spock in its output callback
+                # longer than 60s. The sender then disconnects before the
+                # transaction commits and the subscriber retries it from the
+                # last durable LSN. Give each channel a bounded 30m window.
+                **POSTGRES_REPLICATION_SETTINGS,
                 # PostgreSQL 18.6+ requires an explicit allowlist for logical decoding.
                 'output_plugin_libraries': 'pgoutput,test_decoding,spock_output',
                 'spock.enable_ddl_replication': 'on',
@@ -319,7 +335,8 @@ def install_operators(c):
                 'Unrecorded cert-manager Helm release exists; refusing to adopt it')
         run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', 'cert-manager', CERT_MANAGER_CHART,
              '--version', d['certManagerVersion'], '--namespace', cert_ns, '--create-namespace',
-             '--set', 'crds.enabled=true', '--wait', '--timeout', '10m'], timeout=660,
+             '--set', 'crds.enabled=true', '--set', 'global.leaderElection.namespace=cert-manager',
+             '--wait', '--timeout', '10m'], timeout=660,
             label='Install pinned cert-manager', env=env)
         mark_state(c, 'certManagerReady')
     current = state(c)
@@ -380,6 +397,37 @@ def install_pgedge(c, credentials):
     policy = network_policy(c)
     kubectl(c, 'apply', '-f', '-', data=json.dumps(policy), label='Restrict PostgreSQL node networking')
     return state(c)
+
+
+def ensure_replication_settings_config(c):
+    """Reconcile reloadable WAL timeouts and Spock conflict-history logging."""
+    for node in c['databaseNodes']:
+        name = cluster_name(c, node)
+        raw = kubectl(c, '-n', c['dbNamespace'], 'get', 'clusters.postgresql.cnpg.io', name, '-o', 'json')
+        current = json.loads(raw).get('spec', {}).get('postgresql', {}).get('parameters', {})
+        changes = {key: value for key, value in POSTGRES_REPLICATION_SETTINGS.items()
+                   if current.get(key) != value}
+        if changes:
+            patch = {'spec': {'postgresql': {'parameters': changes}}}
+            kubectl(c, '-n', c['dbNamespace'], 'patch', 'clusters.postgresql.cnpg.io', name,
+                    '--type=merge', '--patch', json.dumps(patch),
+                    label='Reconcile PostgreSQL replication settings')
+    deadline = time.monotonic() + 180
+    while True:
+        mismatch = None
+        for node in c['databaseNodes']:
+            settings = psql(c, node, 'postgres',
+                            "SELECT (SELECT setting FROM pg_settings WHERE name='wal_receiver_timeout') || '|' || "
+                            "(SELECT setting FROM pg_settings WHERE name='wal_sender_timeout') || '|' || "
+                            "(SELECT setting FROM pg_settings WHERE name='spock.save_resolutions');")
+            if settings != '1800000|1800000|off':
+                mismatch = f'{node["name"]} ({settings})'
+                break
+        if not mismatch:
+            return
+        if time.monotonic() >= deadline:
+            raise ValueError('PostgreSQL replication settings did not reload to 30min/off: ' + mismatch)
+        time.sleep(2)
 
 
 def psql(c, node, database, query, *, timeout=120, script=False):
@@ -596,6 +644,7 @@ def ensure(c, credential_file):
                        'chartVersion': c['database']['chartVersion'], 'primaryCount': '3'})
         current = state(c)
     current = install_pgedge(c, credentials)
+    ensure_replication_settings_config(c)
     create_service_databases(c)
     verify(c, credentials)
     publish_connections(c, credentials)
@@ -677,7 +726,7 @@ def verify_nodes(c):
 
 
 def wait_for_replication(c):
-    deadline = time.monotonic() + 180
+    deadline = time.monotonic() + REPLICATION_CATCHUP_TIMEOUT_SECONDS
     while True:
         mismatch = None
         for node in c['databaseNodes']:
@@ -687,21 +736,41 @@ def wait_for_replication(c):
                                  'SELECT (SELECT count(*) FROM spock.node)::text || \'|\' || '
                                  '(SELECT count(*) FROM spock.subscription WHERE sub_enabled)::text || \'|\' || '
                                  "(SELECT count(*) FROM spock.sub_show_status() "
-                                 "WHERE status = 'replicating')::text;")
-                if inventory != '3|2|2':
-                    mismatch = f'{node["name"]}:{db} ({inventory})'
+                                 "WHERE status = 'replicating')::text || '|' || "
+                                 "(SELECT count(*) FILTER (WHERE r.state = 'streaming') "
+                                 'FROM pg_stat_replication r JOIN pg_replication_slots s ON s.active_pid = r.pid '
+                                 "WHERE s.database = current_database() AND s.slot_type = 'logical')::text || '|' || "
+                                 "coalesce((SELECT max(pg_wal_lsn_diff(pg_current_wal_lsn(), r.flush_lsn))::bigint "
+                                 'FROM pg_stat_replication r JOIN pg_replication_slots s ON s.active_pid = r.pid '
+                                 "WHERE s.database = current_database() AND s.slot_type = 'logical'),0)::text;")
+                try:
+                    nodes, enabled, active, streaming, lag = (int(value) for value in inventory.split('|'))
+                except (TypeError, ValueError):
+                    nodes, enabled, active, streaming, lag = 0, 0, 0, 0, REPLICATION_MAX_LAG_BYTES + 1
+                if (nodes != 3 or enabled != 2 or active != 2 or streaming != 2
+                        or lag > REPLICATION_MAX_LAG_BYTES):
+                    mismatch = (f'{node["name"]}:{db} '
+                                f'(nodes={nodes},enabled={enabled},active={active},streaming={streaming},'
+                                f'lagBytes={lag})')
                     break
             if mismatch:
                 break
         if not mismatch:
             return
         if time.monotonic() >= deadline:
-            raise ValueError('Spock full mesh did not become active on every database: ' + mismatch)
+            raise ValueError('Spock full mesh did not become active and catch up within 64 MiB: ' + mismatch)
         time.sleep(3)
 
 
 def verify(c, credentials=None):
     verify_nodes(c)
+    for node in c['databaseNodes']:
+        settings = psql(c, node, 'postgres',
+                        "SELECT (SELECT setting FROM pg_settings WHERE name='wal_receiver_timeout') || '|' || "
+                        "(SELECT setting FROM pg_settings WHERE name='wal_sender_timeout') || '|' || "
+                        "(SELECT setting FROM pg_settings WHERE name='spock.save_resolutions');")
+        require(settings == '1800000|1800000|off',
+                f'PostgreSQL replication settings must be 30min/30min/off on {node["name"]}, got {settings}')
     for node in c['databaseNodes']:
         for service in SERVICES:
             db, role = db_name(service), role_name(service)

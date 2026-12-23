@@ -76,19 +76,27 @@ internal static partial class ExecutionApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(new { id = job.Id, status = job.Status });
         });
 
-        app.MapPost("/api/internal/execution/jobs/{jobId:guid}/claim", async (Guid jobId, ComputeClaim request, ExecutionDbContext db, IConfiguration cfg, CancellationToken ct) =>
+        app.MapPost("/api/internal/execution/jobs/{jobId:guid}/claim", async (Guid jobId, ComputeClaim request, ExecutionDbContext db, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
         {
             if (!CodeExecutionLease.ValidWorker(request.WorkerId))
                 return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "EXECUTION_WORKER_REQUIRED" });
+            var logger = logs.CreateLogger("TaskForge.CodeQueue");
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var job = await db.ExecutionJobs.FromSqlInterpolated($"SELECT * FROM \"ExecutionJobs\" WHERE \"Id\"={jobId} FOR UPDATE").SingleOrDefaultAsync(ct);
             var now = await CodeExecutionLease.DatabaseNow(db, ct);
             var leaseSeconds = CodeExecutionLease.DurationSeconds(cfg);
             if (job is null || !CodeExecutionLease.TryClaim(job, request.Generation,
                 Math.Clamp(cfg.GetValue("ExecutionQueue:MaxAttempts", 3), 1, 10), request.WorkerId!, now, leaseSeconds))
+            {
+                logger.LogInformation("[TFQUEUE] CLAIM_REJECTED api={ApiInstance} worker={Worker} job={JobId} generation={Generation} jobFound={JobFound} actualAttempt={ActualAttempt} actualStatus={ActualStatus}",
+                    CodeQueueTrace.ApiInstance, request.WorkerId, jobId, request.Generation, job is not null,
+                    job?.AttemptCount, job?.Status ?? "missing");
                 return Microsoft.AspNetCore.Http.Results.Ok(new { job = (object?)null });
+            }
             await db.SaveChangesAsync(ct);
             await tx.CommitAsync(ct);
+            logger.LogInformation("[TFQUEUE] CLAIM_GRANTED api={ApiInstance} worker={Worker} job={JobId} generation={Generation} attempt={Attempt} leaseSeconds={LeaseSeconds}",
+                CodeQueueTrace.ApiInstance, request.WorkerId, jobId, request.Generation, job.AttemptCount, leaseSeconds);
             return Microsoft.AspNetCore.Http.Results.Ok(new { job = ToJobDto(job, leaseSeconds) });
         });
 
@@ -125,7 +133,12 @@ internal static partial class ExecutionApiEndpoints
             var job = await db.ExecutionJobs
                 .FromSqlInterpolated($"SELECT * FROM \"ExecutionJobs\" WHERE \"Id\" = {jobId} FOR UPDATE")
                 .SingleOrDefaultAsync(ct);
-            if (job == null) return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Execution job not found", code = "EXECUTION_JOB_NOT_FOUND" });
+            if (job == null)
+            {
+                logger.LogWarning("[TFQUEUE] COMPLETE_MISSING api={ApiInstance} worker={Worker} job={JobId} requestedAttempt={RequestedAttempt}",
+                    CodeQueueTrace.ApiInstance, worker, jobId, request.AttemptCount);
+                return Microsoft.AspNetCore.Http.Results.NotFound(new { message = "Execution job not found", code = "EXECUTION_JOB_NOT_FOUND" });
+            }
             if (job.Kind != ExecutionJobKinds.Legacy) return Microsoft.AspNetCore.Http.Results.Conflict(new { code = "EXECUTION_CAPABILITY_MISMATCH" });
             var now = await CodeExecutionLease.DatabaseNow(db, ct);
             var replay = CodeExecutionLease.IsCompletionReplay(job, request.AttemptCount, request.LeaseToken, worker);
