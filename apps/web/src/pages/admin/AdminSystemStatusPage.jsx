@@ -1,11 +1,13 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getSystemStatus, getKubernetesClusterRollout, updateKubernetesCluster } from '../../api/systemStatus';
+import { useAuth } from '../../auth/AuthContext';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import KubernetesClusterPanel from '../../features/cluster/KubernetesClusterPanel';
 import '../../features/cluster/cluster.css';
 
 export default function AdminSystemStatusPage() {
+  const { user } = useAuth();
   const notify = useNotify();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -87,5 +89,6 @@ export default function AdminSystemStatusPage() {
   }, [load, auto]);
 
   return <KubernetesClusterPanel data={data} loading={loading} updating={updating} error={error} auto={auto}
-    rolloutProgress={rolloutProgress} onAuto={() => setAuto(value => !value)} onRefresh={() => load()} onUpdate={updateCluster} />;
+    rolloutProgress={rolloutProgress} canUpdate={String(user?.role || '').toLowerCase() === 'superadmin'}
+    onAuto={() => setAuto(value => !value)} onRefresh={() => load()} onUpdate={updateCluster} />;
 }

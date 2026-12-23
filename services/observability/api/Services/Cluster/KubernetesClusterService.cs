@@ -595,7 +595,10 @@ internal sealed class KubernetesClusterService
         var capacity = Field(status, "capacity"); var allocatable = Field(status, "allocatable");
         return new Node(Text(meta, "name") ?? "unknown", Condition(status, "Ready"), Text(info, "kubeletVersion"), Text(info, "osImage"), Text(info, "architecture"),
             Text(capacity, "cpu"), Text(capacity, "memory"), Text(allocatable, "cpu"), Text(allocatable, "memory"), Text(meta, "creationTimestamp"),
-            Items(status, "conditions").Where(c => Text(c, "type") != "Ready" && Text(c, "status") == "True")
+            // EtcdIsVoter=True is an informational role condition on K3s
+            // control-plane nodes, not a node-health warning.
+            Items(status, "conditions").Where(c => Text(c, "type") != "Ready" &&
+                Text(c, "type") != "EtcdIsVoter" && Text(c, "status") == "True")
                 .Select(c => Text(c, "type") ?? "Unknown").ToArray());
     }
 
