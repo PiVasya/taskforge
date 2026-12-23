@@ -15,13 +15,17 @@
 
 ## Обновление из панели администратора
 
-Кнопка «Обновить кластер» в панели SuperAdmin запускает rolling restart всех
-cluster-labelled Deployment, DaemonSet и StatefulSet в application namespace.
-Каждый workload использует уже назначенные ему image references. Операция не
-загружает новый release, не меняет образы, не касается namespace БД и не
+Кнопка «Обновить кластер» в панели SuperAdmin последовательно перезапускает
+готовые cluster-labelled Deployment, DaemonSet и StatefulSet в application
+namespace, дожидаясь готовности каждого workload перед переходом к следующему.
+Состояние и прогресс операции сохраняются в аннотации одного управляемого
+workload, поэтому можно переподключиться после обрыва страницы; повторный клик
+подхватывает активную операцию. `observability-api` исключён, чтобы endpoint не
+перезапустил сам себя. Используются уже назначенные image references. Кнопка не
+загружает новый release и не запускает миграции, не касается namespace БД и не
 обновляет K3s. Чтобы развернуть новые immutable images и применить полный
-desired bundle, нужен явный запуск `init-master.sh` с актуальными
-`cluster.json` и `images.json`.
+desired bundle вместе с migration Jobs, нужен явный запуск `init-master.sh` с
+актуальными `cluster.json` и `images.json`.
 
 После присоединения всех control-plane узлов полный `init` настраивает CoreDNS по
 одной готовой реплике на каждый активный `fullApi` узел и запрещает размещение на

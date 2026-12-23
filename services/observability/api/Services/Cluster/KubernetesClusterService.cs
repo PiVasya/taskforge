@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -12,15 +13,33 @@ namespace TaskForge.Observability.Api.Services.Cluster;
 // namespaces and one explicit, app-namespace-only rollout patch permission.
 // No host mounts, exec, secret listing, Docker socket or user-supplied URLs.
 // The projected account is scoped to ONE Kubernetes cluster.
-internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger, IConfiguration configuration)
+internal sealed class KubernetesClusterService
 {
     internal const string ClientName = "taskforge-kubernetes-api";
     internal const string CredentialDirectory = "/var/run/secrets/taskforge-kube-api";
     internal const string AppNamespace = "taskforge-k3s-lab";
     internal const string DbNamespace = "taskforge-k3s-lab-db";
-    private readonly string[] _namespaces = ReadNamespaceConfiguration(configuration);
-    private readonly string _clusterName = configuration["KubernetesTelemetry:ClusterName"] ?? string.Empty;
-    private readonly string _databaseEngine = ReadDatabaseEngine(configuration);
+    private readonly IHttpClientFactory clients;
+    private readonly ILogger<KubernetesClusterService> logger;
+    private readonly Func<CancellationToken, Task<string>> readToken;
+    private readonly string[] _namespaces;
+    private readonly string _clusterName;
+    private readonly string _databaseEngine;
+
+    public KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger, IConfiguration configuration)
+        : this(clients, logger, configuration, ct => File.ReadAllTextAsync(Path.Combine(CredentialDirectory, "token"), ct)) { }
+
+    internal KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger,
+        IConfiguration configuration, Func<CancellationToken, Task<string>> readToken)
+    {
+        this.clients = clients;
+        this.logger = logger;
+        this.readToken = readToken;
+        _namespaces = ReadNamespaceConfiguration(configuration);
+        _clusterName = configuration["KubernetesTelemetry:ClusterName"] ?? string.Empty;
+        _databaseEngine = ReadDatabaseEngine(configuration);
+    }
+
     internal const int PerLogBytes = 2 * 1024 * 1024;
     internal const int TotalLogBytes = 256 * 1024 * 1024;
     private readonly SemaphoreSlim _archiveGate = new(1, 1);
@@ -91,15 +110,22 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         string AppNamespace, string DatabaseNamespace, string DatabaseEngine, DatabaseCluster[] DatabaseClusters,
         VolumeClaim[] VolumeClaims, string StorageNote);
     internal sealed record LogResult(string Path, string Status, int Bytes, bool MayBeTruncated);
-    internal sealed record RolloutStart(string UpdateId, string Namespace, int WorkloadCount, string[] Workloads);
-    internal sealed class RolloutStartException(string updateId, int started, string workload, int? statusCode)
-        : Exception("A managed workload rejected its rollout request.")
-    {
-        internal string UpdateId { get; } = updateId;
-        internal int Started { get; } = started;
-        internal string Workload { get; } = workload;
-        internal int? StatusCode { get; } = statusCode;
-    }
+    internal sealed record RolloutTarget(string Resource, string Kind, string Name);
+    internal sealed record RolloutState(string UpdateId, string Phase, int Completed, int WorkloadCount,
+        string? CurrentWorkload, string? FailedWorkload, string? Error, DateTimeOffset StartedAt,
+        DateTimeOffset UpdatedAt, RolloutTarget[] Targets);
+    internal sealed record RolloutView(string UpdateId, string Namespace, string Phase, int Completed,
+        int WorkloadCount, string? CurrentWorkload, string? FailedWorkload, string? Error,
+        DateTimeOffset StartedAt, DateTimeOffset UpdatedAt);
+    internal sealed class RolloutConflictException(string message)
+        : Exception(message)
+    { }
+
+    private const string RolloutStateAnnotation = "taskforge.io/cluster-rollout";
+    private static readonly TimeSpan RolloutHeartbeatExpiry = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan WorkloadRolloutTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan WorkloadPollInterval = TimeSpan.FromSeconds(2);
+    private static readonly ConcurrentDictionary<string, byte> LocalRollouts = new(StringComparer.Ordinal);
 
     internal async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct)
     {
@@ -129,15 +155,14 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
             "Готовность SeaweedFS Pod/PVC не доказывает побайтовую синхронизацию объектов. Проверяйте репликацию и audit отдельно.");
     }
 
-    // This is an explicit rolling restart of the already-rendered application
-    // workloads. It does not change image references, the K3s control plane or
-    // PostgreSQL resources in the separate database namespace.
-    internal async Task<RolloutStart> StartApplicationRolloutAsync(CancellationToken ct)
+    // This restarts already-rendered application workloads in sequence and
+    // persists progress on one managed workload's metadata. It never changes
+    // image references or touches the K3s control plane/database namespace.
+    internal async Task<RolloutView> StartApplicationRolloutAsync(CancellationToken ct)
     {
         if (!Regex.IsMatch(_clusterName, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z", RegexOptions.CultureInvariant))
             throw new InvalidOperationException("Kubernetes cluster name is not configured.");
 
-        var updateId = Guid.NewGuid().ToString("N");
         var groups = new[]
         {
             (Resource: "deployments", Kind: "Deployment"),
@@ -153,60 +178,282 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
                 listed.Add((group.Resource, group.Kind, item));
         }
 
-        var targets = new List<(string Resource, string Kind, string Name)>();
+        var targets = new List<RolloutTarget>();
         foreach (var item in listed)
         {
             var metadata = Field(item.Item, "metadata");
             var labels = Field(metadata, "labels");
             if (Text(labels, "taskforge.io/cluster") != _clusterName) continue;
             var name = Text(metadata, "name");
-            if (!string.IsNullOrWhiteSpace(name)) targets.Add((item.Resource, item.Kind, name));
+            // This DaemonSet serves the request and owns the rollout coordinator.
+            // Restarting it is unnecessary for current-image restarts and would
+            // make the requesting connection depend on Kubernetes termination.
+            if (string.IsNullOrWhiteSpace(name) || name == "observability-api") continue;
+            _ = IsWorkloadReady(item.Item, item.Kind, out var desired);
+            if (desired == 0) continue;
+            targets.Add(new RolloutTarget(item.Resource, item.Kind, name));
+        }
+        targets = targets.OrderBy(x => x.Kind, StringComparer.Ordinal).ThenBy(x => x.Name, StringComparer.Ordinal).ToList();
+        if (targets.Count == 0) throw new InvalidOperationException("No ready managed workloads were found for rollout.");
+
+        var anchor = targets[0];
+        var anchorPath = WorkloadPath(anchor);
+        var anchorObject = await GetObjectAsync(anchorPath, ct);
+        var oldState = ReadRolloutState(anchorObject);
+        if (oldState is { Phase: "running" } && DateTimeOffset.UtcNow - oldState.UpdatedAt < RolloutHeartbeatExpiry)
+            return ToView(oldState);
+
+        RolloutState state;
+        if (oldState is { Phase: "running" })
+        {
+            if (!oldState.Targets.SequenceEqual(targets))
+                throw new RolloutConflictException("The workload inventory changed during an interrupted cluster update. Refresh the cluster and start a new update after it is healthy.");
+            state = oldState with { UpdatedAt = DateTimeOffset.UtcNow };
+        }
+        else
+        {
+            foreach (var target in targets)
+            {
+                var item = await GetObjectAsync(WorkloadPath(target), ct);
+                if (!IsWorkloadReady(item, target.Kind, out var desired) || desired == 0)
+                    throw new RolloutConflictException($"{target.Kind}/{target.Name} is not healthy yet; no workloads were restarted.");
+            }
+            var now = DateTimeOffset.UtcNow;
+            state = new RolloutState(Guid.NewGuid().ToString("N"), "running", 0, targets.Count,
+                null, null, null, now, now, targets.ToArray());
         }
 
-        var requested = new List<string>();
-        foreach (var target in targets)
+        if (!await WriteRolloutStateAsync(anchorPath, anchorObject, state, ct))
         {
-            var (resource, kind, name) = target;
-            var workload = $"{kind}/{name}";
+            var latest = await GetObjectAsync(anchorPath, ct);
+            var latestState = ReadRolloutState(latest);
+            if (latestState is { Phase: "running" }) return ToView(latestState);
+            throw new RolloutConflictException("Another cluster update changed the rollout state. Try again in a moment.");
+        }
+
+        StartBackgroundRollout(anchor, state);
+        return ToView(state);
+    }
+
+    internal async Task<RolloutView?> ReadApplicationRolloutAsync(string updateId, CancellationToken ct)
+    {
+        if (!Regex.IsMatch(updateId, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant)) return null;
+        var all = await ReadRolloutAnchorAsync(ct);
+        return all is not null && all.UpdateId == updateId ? ToView(all) : null;
+    }
+
+    private async Task<RolloutState?> ReadRolloutAnchorAsync(CancellationToken ct)
+    {
+        var listed = new List<(string Resource, string Kind, JsonElement Item)>();
+        foreach (var group in new[] { ("deployments", "Deployment"), ("daemonsets", "DaemonSet"), ("statefulsets", "StatefulSet") })
+        {
+            var items = await ListAsync($"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/{group.Item1}", ct);
+            listed.AddRange(items.Select(item => (group.Item1, group.Item2, item)));
+        }
+        var anchor = listed
+            .Where(x => Text(Field(Field(x.Item, "metadata"), "labels"), "taskforge.io/cluster") == _clusterName)
+            .Where(x => Text(Field(x.Item, "metadata"), "name") is not null and not "observability-api")
+            .Where(x => { _ = IsWorkloadReady(x.Item, x.Kind, out var desired); return desired > 0; })
+            .Select(x => new RolloutTarget(x.Resource, x.Kind, Text(Field(x.Item, "metadata"), "name") ?? ""))
+            .OrderBy(x => x.Kind, StringComparer.Ordinal).ThenBy(x => x.Name, StringComparer.Ordinal).FirstOrDefault();
+        return anchor is null ? null : ReadRolloutState(await GetObjectAsync(WorkloadPath(anchor), ct));
+    }
+
+    private void StartBackgroundRollout(RolloutTarget anchor, RolloutState state)
+    {
+        if (!LocalRollouts.TryAdd(state.UpdateId, 0)) return;
+        _ = Task.Run(async () =>
+        {
+            try { await ExecuteRolloutAsync(anchor, state); }
+            catch (Exception ex)
+            {
+                logger.LogError(ex, "Kubernetes rollout worker crashed updateId={UpdateId}", state.UpdateId);
+                try
+                {
+                    var item = await GetObjectAsync(WorkloadPath(anchor), CancellationToken.None);
+                    var latest = ReadRolloutState(item);
+                    if (latest?.UpdateId == state.UpdateId)
+                        state = latest;
+                    await SaveRolloutStateAsync(anchor, state with { Phase = "failed", Error = "Операция прервалась; проверьте состояние workload перед повтором.", UpdatedAt = DateTimeOffset.UtcNow }, CancellationToken.None);
+                }
+                catch (Exception saveError) { logger.LogError(saveError, "Could not persist failed Kubernetes rollout updateId={UpdateId}", state.UpdateId); }
+            }
+            finally { LocalRollouts.TryRemove(state.UpdateId, out _); }
+        });
+    }
+
+    private async Task ExecuteRolloutAsync(RolloutTarget anchor, RolloutState state)
+    {
+        logger.LogInformation("[TFK8S] ROLLOUT_STARTED updateId={UpdateId} cluster={Cluster} namespace={Namespace} workloadCount={WorkloadCount}",
+            state.UpdateId, _clusterName, _namespaces[0], state.WorkloadCount);
+        var current = state;
+        for (var index = state.Completed; index < state.Targets.Length; index++)
+        {
+            var target = state.Targets[index];
+            var workloadName = $"{target.Kind}/{target.Name}";
+            current = current with { CurrentWorkload = workloadName, UpdatedAt = DateTimeOffset.UtcNow };
+            await SaveRolloutStateAsync(anchor, current, CancellationToken.None);
+            var path = WorkloadPath(target);
             try
             {
-                var patch = JsonContent.Create(new
-                {
-                    spec = new
-                    {
-                        template = new
-                        {
-                            metadata = new
-                            {
-                                annotations = new Dictionary<string, string>
-                                {
-                                    ["taskforge.io/rollout-requested"] = updateId
-                                }
-                            }
-                        }
-                    }
-                }, mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
-                using var client = clients.CreateClient(ClientName);
-                using var request = await RequestAsync(
-                    $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/{resource}/{Uri.EscapeDataString(name)}",
-                    ct, HttpMethod.Patch, patch);
-                using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
-                if (!response.IsSuccessStatusCode)
-                    throw new RolloutStartException(updateId, requested.Count, workload, (int)response.StatusCode);
-                requested.Add(workload);
+                var item = await GetObjectAsync(path, CancellationToken.None);
+                var annotations = Field(Field(Field(item, "spec"), "template"), "metadata");
+                var currentId = Text(Field(annotations, "annotations"), "taskforge.io/rollout-requested");
+                if (currentId != state.UpdateId)
+                    await RequestWorkloadRolloutAsync(path, state.UpdateId, CancellationToken.None);
+                await WaitForWorkloadReadyAsync(path, target.Kind, CancellationToken.None);
             }
-            catch (RolloutStartException) { throw; }
-            catch (Exception ex) when (!ct.IsCancellationRequested &&
-                (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException))
+            catch (Exception ex) when (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or TimeoutException)
             {
-                throw new RolloutStartException(updateId, requested.Count, workload, null);
+                var failed = current with { Phase = "failed", FailedWorkload = workloadName, Error = "Не удалось дождаться готовности; следующие workload не перезапускались.", UpdatedAt = DateTimeOffset.UtcNow };
+                await SaveRolloutStateAsync(anchor, failed, CancellationToken.None);
+                logger.LogWarning("[TFK8S] ROLLOUT_FAILED updateId={UpdateId} completed={Completed} failedWorkload={Workload} errorType={Type}",
+                    state.UpdateId, current.Completed, workloadName, ex.GetType().Name);
+                return;
             }
+
+            current = current with { Completed = index + 1, CurrentWorkload = null, UpdatedAt = DateTimeOffset.UtcNow };
+            await SaveRolloutStateAsync(anchor, current, CancellationToken.None);
         }
 
-        logger.LogInformation("[TFK8S] ROLLOUT_REQUESTED updateId={UpdateId} cluster={Cluster} namespace={Namespace} workloadCount={WorkloadCount}",
-            updateId, _clusterName, _namespaces[0], requested.Count);
-        return new RolloutStart(updateId, _namespaces[0], requested.Count, requested.ToArray());
+        var succeeded = current with { Phase = "succeeded", CurrentWorkload = null, Error = null, UpdatedAt = DateTimeOffset.UtcNow };
+        await SaveRolloutStateAsync(anchor, succeeded, CancellationToken.None);
+        logger.LogInformation("[TFK8S] ROLLOUT_COMPLETED updateId={UpdateId} cluster={Cluster} workloadCount={WorkloadCount}",
+            succeeded.UpdateId, _clusterName, succeeded.WorkloadCount);
     }
+
+    private async Task RequestWorkloadRolloutAsync(string path, string updateId, CancellationToken ct)
+    {
+        var patch = JsonContent.Create(new
+        {
+            spec = new
+            {
+                template = new
+                {
+                    metadata = new
+                    {
+                        annotations = new Dictionary<string, string> { ["taskforge.io/rollout-requested"] = updateId }
+                    }
+                }
+            }
+        }, mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, patch);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Kubernetes rejected a rollout request with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    private async Task WaitForWorkloadReadyAsync(string path, string kind, CancellationToken ct)
+    {
+        var deadline = DateTimeOffset.UtcNow + WorkloadRolloutTimeout;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var item = await GetObjectAsync(path, ct);
+            if (IsWorkloadReady(item, kind, out _)) return;
+            await Task.Delay(WorkloadPollInterval, ct);
+        }
+        throw new TimeoutException($"{kind} did not become ready before the rollout deadline.");
+    }
+
+    internal static bool IsWorkloadReady(JsonElement item, string kind, out int desired)
+    {
+        var spec = Field(item, "spec");
+        var status = Field(item, "status");
+        var metadata = Field(item, "metadata");
+        var generation = Int(metadata, "generation", 0);
+        var observed = Int(status, "observedGeneration", 0);
+        if (kind == "DaemonSet")
+        {
+            desired = Int(status, "desiredNumberScheduled", 0);
+            return observed >= generation && Int(status, "updatedNumberScheduled", 0) >= desired &&
+                Int(status, "numberReady", 0) >= desired &&
+                Int(status, "numberAvailable", 0) >= desired;
+        }
+        desired = Int(spec, "replicas", 1);
+        if (kind == "StatefulSet")
+            return observed >= generation && Int(status, "readyReplicas", 0) >= desired &&
+                Int(status, "updatedReplicas", 0) >= desired;
+        return observed >= generation && Int(status, "readyReplicas", 0) >= desired &&
+            Int(status, "availableReplicas", 0) >= desired && Int(status, "updatedReplicas", 0) >= desired;
+    }
+
+    private async Task<JsonElement> GetObjectAsync(string path, CancellationToken ct)
+    {
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Kubernetes object request returned HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        return document.RootElement.Clone();
+    }
+
+    private async Task SaveRolloutStateAsync(RolloutTarget anchor, RolloutState state, CancellationToken ct)
+    {
+        for (var attempt = 0; attempt < 4; attempt++)
+        {
+            var item = await GetObjectAsync(WorkloadPath(anchor), ct);
+            var latest = ReadRolloutState(item);
+            if (latest is not null && latest.UpdateId != state.UpdateId)
+                throw new InvalidOperationException("The cluster rollout lock was replaced by another operation.");
+            if (await WriteRolloutStateAsync(WorkloadPath(anchor), item, state, ct)) return;
+        }
+        throw new InvalidOperationException("Could not save rollout progress after concurrent Kubernetes metadata changes.");
+    }
+
+    private async Task<bool> WriteRolloutStateAsync(string path, JsonElement item, RolloutState state, CancellationToken ct)
+    {
+        var metadata = Field(item, "metadata");
+        var resourceVersion = Text(metadata, "resourceVersion");
+        if (string.IsNullOrWhiteSpace(resourceVersion)) throw new InvalidOperationException("Rollout anchor has no resourceVersion.");
+        var annotationsElement = Field(metadata, "annotations");
+        var annotations = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (annotationsElement.ValueKind == JsonValueKind.Object)
+            foreach (var property in annotationsElement.EnumerateObject())
+                if (property.Value.ValueKind == JsonValueKind.String)
+                    annotations[property.Name] = property.Value.GetString() ?? string.Empty;
+        annotations[RolloutStateAnnotation] = JsonSerializer.Serialize(state, JsonOptions);
+        var patch = JsonContent.Create(new object[]
+        {
+            new { op = "test", path = "/metadata/resourceVersion", value = resourceVersion },
+            new { op = "add", path = "/metadata/annotations", value = annotations }
+        }, mediaType: new MediaTypeHeaderValue("application/json-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, patch);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (response.IsSuccessStatusCode) return true;
+        if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.UnprocessableEntity) return false;
+        throw new HttpRequestException($"Kubernetes rollout-state update returned HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    private static RolloutState? ReadRolloutState(JsonElement item)
+    {
+        var value = Text(Field(Field(item, "metadata"), "annotations"), RolloutStateAnnotation);
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        try
+        {
+            var state = JsonSerializer.Deserialize<RolloutState>(value, JsonOptions);
+            return IsValidRolloutState(state) ? state : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static bool IsValidRolloutState(RolloutState? state) =>
+        state is not null && state.UpdateId is not null && Regex.IsMatch(state.UpdateId, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant) &&
+        (state.Phase is "running" or "succeeded" or "failed") && state.Targets is { Length: > 0 and <= 500 } &&
+        state.WorkloadCount == state.Targets.Length && state.Completed >= 0 && state.Completed <= state.WorkloadCount &&
+        state.Targets.All(target => target is not null &&
+            ((target.Resource, target.Kind) is ("deployments", "Deployment") or ("daemonsets", "DaemonSet") or ("statefulsets", "StatefulSet")) &&
+            target.Name is not null && Regex.IsMatch(target.Name, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z", RegexOptions.CultureInvariant));
+
+    private RolloutView ToView(RolloutState state) => new(state.UpdateId, _namespaces[0], state.Phase,
+        state.Completed, state.WorkloadCount, state.CurrentWorkload, state.FailedWorkload,
+        state.Error, state.StartedAt, state.UpdatedAt);
+
+    private string WorkloadPath(RolloutTarget target) =>
+        $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/{target.Resource}/{Uri.EscapeDataString(target.Name)}";
 
     private async Task<JsonElement[]> ReadNamespacesAsync(string prefix, string resource, CancellationToken ct)
     {
@@ -236,9 +483,9 @@ internal sealed class KubernetesClusterService(IHttpClientFactory clients, ILogg
         return items.ToArray();
     }
 
-    private static async Task<HttpRequestMessage> RequestAsync(string path, CancellationToken ct, HttpMethod? method = null, HttpContent? content = null)
+    private async Task<HttpRequestMessage> RequestAsync(string path, CancellationToken ct, HttpMethod? method = null, HttpContent? content = null)
     {
-        var token = (await File.ReadAllTextAsync(Path.Combine(CredentialDirectory, "token"), ct)).Trim();
+        var token = (await readToken(ct)).Trim();
         if (token.Length == 0) throw new InvalidOperationException("Kubernetes service account token is empty.");
         var request = new HttpRequestMessage(method ?? HttpMethod.Get, path) { Content = content };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);

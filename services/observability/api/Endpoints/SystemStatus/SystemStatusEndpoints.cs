@@ -29,33 +29,44 @@ internal static partial class ObservabilityApiEndpoints
                     var result = await service.StartApplicationRolloutAsync(ct);
                     if (result.WorkloadCount == 0)
                         return Results.Conflict(new { code = "NO_MANAGED_CLUSTER_WORKLOADS", message = "В namespace TaskForge не найдены управляемые workload." });
-                    return Results.Accepted(null, result);
+                    return Results.Accepted($"/api/admin/cluster/update/{result.UpdateId}", result);
                 }
-                catch (KubernetesClusterService.RolloutStartException ex) when (!ct.IsCancellationRequested)
+                catch (KubernetesClusterService.RolloutConflictException ex) when (!ct.IsCancellationRequested)
                 {
-                    logs.CreateLogger("KubernetesTelemetry").LogWarning(
-                        "Kubernetes rollout request failed updateId={UpdateId} started={Started} failedWorkload={Workload} httpStatus={Status}",
-                        ex.UpdateId, ex.Started, ex.Workload, ex.StatusCode);
+                    logs.CreateLogger("KubernetesTelemetry").LogWarning("Kubernetes rollout was blocked: {Reason}", ex.Message);
                     return Results.Json(new
                     {
-                        code = ex.Started > 0 ? "KUBERNETES_ROLLOUT_PARTIAL" : "KUBERNETES_ROLLOUT_FAILED",
-                        updateId = ex.UpdateId,
-                        started = ex.Started,
-                        failedWorkload = ex.Workload,
-                        httpStatus = ex.StatusCode,
-                        message = ex.Started > 0
-                            ? "Часть workload уже получила команду перезапуска; следующая команда завершилась ошибкой. Проверьте состояние кластера."
-                            : "Не удалось отправить команду перезапуска workload. Проверьте права ServiceAccount и доступ к API Kubernetes."
-                    }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                        code = "KUBERNETES_ROLLOUT_BLOCKED",
+                        message = ex.Message
+                    }, statusCode: StatusCodes.Status409Conflict);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested &&
-                    (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException))
+                    (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or TimeoutException))
                 {
                     logs.CreateLogger("KubernetesTelemetry").LogWarning("Kubernetes rollout request failed: {Type}", ex.GetType().Name);
                     return Results.Json(new
                     {
                         code = "KUBERNETES_ROLLOUT_FAILED",
                         message = "Не удалось запустить обновление workload Kubernetes. Проверьте права ServiceAccount и доступ к API."
+                    }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
+            app.MapGet("/api/admin/cluster/update/{updateId}", async (string updateId, KubernetesClusterService service, HttpContext http, IConfiguration cfg, CancellationToken ct) =>
+            {
+                http.Response.Headers.CacheControl = "no-store";
+                if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+                try
+                {
+                    var result = await service.ReadApplicationRolloutAsync(updateId, ct);
+                    return result is null ? Results.NotFound() : Results.Ok(result);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested &&
+                    (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException))
+                {
+                    return Results.Json(new
+                    {
+                        code = "KUBERNETES_ROLLOUT_STATUS_UNAVAILABLE",
+                        message = "Не удалось прочитать состояние обновления Kubernetes. Сам rollout продолжает выполняться."
                     }, statusCode: StatusCodes.Status503ServiceUnavailable);
                 }
             });
@@ -87,6 +98,7 @@ internal static partial class ObservabilityApiEndpoints
             app.MapGet("/api/admin/system-status", Disabled);
             app.MapGet("/api/admin/cluster", Disabled);
             app.MapPost("/api/admin/cluster/update", (HttpResponse response) => Disabled(response));
+            app.MapGet("/api/admin/cluster/update/{updateId}", (HttpResponse response) => Disabled(response));
             app.MapGet("/api/admin/cluster/kubernetes/logs/download", Disabled);
         }
 

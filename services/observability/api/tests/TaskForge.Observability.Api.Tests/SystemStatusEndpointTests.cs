@@ -23,6 +23,7 @@ public sealed class SystemStatusEndpointTests
         {
             "/api/admin/cluster",
             "/api/admin/system-status",
+            "/api/admin/cluster/update/0123456789abcdef0123456789abcdef",
             "/api/admin/cluster/kubernetes/logs/download"
         })
         {

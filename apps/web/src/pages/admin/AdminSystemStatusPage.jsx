@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { getSystemStatus, updateKubernetesCluster } from '../../api/systemStatus';
+import { getSystemStatus, getKubernetesClusterRollout, updateKubernetesCluster } from '../../api/systemStatus';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import KubernetesClusterPanel from '../../features/cluster/KubernetesClusterPanel';
@@ -10,6 +10,7 @@ export default function AdminSystemStatusPage() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [updating, setUpdating] = useState(false);
+  const [rolloutProgress, setRolloutProgress] = useState(null);
   const [error, setError] = useState('');
   const [auto, setAuto] = useState(true);
   const request = useRef(null);
@@ -47,9 +48,20 @@ export default function AdminSystemStatusPage() {
   const updateCluster = useCallback(async () => {
     if (updating) return;
     setUpdating(true);
+    setRolloutProgress(null);
     try {
-      const result = await updateKubernetesCluster();
-      notifyRef.current.success(`Запущен rolling restart ${result.workloadCount} ресурсов в ${result.namespace}.`);
+      let result = await updateKubernetesCluster();
+      setRolloutProgress(result);
+      while (result.phase === 'running') {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        result = await getKubernetesClusterRollout(result.updateId);
+        setRolloutProgress(result);
+      }
+      if (result.phase === 'failed') {
+        notifyRef.current.error(`Обновление остановлено на ${result.failedWorkload || 'workload'}: ${result.error || 'не удалось дождаться готовности'}`);
+      } else {
+        notifyRef.current.success(`Обновление завершено: ${result.completed}/${result.workloadCount} workload готовы.`);
+      }
       await load(true);
     } catch (e) {
       handleApiError(e, notifyRef.current, 'Не удалось запустить обновление кластера');
@@ -75,5 +87,5 @@ export default function AdminSystemStatusPage() {
   }, [load, auto]);
 
   return <KubernetesClusterPanel data={data} loading={loading} updating={updating} error={error} auto={auto}
-    onAuto={() => setAuto(value => !value)} onRefresh={() => load()} onUpdate={updateCluster} />;
+    rolloutProgress={rolloutProgress} onAuto={() => setAuto(value => !value)} onRefresh={() => load()} onUpdate={updateCluster} />;
 }

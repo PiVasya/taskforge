@@ -13,6 +13,14 @@ export async function updateKubernetesCluster({ signal } = {}) {
   return data;
 }
 
+export async function getKubernetesClusterRollout(updateId, { signal } = {}) {
+  const { data } = await api.get(`/api/admin/cluster/update/${encodeURIComponent(updateId)}`, {
+    signal,
+    timeout: 30 * 1000,
+  });
+  return data;
+}
+
 function downloadFileName(response, fallback) {
   const disposition = response.headers?.['content-disposition'] || '';
   const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];

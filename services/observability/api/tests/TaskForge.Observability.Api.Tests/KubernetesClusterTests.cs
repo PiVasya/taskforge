@@ -56,7 +56,7 @@ public sealed class KubernetesClusterTests
     {
         using var json = JsonDocument.Parse("""
             {"metadata":{"namespace":"taskforge-v2","name":"identity-api"},"spec":{},
-             "status":{"desiredNumberScheduled":3,"numberReady":2,"numberAvailable":1}}
+             "status":{"desiredNumberScheduled":3,"updatedNumberScheduled":3,"numberReady":2,"numberAvailable":1}}
             """);
         var workload = KubernetesClusterService.ParseWorkload(json.RootElement, "DaemonSet");
         Assert.Equal(3, workload.Desired);
@@ -72,6 +72,20 @@ public sealed class KubernetesClusterTests
         Assert.Equal(0, workload.Desired);
         Assert.Equal(0, workload.Ready);
         Assert.Equal(0, workload.Available);
+    }
+
+    [Theory]
+    [InlineData("Deployment", """{"metadata":{"generation":4},"spec":{"replicas":2},"status":{"observedGeneration":4,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}}""", true, 2)]
+    [InlineData("Deployment", """{"metadata":{"generation":4},"spec":{"replicas":2},"status":{"observedGeneration":3,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":2}}""", false, 2)]
+    [InlineData("Deployment", """{"metadata":{"generation":4},"spec":{"replicas":2},"status":{"observedGeneration":4,"updatedReplicas":2,"readyReplicas":2,"availableReplicas":1}}""", false, 2)]
+    [InlineData("DaemonSet", """{"metadata":{"generation":3},"status":{"observedGeneration":3,"desiredNumberScheduled":3,"updatedNumberScheduled":2,"numberReady":3,"numberAvailable":3}}""", false, 3)]
+    [InlineData("StatefulSet", """{"metadata":{"generation":2},"spec":{"replicas":3},"status":{"observedGeneration":2,"updatedReplicas":3,"readyReplicas":3}}""", true, 3)]
+    public void RolloutWaitRequiresTheCurrentGenerationAndUpdatedReadyReplicas(string kind, string source, bool expected, int expectedDesired)
+    {
+        using var json = JsonDocument.Parse(source);
+        var ready = KubernetesClusterService.IsWorkloadReady(json.RootElement, kind, out var desired);
+        Assert.Equal(expected, ready);
+        Assert.Equal(expectedDesired, desired);
     }
 
     [Fact]

@@ -28,7 +28,7 @@ function PodState({ pod }) {
 // A real Kubernetes snapshot, not an imitation of the retired HA/Patroni panel.
 // A completed migration Job is not a broken Pod; scaled-down deployments are
 // shown explicitly even when no Pod exists for them.
-export default function KubernetesClusterPanel({ data, loading, updating = false, error, auto, onAuto, onRefresh, onUpdate }) {
+export default function KubernetesClusterPanel({ data, loading, updating = false, rolloutProgress, error, auto, onAuto, onRefresh, onUpdate }) {
   const notify = useNotify();
   const [scope, setScope] = useState('all');
   const [issuesOnly, setIssuesOnly] = useState(false);
@@ -90,8 +90,10 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
         <button type="button" className="tf-cluster-button" onClick={onAuto} aria-pressed={auto}>{auto ? <Pause size={14} /> : <Play size={14} />}{auto ? 'Авто · 10 с' : 'Авто выключено'}</button>
         <button type="button" className="tf-cluster-button" disabled={loading || updating} onClick={onRefresh}><RefreshCw size={15} className={loading ? 'tf-cluster-spin' : ''} />Обновить состояние</button>
         <button type="button" className="tf-cluster-button is-primary" disabled={updating} onClick={onUpdate}
-          title="Запустить rolling restart управляемых Deployment, DaemonSet и StatefulSet в taskforge-v2 на всех узлах. Используются текущие образы; K3s и pgEdge не изменяются.">
-          <RefreshCw size={15} className={updating ? 'tf-cluster-spin' : ''} />{updating ? 'Запускаю обновление…' : 'Обновить кластер'}
+          title="Последовательно перезапустить готовые управляемые Deployment, DaemonSet и StatefulSet по текущим образам. Образы и миграции не меняются; K3s, pgEdge и сам observability-api не перезапускаются.">
+          <RefreshCw size={15} className={updating ? 'tf-cluster-spin' : ''} />{updating
+            ? `Обновление ${rolloutProgress?.completed || 0}/${rolloutProgress?.workloadCount || '…'}`
+            : 'Обновить кластер'}
         </button>
       </div>
     </div>
