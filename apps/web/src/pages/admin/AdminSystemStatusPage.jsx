@@ -7,7 +7,7 @@ import KubernetesClusterPanel from '../../features/cluster/KubernetesClusterPane
 import '../../features/cluster/cluster.css';
 
 export default function AdminSystemStatusPage() {
-  const { user } = useAuth();
+  const user = useAuth()?.user;
   const notify = useNotify();
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
