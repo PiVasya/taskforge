@@ -99,7 +99,10 @@ internal sealed class KubernetesClusterService
     internal sealed record Pod(string Namespace, string Name, string? NodeName, string Phase, bool Ready, string? OwnerKind, string? OwnerName,
         string? CreatedAt, string? DeletionTimestamp, Container[] Containers);
     internal sealed record Node(string Id, bool Ready, string? KubeletVersion, string? OsImage, string? Architecture, string? CpuCapacity,
-        string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings);
+        string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings,
+        double? CpuPercent = null, long? MemoryUsedBytes = null, long? MemoryTotalBytes = null,
+        long? DiskUsedBytes = null, long? DiskTotalBytes = null, string? StartedAt = null,
+        DateTimeOffset? MetricsAt = null, string? MetricsError = null);
     internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available);
     internal sealed record Event(string Namespace, string? Type, string? Reason, string? Object, string? Message, string? At, int Count);
     internal sealed record DatabaseCluster(string Namespace, string Name, string Phase, int Instances, int ReadyInstances,
@@ -140,10 +143,12 @@ internal sealed class KubernetesClusterService
             ? ListAsync($"apis/postgresql.cnpg.io/v1/namespaces/{_namespaces[1]}/clusters", ct)
             : Task.FromResult<JsonElement[]>([]);
         await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, daemonTask, eventTask, claimTask, clusterTask);
+        var parsedNodes = (await nodeTask).Select(ParseNode).ToArray();
+        var measuredNodes = await Task.WhenAll(parsedNodes.Select(node => ReadNodeMetricsAsync(node, ct)));
         var podItems = await podsTask;
         var pods = podItems.Select(ParsePod).OrderBy(p => p.Namespace).ThenBy(p => p.Name).ToArray();
         return new Snapshot("kubernetes", DateTimeOffset.UtcNow,
-            (await nodeTask).Select(ParseNode).OrderBy(n => n.Id).ToArray(), pods,
+            measuredNodes.OrderBy(n => n.Id).ToArray(), pods,
             (await deploymentTask).Select(x => ParseWorkload(x, "Deployment"))
                 .Concat((await statefulTask).Select(x => ParseWorkload(x, "StatefulSet")))
                 .Concat((await daemonTask).Select(x => ParseWorkload(x, "DaemonSet")))
@@ -585,6 +590,7 @@ internal sealed class KubernetesClusterService
     private static JsonElement Field(JsonElement x, string name) => x.ValueKind == JsonValueKind.Object && x.TryGetProperty(name, out var value) ? value : default;
     private static string? Text(JsonElement x, string name) => Field(x, name) is { ValueKind: JsonValueKind.String } y ? y.GetString() : null;
     private static int Int(JsonElement x, string name, int fallback = 0) => Field(x, name) is { ValueKind: JsonValueKind.Number } y && y.TryGetInt32(out var n) ? n : fallback;
+    private static long? Long(JsonElement x, string name) => Field(x, name) is { ValueKind: JsonValueKind.Number } y && y.TryGetInt64(out var n) ? n : null;
     private static bool Bool(JsonElement x, string name) => Field(x, name).ValueKind == JsonValueKind.True;
     private static JsonElement[] Items(JsonElement x, string name) => Field(x, name) is { ValueKind: JsonValueKind.Array } y ? y.EnumerateArray().ToArray() : [];
     private static bool Condition(JsonElement status, string type) => Items(status, "conditions").Any(x => Text(x, "type") == type && Text(x, "status") == "True");
@@ -600,6 +606,92 @@ internal sealed class KubernetesClusterService
             Items(status, "conditions").Where(c => Text(c, "type") != "Ready" &&
                 Text(c, "type") != "EtcdIsVoter" && Text(c, "status") == "True")
                 .Select(c => Text(c, "type") ?? "Unknown").ToArray());
+    }
+
+    private async Task<Node> ReadNodeMetricsAsync(Node node, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var summary = await GetObjectAsync($"api/v1/nodes/{Uri.EscapeDataString(node.Id)}/proxy/stats/summary", deadline.Token);
+            var statsNode = Field(summary, "node");
+            var cpuNanoCores = Long(Field(statsNode, "cpu"), "usageNanoCores");
+            var memory = Field(statsNode, "memory");
+            var filesystem = Field(statsNode, "fs");
+            var memoryUsed = Long(memory, "workingSetBytes") ?? Long(memory, "usageBytes");
+            var memoryTotal = Long(memory, "capacityBytes") ?? ParseMemoryQuantity(node.MemoryCapacity);
+            var startedAt = Text(statsNode, "startTime");
+            var cpuCores = ParseCpuCapacity(node.CpuCapacity);
+
+            return node with
+            {
+                CpuPercent = cpuNanoCores is { } nano && cpuCores is > 0
+                    ? Math.Clamp(nano / (cpuCores.Value * 1_000_000_000d) * 100d, 0d, 100d)
+                    : null,
+                MemoryUsedBytes = memoryUsed,
+                MemoryTotalBytes = memoryTotal,
+                DiskUsedBytes = Long(filesystem, "usedBytes"),
+                DiskTotalBytes = Long(filesystem, "capacityBytes"),
+                StartedAt = DateTimeOffset.TryParse(startedAt, out var parsedStart) ? parsedStart.ToString("O") : null,
+                MetricsAt = DateTimeOffset.UtcNow,
+                MetricsError = null
+            };
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning("Kubelet node metrics timed out for {Node}", node.Id);
+            return node with { MetricsError = "Kubelet не ответил за 5 секунд." };
+        }
+        catch (HttpRequestException ex)
+        {
+            logger.LogWarning("Kubelet node metrics unavailable for {Node}: HTTP {StatusCode}", node.Id, (int?)ex.StatusCode);
+            var status = ex.StatusCode is { } code ? $" HTTP {(int)code}." : "";
+            return node with { MetricsError = $"Метрики Kubelet недоступны.{status}" };
+        }
+        catch (JsonException)
+        {
+            logger.LogWarning("Kubelet node metrics response was invalid for {Node}", node.Id);
+            return node with { MetricsError = "Kubelet вернул некорректный снимок метрик." };
+        }
+    }
+
+    internal static double? ParseCpuCapacity(string? quantity)
+    {
+        if (string.IsNullOrWhiteSpace(quantity)) return null;
+        var value = quantity.Trim();
+        var multiplier = value.EndsWith('m') ? 0.001d : 1d;
+        if (multiplier != 1d) value = value[..^1];
+        return double.TryParse(value, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var cores) && cores > 0
+            ? cores * multiplier : null;
+    }
+
+    internal static long? ParseMemoryQuantity(string? quantity)
+    {
+        if (string.IsNullOrWhiteSpace(quantity)) return null;
+        var suffixes = new Dictionary<string, decimal>(StringComparer.Ordinal)
+        {
+            ["Ki"] = 1024m, ["Mi"] = 1024m * 1024m, ["Gi"] = 1024m * 1024m * 1024m,
+            ["Ti"] = 1024m * 1024m * 1024m * 1024m, ["Pi"] = 1024m * 1024m * 1024m * 1024m * 1024m,
+            ["Ei"] = 1024m * 1024m * 1024m * 1024m * 1024m * 1024m,
+            ["K"] = 1_000m, ["M"] = 1_000_000m, ["G"] = 1_000_000_000m,
+            ["T"] = 1_000_000_000_000m, ["P"] = 1_000_000_000_000_000m,
+            ["E"] = 1_000_000_000_000_000_000m
+        };
+        var number = quantity.Trim();
+        var multiplier = 1m;
+        foreach (var suffix in suffixes.Keys.OrderByDescending(s => s.Length))
+        {
+            if (!number.EndsWith(suffix, StringComparison.Ordinal)) continue;
+            multiplier = suffixes[suffix];
+            number = number[..^suffix.Length];
+            break;
+        }
+        return decimal.TryParse(number, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var amount) && amount >= 0 &&
+               amount <= long.MaxValue / multiplier
+            ? (long)(amount * multiplier) : null;
     }
 
     internal static Pod ParsePod(JsonElement x)

@@ -3,9 +3,9 @@ import { Activity, AlertTriangle, Box, Database, FileArchive, Pause, Play, Refre
 import { downloadKubernetesLogs } from '../../api/systemStatus';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
-import { Empty, Tag, Metric } from './ClusterShared';
+import { Empty, Tag, Metric, ResourceBar } from './ClusterShared';
 import ClusterTopologyPanel from './ClusterTopologyPanel';
-import { bytes, dateTime } from './clusterModel';
+import { bytes, dateTime, duration } from './clusterModel';
 
 const memory = (quantity) => {
   const match = /^(\d+)(Ki|Mi|Gi|Ti)?$/.exec(String(quantity || ''));
@@ -114,14 +114,21 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
         <div className="tf-cluster-detail-content grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {nodes.map(node => <div key={node.id} className="tf-cluster-subpanel">
             <div className="tf-cluster-title-group mb-4"><span className="tf-cluster-server-mark"><Server size={24} /></span><div><h2>{node.id}</h2><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></div></div>
-            <div className="tf-cluster-metrics">
-              <Metric label="CPU (ёмкость)" value={node.cpuCapacity} hint={`Доступно планировщику: ${node.cpuAllocatable || '—'}`} />
-              <Metric label="RAM (ёмкость)" value={memory(node.memoryCapacity)} hint={`Доступно планировщику: ${memory(node.memoryAllocatable)}`} />
+            <div className="tf-cluster-resource-grid">
+              <ResourceBar label="CPU · сейчас" used={node.cpuPercent} total={100} unit="percent" hint={`${node.cpuCapacity || '—'} vCPU`} />
+              <ResourceBar label="Оперативная память" used={node.memoryUsedBytes} total={node.memoryTotalBytes} />
+              <ResourceBar label="Диск узла" used={node.diskUsedBytes} total={node.diskTotalBytes} />
+            </div>
+            <div className="tf-cluster-metrics mt-3">
+              <Metric label="CPU для workload" value={`${node.cpuAllocatable || '—'} / ${node.cpuCapacity || '—'} vCPU`} />
+              <Metric label="RAM для workload" value={`${memory(node.memoryAllocatable)} / ${memory(node.memoryCapacity)}`} />
+              <Metric label="Uptime" value={node.startedAt ? duration(Math.max(0, (Date.now() - Date.parse(node.startedAt)) / 1000)) : '—'} />
+              <Metric label="Температура" value="—" hint="Kubelet не передаёт показания датчика" />
             </div>
             <div className="tf-cluster-muted">{node.osImage || '—'} · {node.architecture || '—'}</div>
-            <div className="tf-cluster-muted mt-1">{node.kubeletVersion || '—'} · создан {dateTime(node.createdAt)}</div>
+            <div className="tf-cluster-muted mt-1">Kubelet {node.kubeletVersion || '—'} · узел создан {dateTime(node.createdAt)} · измерено {dateTime(node.metricsAt)}</div>
             {node.warnings?.map(w => <Tag key={w} tone="warn">{w}</Tag>)}
-            <p className="tf-cluster-muted mt-3">Текущие CPU, RAM, disk, uptime и температура находятся в карточке Node Agent выше; здесь показаны ёмкость и allocatable из Kubernetes.</p>
+            {node.metricsError && <p className="tf-cluster-callout is-warn mt-3" role="status">{node.metricsError}</p>}
           </div>)}
           {!nodes.length && <Empty>Узлы не найдены.</Empty>}
         </div>

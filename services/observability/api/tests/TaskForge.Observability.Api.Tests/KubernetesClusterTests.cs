@@ -8,6 +8,16 @@ namespace TaskForge.Observability.Api.Tests;
 public sealed class KubernetesClusterTests
 {
     [Fact]
+    public void NodeCapacityQuantitiesAreConvertedToHostUnits()
+    {
+        Assert.Equal(0.5, KubernetesClusterService.ParseCpuCapacity("500m"));
+        Assert.Equal(12, KubernetesClusterService.ParseCpuCapacity("12"));
+        Assert.Equal(32_768_000L * 1024, KubernetesClusterService.ParseMemoryQuantity("32768000Ki"));
+        Assert.Equal(16L * 1024 * 1024 * 1024, KubernetesClusterService.ParseMemoryQuantity("16Gi"));
+        Assert.Null(KubernetesClusterService.ParseMemoryQuantity("unknown"));
+    }
+
+    [Fact]
     public void SingleNodeUsesActualReadinessAndCapacity()
     {
         using var json = JsonDocument.Parse("""

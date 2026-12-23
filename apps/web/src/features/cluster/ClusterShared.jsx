@@ -35,12 +35,13 @@ export function Metric({ label, value, hint }) {
 
 export function ResourceBar({ label, used, total, hint, unit = 'bytes' }) {
   const pct = percent(used, total);
+  const formattedPercent = pct === null ? null : unit === 'percent' ? `${pct.toFixed(1)}%` : `${Math.round(pct)}%`;
   return <div className="tf-cluster-resource">
-    <div><span>{label}</span><strong>{pct === null ? 'Нет измерения' : `${Math.round(pct)}%`}</strong></div>
+    <div><span>{label}</span><strong>{formattedPercent || 'Нет измерения'}</strong></div>
     {pct !== null && <div className="tf-cluster-meter" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)}>
       <span className={pct >= 90 ? 'is-bad' : pct >= 75 ? 'is-warn' : ''} style={{ width: `${pct}%` }} />
     </div>}
-    <small>{pct === null ? 'Агент не передаёт эти данные' : unit === 'percent' ? `${Math.round(used)}% из 100%` : `${bytes(used)} из ${bytes(total)}`}{hint && pct !== null ? ` · ${hint}` : ''}</small>
+    <small>{pct === null ? 'Kubelet не передал данные' : unit === 'percent' ? `${Number(used).toFixed(1)}% загрузки` : `${bytes(used)} из ${bytes(total)}`}{hint && pct !== null ? ` · ${hint}` : ''}</small>
   </div>;
 }
 
