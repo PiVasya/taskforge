@@ -52,7 +52,8 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const selectedNode = nodes.find(node => node.id === selectedNodeId) || null;
   useEffect(() => setSelectedAgentNode(null), [selectedNodeId]);
   const readyNodes = nodes.filter(n => n.ready).length;
-  const activePods = pods.filter(p => p.phase !== 'Succeeded');
+  const servicePods = pods.filter(p => p.ownerKind !== 'Job');
+  const activePods = servicePods.filter(p => p.phase !== 'Succeeded');
   const readyPods = activePods.filter(p => p.ready && p.phase === 'Running' && !p.deletionTimestamp).length;
   const workloadProblems = workloads.filter(w => w.desired === 0 || w.ready < w.desired || w.available < w.desired);
   const dbReady = data?.databaseClusters?.length > 0 && data.databaseClusters.every(c => c.ready);
@@ -115,7 +116,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
     {!data ? <section className="tf-cluster-panel"><Empty>{loading ? 'Получаем состояние Kubernetes…' : 'Kubernetes API недоступен. Проверьте observability-api, RBAC и сеть.'}</Empty></section> : <>
       <section className="tf-cluster-overview" aria-label="Сводка Kubernetes">
         <Overview icon={Server} label="Узлы Ready" value={`${readyNodes}/${nodes.length}`} hint="Фактические узлы" good={nodes.length > 0 && readyNodes === nodes.length} />
-        <Overview icon={Box} label="Pod готовы" value={`${readyPods}/${activePods.length}`} hint="Без завершённых Jobs" good={readyPods === activePods.length} />
+        <Overview icon={Box} label="Pod сервисов готовы" value={`${readyPods}/${activePods.length}`} hint="Одноразовые Job Pod’ы отдельно" good={readyPods === activePods.length} />
         <Overview icon={Activity} label="Workload готовы" value={`${workloads.length - workloadProblems.length}/${workloads.length}`} hint="Deployment, DaemonSet и StatefulSet" good={workloadProblems.length === 0} />
         <Overview icon={Database} label="pgEdge / CNPG" value={dbReady ? 'Готово' : 'Проверить'} hint="CNPG Cluster readiness; Spock показан по нодам" good={dbReady} />
       </section>
