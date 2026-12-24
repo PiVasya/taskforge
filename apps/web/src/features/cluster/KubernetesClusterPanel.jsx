@@ -3,18 +3,19 @@ import { Activity, AlertTriangle, Box, Database, FileArchive, Pause, Play, Refre
 import { downloadKubernetesLogs } from '../../api/systemStatus';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
-import { Empty, Tag, Metric, ResourceBar } from './ClusterShared';
+import { Empty, Tag } from './ClusterShared';
 import ClusterResourceCharts from './ClusterResourceCharts';
 import KubernetesNodeDetails from './KubernetesNodeDetails';
 import ClusterTopologyPanel from './ClusterTopologyPanel';
-import { bytes, dateTime, duration, nodeShortCode } from './clusterModel';
+import { bytes, dateTime, nodeShortCode } from './clusterModel';
 
-const memory = (quantity) => {
-  const match = /^(\d+)(Ki|Mi|Gi|Ti)?$/.exec(String(quantity || ''));
-  if (!match) return quantity || '—';
-  const scale = { Ki: 1024, Mi: 1024 ** 2, Gi: 1024 ** 3, Ti: 1024 ** 4 };
-  return bytes(Number(match[1]) * (scale[match[2]] || 1));
-};
+const hasNumber = value => value !== null && value !== undefined && Number.isFinite(Number(value));
+const percentage = (value, total) => hasNumber(value) && Number(total) > 0
+  ? `${Math.round(Number(value) / Number(total) * 100)}%`
+  : '—';
+
+const metricPercent = value => hasNumber(value) ? `${Number(value).toFixed(1)}%` : '—';
+const stealPercent = value => hasNumber(value) ? `${Number(value).toFixed(2)}%` : '—';
 
 function Overview({ icon: Icon, label, value, hint, good }) {
   return <div className={`tf-cluster-overview-item ${good === true ? 'is-good' : good === false ? 'is-warn' : 'is-muted'}`}>
@@ -35,6 +36,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const [scope, setScope] = useState('all');
   const [issuesOnly, setIssuesOnly] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
+  const [selectedAgentNode, setSelectedAgentNode] = useState(null);
   const [exporting, setExporting] = useState(false);
   const [downloaded, setDownloaded] = useState(0);
   const exportRequest = useRef(null);
@@ -48,6 +50,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
     ...pods.map(p => p.namespace), ...workloads.map(w => w.namespace)].filter(Boolean))].sort();
   const databaseNamespace = data?.databaseNamespace;
   const selectedNode = nodes.find(node => node.id === selectedNodeId) || null;
+  useEffect(() => setSelectedAgentNode(null), [selectedNodeId]);
   const readyNodes = nodes.filter(n => n.ready).length;
   const activePods = pods.filter(p => p.phase !== 'Succeeded');
   const readyPods = activePods.filter(p => p.ready && p.phase === 'Running' && !p.deletionTimestamp).length;
@@ -109,9 +112,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
     </div>
     {error && <div role="alert" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{error}</div>}
     {rolloutNotice && <div role="status" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{rolloutNotice}</div>}
-    <ClusterTopologyPanel auto={auto} snapshot={data} />
     {!data ? <section className="tf-cluster-panel"><Empty>{loading ? 'Получаем состояние Kubernetes…' : 'Kubernetes API недоступен. Проверьте observability-api, RBAC и сеть.'}</Empty></section> : <>
-      <div className="tf-cluster-callout"><Server size={17} />Состояние всех узлов и сервисов из общего Kubernetes API. Готовность Pod не заменяет проверку работы приложения и базы данных.</div>
       <section className="tf-cluster-overview" aria-label="Сводка Kubernetes">
         <Overview icon={Server} label="Узлы Ready" value={`${readyNodes}/${nodes.length}`} hint="Фактические узлы" good={nodes.length > 0 && readyNodes === nodes.length} />
         <Overview icon={Box} label="Pod готовы" value={`${readyPods}/${activePods.length}`} hint="Без завершённых Jobs" good={readyPods === activePods.length} />
@@ -121,31 +122,22 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
       <ClusterResourceCharts nodes={nodes} />
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Серверы</h2><Tag>{nodes.length} узел(ов)</Tag></div>
-        <div className="tf-cluster-detail-content grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-          {nodes.map(node => <div key={node.id} className="tf-cluster-subpanel">
-            <button type="button" className={`tf-cluster-title-group tf-cluster-node-open mb-4${selectedNodeId === node.id ? ' is-selected' : ''}`} onClick={() => setSelectedNodeId(current => current === node.id ? null : node.id)} aria-expanded={selectedNodeId === node.id}>
-              <span className="tf-cluster-server-mark"><Server size={24} /></span><span className="tf-cluster-node-open-label"><span className="flex items-center gap-2 flex-wrap"><strong>{node.id}</strong><Tag tone="muted">{nodeShortCode(node.id)}</Tag><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></span><small>Нажми, чтобы открыть Pod, контейнеры и логи</small></span>
+        <div className="tf-cluster-server-grid">
+          {nodes.map(node => (
+            <button key={node.id} type="button" className={`tf-cluster-server-picker${selectedNodeId === node.id ? ' is-selected' : ''}`} onClick={() => setSelectedNodeId(current => current === node.id ? null : node.id)} aria-expanded={selectedNodeId === node.id} aria-label={`Открыть подробности ${node.id}`}>
+              <span className="tf-cluster-server-picker-head"><span className="tf-cluster-server-mark"><Server size={18} /></span><span className="tf-cluster-server-picker-name"><strong>{node.id}</strong><span><Tag tone="muted">{nodeShortCode(node.id)}</Tag><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></span></span></span>
+              <span className="tf-cluster-server-picker-metrics">
+                <span><small>CPU</small><strong>{metricPercent(node.cpuPercent)}</strong></span>
+                <span><small>STEAL</small><strong>{stealPercent(node.cpuStealPercent)}</strong></span>
+                <span><small>RAM</small><strong>{percentage(node.memoryUsedBytes, node.memoryTotalBytes)}</strong></span>
+              </span>
             </button>
-            <div className="tf-cluster-resource-grid">
-              <ResourceBar label="CPU · сейчас" used={node.cpuPercent} total={100} unit="percent" hint={`${node.cpuCapacity || '—'} vCPU`} />
-              <ResourceBar label="Оперативная память" used={node.memoryUsedBytes} total={node.memoryTotalBytes} />
-              <ResourceBar label="Диск узла" used={node.diskUsedBytes} total={node.diskTotalBytes} />
-            </div>
-            <div className="tf-cluster-metrics mt-3">
-              <Metric label="CPU для workload" value={`${node.cpuAllocatable || '—'} / ${node.cpuCapacity || '—'} vCPU`} />
-              <Metric label="RAM для workload" value={`${memory(node.memoryAllocatable)} / ${memory(node.memoryCapacity)}`} />
-              <Metric label="Uptime" value={node.startedAt ? duration(Math.max(0, (Date.now() - Date.parse(node.startedAt)) / 1000)) : '—'} />
-              <Metric label="Температура" value="—" hint="Kubelet не передаёт показания датчика" />
-            </div>
-            <div className="tf-cluster-muted">{node.osImage || '—'} · {node.architecture || '—'}</div>
-            <div className="tf-cluster-muted mt-1">Kubelet {node.kubeletVersion || '—'} · узел создан {dateTime(node.createdAt)} · измерено {dateTime(node.metricsAt)}</div>
-            {node.warnings?.map(w => <Tag key={w} tone="warn">{w}</Tag>)}
-            {node.metricsError && <p className="tf-cluster-callout is-warn mt-3" role="status">{node.metricsError}</p>}
-          </div>)}
+          ))}
           {!nodes.length && <Empty>Узлы не найдены.</Empty>}
         </div>
       </section>
-      {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} pods={pods} onClose={() => setSelectedNodeId(null)} /></div>}
+      {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} topologyNode={selectedAgentNode} pods={pods} onClose={() => setSelectedNodeId(null)} /></div>}
+      <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} />
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Микросервисы и базы данных</h2><div className="flex flex-wrap gap-3 items-center">
           <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? 'pgEdge / PostgreSQL' : ns}</option>)}</select>

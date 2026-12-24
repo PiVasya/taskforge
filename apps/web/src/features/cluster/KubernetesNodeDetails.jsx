@@ -1,18 +1,26 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, ChevronDown, Clock3, FileText, X } from 'lucide-react';
 import { getKubernetesContainerLogs } from '../../api/systemStatus';
-import { Empty, Tag } from './ClusterShared';
+import { Empty, Metric, Tag } from './ClusterShared';
+import { bytes, dateTime, duration } from './clusterModel';
 
 const stateLabels = { running: 'Работает', waiting: 'Ожидает', terminated: 'Завершён', unknown: 'Нет состояния' };
 const logKey = (pod, container, previous) => `${pod.namespace}/${pod.name}/${container.name}/${previous ? 'previous' : 'current'}`;
 
-export default function KubernetesNodeDetails({ node, pods, onClose }) {
+export default function KubernetesNodeDetails({ node, topologyNode, pods, onClose }) {
   const [activeLog, setActiveLog] = useState(null);
   const [logText, setLogText] = useState('');
   const [logError, setLogError] = useState('');
   const [loadingLog, setLoadingLog] = useState(false);
   const request = useRef(null);
   const nodePods = useMemo(() => pods.filter(pod => pod.nodeName === node.id), [pods, node.id]);
+  const host = topologyNode?.report?.host || {};
+  const cpuPercent = node.cpuPercent ?? host.cpuPercent;
+  const memoryUsedBytes = node.memoryUsedBytes ?? host.memoryUsed;
+  const memoryTotalBytes = node.memoryTotalBytes ?? host.memoryTotal;
+  const diskUsedBytes = node.diskUsedBytes ?? host.diskUsed;
+  const diskTotalBytes = node.diskTotalBytes ?? host.diskTotal;
+  const temperatureC = node.temperatureC ?? host.temperatureC;
   const running = nodePods.reduce((count, pod) => count + pod.containers.filter(container => container.state === 'running').length, 0);
 
   useEffect(() => () => request.current?.abort(), []);
@@ -51,19 +59,39 @@ export default function KubernetesNodeDetails({ node, pods, onClose }) {
 
   return <section id="tf-cluster-node-details" className="tf-cluster-panel tf-cluster-node-details" aria-label={`Сервер ${node.id}: запущенные контейнеры`}>
     <div className="tf-cluster-panel-head"><div className="tf-cluster-heading"><Box size={18} /><h2>{node.id}</h2><Tag>{running} запущено</Tag><Tag tone="muted">{nodePods.length} Pod</Tag></div><button type="button" className="tf-cluster-icon" onClick={onClose} aria-label="Закрыть детали сервера"><X size={18} /></button></div>
-    {!nodePods.length ? <Empty>На этом сервере сейчас нет Pod.</Empty> : <div className="tf-cluster-pod-list">{nodePods.map(pod => <article className="tf-cluster-pod-card" key={`${pod.namespace}/${pod.name}`}>
-      <header><div><strong>{pod.name}</strong><small>{pod.namespace} · {pod.phase}{pod.deletionTimestamp ? ' · удаляется' : ''}</small></div><Tag tone={pod.ready && pod.phase === 'Running' ? 'good' : pod.phase === 'Failed' ? 'bad' : 'warn'}>{pod.ready ? 'Готов' : pod.phase}</Tag></header>
-      {!pod.containers.length ? <p className="tf-cluster-muted">Контейнеры не объявлены.</p> : <div className="tf-cluster-container-list">{pod.containers.map(container => {
+    <div className="tf-cluster-node-metric-grid">
+      <Metric label="CPU" value={cpuPercent === null || cpuPercent === undefined ? '—' : `${Number(cpuPercent).toFixed(1)}%`} hint={`CPU steal ${node.cpuStealPercent === null || node.cpuStealPercent === undefined ? '—' : `${node.cpuStealPercent.toFixed(2)}%`} · ${node.cpuCapacity || host.cpuCount || '—'} vCPU`} />
+      <Metric label="Оперативная память" value={`${bytes(memoryUsedBytes)} / ${bytes(memoryTotalBytes)}`} hint={`${node.memoryAllocatable || '—'} / ${node.memoryCapacity || '—'} для workload`} />
+      <Metric label="Диск узла" value={`${bytes(diskUsedBytes)} / ${bytes(diskTotalBytes)}`} />
+      <Metric label="Температура" value={temperatureC === null || temperatureC === undefined ? '—' : `${Number(temperatureC).toFixed(1)} °C`} hint={node.temperatureLabel || undefined} />
+      <Metric label="Uptime" value={node.startedAt ? duration(Math.max(0, (Date.now() - Date.parse(node.startedAt)) / 1000)) : host.uptimeSeconds == null ? '—' : duration(Number(host.uptimeSeconds))} />
+      <Metric label="Система" value={`${node.osImage || '—'} · ${node.architecture || '—'}`} hint={`${node.kubeletVersion || '—'} · ${dateTime(node.hostMetricsAt || node.metricsAt || host.metricsAt)}`} />
+    </div>
+    {node.warnings?.length > 0 && <div className="tf-cluster-node-warning-list">{node.warnings.map(warning => <Tag key={warning} tone="warn">{warning}</Tag>)}</div>}
+    {node.metricsError && !topologyNode?.report?.host && <p className="tf-cluster-callout is-warn mx-3" role="status">{node.metricsError}</p>}
+    {!nodePods.length ? <Empty>На этом сервере сейчас нет Pod.</Empty> : <div className="tf-cluster-pod-list">{nodePods.flatMap(pod => !pod.containers.length
+      ? [<article className="tf-cluster-container-row is-empty" key={`${pod.namespace}/${pod.name}`}>
+          <span className="tf-cluster-pod-identity"><strong title={pod.name}>{pod.name}</strong><small>{pod.namespace}</small></span>
+          <span className="tf-cluster-container-identity"><span>Нет контейнеров</span></span>
+          <Tag tone={pod.ready && pod.phase === 'Running' ? 'good' : pod.phase === 'Failed' ? 'bad' : 'warn'}>{pod.deletionTimestamp ? 'Удаляется' : pod.ready ? 'Готов' : pod.phase}</Tag>
+          <span className="tf-cluster-container-restarts">—</span>
+          <span />
+        </article>]
+      : pod.containers.map(container => {
         const key = logKey(pod, container, false);
         const previousKey = logKey(pod, container, true);
         const state = container.state || 'unknown';
-        return <div className="tf-cluster-running-container" key={`${pod.namespace}/${pod.name}/${container.name}`}>
-          <div className="tf-cluster-running-container-head"><div><strong>{container.init ? 'init · ' : container.ephemeral ? 'debug · ' : ''}{container.name}</strong><small>{container.image}</small></div><Tag dot tone={state === 'running' && container.ready ? 'good' : state === 'terminated' ? 'muted' : 'warn'}>{stateLabels[state] || state}{container.reason ? ` · ${container.reason}` : ''}</Tag></div>
-          <div className="tf-cluster-running-container-meta"><span>Рестартов: {container.restarts}</span>{container.ready && <span>Ready</span>}</div>
-          <div className="tf-cluster-container-log-actions"><button type="button" className="tf-cluster-button" disabled={loadingLog} aria-expanded={activeLog === key} onClick={() => showLog(pod, container)}><FileText size={14} />{activeLog === key ? 'Скрыть лог' : 'Текущий лог'}</button>{container.restarts > 0 && <button type="button" className="tf-cluster-button" disabled={loadingLog} aria-expanded={activeLog === previousKey} onClick={() => showLog(pod, container, true)}><Clock3 size={14} />Предыдущий запуск</button>}</div>
+        const podStatus = pod.deletionTimestamp ? 'Удаляется' : pod.phase === 'Running' && !pod.ready ? 'Pod не готов' : pod.ready ? 'Готов' : pod.phase;
+        const containerStatus = state === 'running' && container.ready ? 'Работает' : stateLabels[state] || state;
+        const tone = pod.phase === 'Failed' || state === 'waiting' ? 'bad' : pod.ready && state === 'running' && container.ready ? 'good' : 'warn';
+        return <article className="tf-cluster-container-row" key={`${pod.namespace}/${pod.name}/${container.name}`}>
+          <span className="tf-cluster-pod-identity"><strong title={pod.name}>{pod.name}</strong><small>{pod.namespace}</small></span>
+          <span className="tf-cluster-container-identity"><strong>{container.init ? 'init · ' : container.ephemeral ? 'debug · ' : ''}{container.name}</strong><small title={container.image}>{container.image}</small></span>
+          <Tag dot tone={tone}>{podStatus} · {containerStatus}{container.reason ? ` · ${container.reason}` : ''}</Tag>
+          <span className="tf-cluster-container-restarts" title="Рестартов">R {container.restarts}</span>
+          <div className="tf-cluster-container-log-actions"><button type="button" className="tf-cluster-button" disabled={loadingLog} aria-expanded={activeLog === key} onClick={() => showLog(pod, container)}><FileText size={14} />{activeLog === key ? 'Скрыть' : 'Лог'}</button>{container.restarts > 0 && <button type="button" className="tf-cluster-button" disabled={loadingLog} aria-expanded={activeLog === previousKey} onClick={() => showLog(pod, container, true)}><Clock3 size={14} />Предыдущий</button>}</div>
           {activeLog === key || activeLog === previousKey ? <div className="tf-cluster-log-view">{loadingLog ? <p className="tf-cluster-muted"><ChevronDown size={14} /> Загружаем лог…</p> : logError ? <p className="tf-cluster-callout is-warn" role="alert">{logError}</p> : <><header><span>{activeLog === previousKey ? 'Предыдущий контейнер' : 'Текущий контейнер'} · последние строки</span><span>Ограничено до 512 КиБ</span></header><pre>{logText}</pre></>}</div> : null}
-        </div>;
-      })}</div>}
-    </article>)}</div>}
+        </article>;
+      }))}</div>}
   </section>;
 }

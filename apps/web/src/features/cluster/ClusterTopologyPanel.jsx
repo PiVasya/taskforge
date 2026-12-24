@@ -71,7 +71,6 @@ function NetworkDatabaseTab({ node, snapshot }) {
   const network = report.network || {};
   const database = node.databaseReport;
   const cnpg = (snapshot?.databaseClusters || []).filter(c => c.name.endsWith(`-${node.id}`));
-  const claims = (snapshot?.volumeClaims || []).filter(c => c.nodeId === node.id && c.name.includes('seaweedfs'));
   return <div className="grid gap-4">
     <section><h3>Сеть и firewall</h3>
       <Row label="Hostname / Internal IP">{network.hostname || '—'} · {network.internalIp || '—'}</Row>
@@ -91,7 +90,6 @@ function NetworkDatabaseTab({ node, snapshot }) {
       </tbody></table>{!database?.channels?.length && <Empty>Spock channels не получены; freshness и health не подменяются успешным HTTP-ответом.</Empty>}</div>
     </section>
     <section><h3>CNPG на этой ноде</h3>{cnpg.map(c => <Row key={c.name} label={c.name}><Tag tone={c.ready ? 'good' : 'warn'}>{c.phase}</Tag> · {c.readyInstances}/{c.instances} · primary {c.currentPrimary || '—'}</Row>)}{!cnpg.length && <p className="tf-cluster-muted">CNPG Cluster не сопоставлен с этой нодой или ещё не получен.</p>}</section>
-    <section><h3>SeaweedFS PVC</h3>{claims.map(c => <Row key={c.name} label={c.name}><Tag tone={healthTone(c.phase)}>{c.phase}</Tag> · {c.capacity || '—'} · {c.storageClass || 'default'}<small>{c.podNames.join(', ')}</small></Row>)}{!claims.length && <p className="tf-cluster-muted">SeaweedFS PVC на этой ноде не найдены.</p>}</section>
   </div>;
 }
 
@@ -107,20 +105,7 @@ function NodeCard(props) {
   </article>;
 }
 
-function StorageInventory({ snapshot }) {
-  if (!snapshot) return null;
-  const sync = (snapshot.workloads || []).filter(w => w.name.startsWith('seaweedfs-sync-'));
-  const claims = (snapshot.volumeClaims || []).filter(c => c.name.includes('seaweedfs'));
-  return <section className="tf-cluster-panel"><div className="tf-cluster-panel-head"><h2>SeaweedFS · хранилище и репликация</h2><Tag>{claims.length} PVC · {sync.length} sync</Tag></div><div className="tf-cluster-detail-content">
-    <div className="tf-cluster-callout">{snapshot.storageNote || 'SeaweedFS readiness не доказывает побайтовую синхронизацию объектов.'}</div>
-    <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Объект</th><th>Нода</th><th>Готовность</th><th>Детали</th></tr></thead><tbody>
-      {sync.map(w => <tr key={w.name}><th>{w.name}<small>filer.sync</small></th><td>{(snapshot.pods || []).filter(p => p.ownerName === w.name).map(p => p.nodeName).join(', ') || '—'}</td><td><Tag tone={w.ready >= w.desired && w.available >= w.desired ? 'good' : 'warn'}>{w.ready}/{w.desired}</Tag></td><td>Только состояние процесса синхронизации</td></tr>)}
-      {claims.map(c => <tr key={`${c.namespace}/${c.name}`}><th>{c.name}<small>{c.podNames.join(', ')}</small></th><td>{c.nodeId || '—'}</td><td><Tag tone={healthTone(c.phase)}>{c.phase}</Tag></td><td>{c.capacity || '—'} · {c.storageClass || 'default'}</td></tr>)}
-    </tbody></table>{!sync.length && !claims.length && <Empty>SeaweedFS ресурсы не найдены.</Empty>}</div>
-  </div></section>;
-}
-
-export default function ClusterTopologyPanel({ auto, snapshot }) {
+export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, onSelectedNodeReport }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [form, setForm] = useState(null);
@@ -161,8 +146,10 @@ export default function ClusterTopologyPanel({ auto, snapshot }) {
     } catch (e) { const message = describeError(e); await load(); setError(message); }
     finally { setBusy(false); }
   };
-  if (!data && !error) return null;
   const nodes = data?.nodes || [];
+  const selectedNode = nodes.find(node => node.id === selectedNodeId) || null;
+  useEffect(() => { onSelectedNodeReport?.(selectedNode); }, [selectedNode, onSelectedNodeReport]);
+  if (!data && !error) return null;
   return <>
     <section className="tf-cluster-panel">
       <div className="tf-cluster-panel-head"><h2>Физические ноды · Node Agent</h2><button type="button" className="tf-cluster-button" disabled={busy} onClick={() => load()}>Обновить</button></div>
@@ -170,7 +157,6 @@ export default function ClusterTopologyPanel({ auto, snapshot }) {
         {error && <div role="alert" className="tf-cluster-callout is-warn">{error}</div>}
         {data && <>
           <p>DNS Controller: <strong>{data.controllerNodeId || 'не назначен'}</strong> · {data.dnsMode} · ревизия {data.revision}</p>
-          <p className="tf-cluster-muted">Full API и Compute применяются агентом через desired-state. Draining не означает удаление ноды или базы. Отчёт Node Agent и метрики имеют независимую freshness.</p>
           {data.canManage && <div className="flex flex-wrap gap-2">
             <button type="button" className="tf-cluster-button" disabled={busy || !!token} onClick={() => setForm({ ...emptyNode, expectedRevision: data.revision })}>Добавить ноду</button>
             {['Off', 'DryRun', 'Auto'].map(mode => <button type="button" key={mode} className="tf-cluster-button" disabled={busy || mode === data.dnsMode || (mode === 'Auto' && !data.allowDnsWrites) || !!token} onClick={() => change('post', `${path}/dns-mode`, { mode })}>{mode}</button>)}
@@ -190,8 +176,6 @@ export default function ClusterTopologyPanel({ auto, snapshot }) {
         </>}
       </div>
     </section>
-    <div className="grid gap-3 xl:grid-cols-2">{nodes.map(node => <NodeCard key={node.id} node={node} snapshot={snapshot} canManage={data?.canManage} busy={busy} token={token} drafts={drafts} setDrafts={setDrafts} change={change} />)}</div>
-    <StorageInventory snapshot={snapshot} />
-    {data?.audits && <section className="tf-cluster-panel"><div className="tf-cluster-panel-head"><h2>Аудит управления кластером</h2><Tag>{data.audits.length}</Tag></div><div className="tf-cluster-detail-content tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Ревизия / время</th><th>Действие</th><th>Нода / actor</th><th>Детали</th></tr></thead><tbody>{data.audits.map(a => <tr key={a.revision}><td>{a.revision}<small>{dateTime(a.createdAt)}</small></td><td>{a.action}</td><td>{a.nodeId || '—'}<small>{a.actorId}</small></td><td><code>{a.details ? JSON.stringify(a.details) : '—'}</code></td></tr>)}</tbody></table></div></section>}
+    {selectedNodeId && <div className="grid gap-3">{nodes.filter(node => node.id === selectedNodeId).map(node => <NodeCard key={node.id} node={node} snapshot={snapshot} canManage={data?.canManage} busy={busy} token={token} drafts={drafts} setDrafts={setDrafts} change={change} />)}</div>}
   </>;
 }

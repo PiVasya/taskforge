@@ -1,4 +1,7 @@
 using System.IO.Compression;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Security;
@@ -16,6 +19,7 @@ namespace TaskForge.Observability.Api.Services.Cluster;
 internal sealed class KubernetesClusterService
 {
     internal const string ClientName = "taskforge-kubernetes-api";
+    internal const string HostMetricsClientName = "taskforge-node-exporter";
     internal const string CredentialDirectory = "/var/run/secrets/taskforge-kube-api";
     internal const string AppNamespace = "taskforge-k3s-lab";
     internal const string DbNamespace = "taskforge-k3s-lab-db";
@@ -25,6 +29,8 @@ internal sealed class KubernetesClusterService
     private readonly string[] _namespaces;
     private readonly string _clusterName;
     private readonly string _databaseEngine;
+    private readonly object _hostMetricsGate = new();
+    private readonly Dictionary<string, HostCpuCounterSample> _hostCpuCounters = new(StringComparer.Ordinal);
 
     public KubernetesClusterService(IHttpClientFactory clients, ILogger<KubernetesClusterService> logger, IConfiguration configuration)
         : this(clients, logger, configuration, ct => File.ReadAllTextAsync(Path.Combine(CredentialDirectory, "token"), ct)) { }
@@ -100,14 +106,17 @@ internal sealed class KubernetesClusterService
     };
 
     internal sealed record Container(string Name, string Image, bool Ready, int Restarts, string State, string? Reason, bool Init, bool Ephemeral = false);
-    internal sealed record NodeMetricSample(DateTimeOffset At, double? CpuPercent, long? MemoryUsedBytes, long? MemoryTotalBytes);
+    internal sealed record NodeMetricSample(DateTimeOffset At, double? CpuPercent, double? CpuStealPercent, long? MemoryUsedBytes, long? MemoryTotalBytes);
+    internal sealed record NodeExporterMetricSample(double? TotalCpuSeconds, double? IdleCpuSeconds, double? StealCpuSeconds, double? TemperatureC, string? TemperatureLabel);
+    private sealed record HostCpuCounterSample(DateTimeOffset At, double TotalCpuSeconds, double IdleCpuSeconds, double StealCpuSeconds);
     internal sealed record Pod(string Namespace, string Name, string? NodeName, string Phase, bool Ready, string? OwnerKind, string? OwnerName,
         string? CreatedAt, string? DeletionTimestamp, Container[] Containers);
     internal sealed record Node(string Id, bool Ready, string? KubeletVersion, string? OsImage, string? Architecture, string? CpuCapacity,
         string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings,
         double? CpuPercent = null, long? MemoryUsedBytes = null, long? MemoryTotalBytes = null,
         long? DiskUsedBytes = null, long? DiskTotalBytes = null, string? StartedAt = null,
-        DateTimeOffset? MetricsAt = null, string? MetricsError = null, NodeMetricSample[]? History = null);
+        DateTimeOffset? MetricsAt = null, string? MetricsError = null, NodeMetricSample[]? History = null,
+        double? CpuStealPercent = null, double? TemperatureC = null, string? TemperatureLabel = null, DateTimeOffset? HostMetricsAt = null);
     internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available);
     internal sealed record Event(string Namespace, string? Type, string? Reason, string? Object, string? Message, string? At, int Count);
     internal sealed record DatabaseCluster(string Namespace, string Name, string Phase, int Instances, int ReadyInstances,
@@ -149,9 +158,10 @@ internal sealed class KubernetesClusterService
             : Task.FromResult<JsonElement[]>([]);
         await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, daemonTask, eventTask, claimTask, clusterTask);
         var parsedNodes = (await nodeTask).Select(ParseNode).ToArray();
-        var measuredNodes = await Task.WhenAll(parsedNodes.Select(node => ReadNodeMetricsAsync(node, ct)));
-        var nodesWithHistory = RecordMetricHistory(measuredNodes);
         var podItems = await podsTask;
+        var exporterPods = ReadNodeExporterPods(podItems, _namespaces[0]);
+        var measuredNodes = await Task.WhenAll(parsedNodes.Select(node => ReadNodeMetricsAsync(node, exporterPods.GetValueOrDefault(node.Id), ct)));
+        var nodesWithHistory = RecordMetricHistory(measuredNodes);
         var pods = podItems.Select(ParsePod).OrderBy(p => p.Namespace).ThenBy(p => p.Name).ToArray();
         return new Snapshot("kubernetes", DateTimeOffset.UtcNow,
             nodesWithHistory.OrderBy(n => n.Id).ToArray(), pods,
@@ -178,10 +188,11 @@ internal sealed class KubernetesClusterService
                 if (!_metricHistory.TryGetValue(node.Id, out var history))
                     _metricHistory[node.Id] = history = [];
 
-                if (node.MetricsError is null && node.MetricsAt is { } at &&
-                    (node.CpuPercent.HasValue || node.MemoryUsedBytes.HasValue) &&
-                    (history.Count == 0 || at - history[^1].At >= TimeSpan.FromSeconds(5)))
-                    history.Add(new NodeMetricSample(at, node.CpuPercent, node.MemoryUsedBytes, node.MemoryTotalBytes));
+                var at = node.MetricsAt ?? node.HostMetricsAt;
+                if (at is { } measuredAt &&
+                    (node.CpuPercent.HasValue || node.CpuStealPercent.HasValue || node.MemoryUsedBytes.HasValue) &&
+                    (history.Count == 0 || measuredAt - history[^1].At >= TimeSpan.FromSeconds(5)))
+                    history.Add(new NodeMetricSample(measuredAt, node.CpuPercent, node.CpuStealPercent, node.MemoryUsedBytes, node.MemoryTotalBytes));
 
                 var cutoff = now - MetricHistoryRetention;
                 history.RemoveAll(sample => sample.At < cutoff);
@@ -684,8 +695,152 @@ internal sealed class KubernetesClusterService
                 .Select(c => Text(c, "type") ?? "Unknown").ToArray());
     }
 
-    private async Task<Node> ReadNodeMetricsAsync(Node node, CancellationToken ct)
+    private static Dictionary<string, string> ReadNodeExporterPods(JsonElement[] items, string namespaceName)
     {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var item in items)
+        {
+            var metadata = Field(item, "metadata");
+            var labels = Field(metadata, "labels");
+            var status = Field(item, "status");
+            var spec = Field(item, "spec");
+            var node = Text(spec, "nodeName");
+            var ip = Text(status, "podIP");
+            if (Text(metadata, "namespace") != namespaceName || Text(labels, "app") != "node-exporter" ||
+                Text(status, "phase") != "Running" || string.IsNullOrWhiteSpace(node) ||
+                string.IsNullOrWhiteSpace(ip) || !IPAddress.TryParse(ip, out _) ||
+                !Items(status, "conditions").Any(condition => Text(condition, "type") == "Ready" && Text(condition, "status") == "True"))
+                continue;
+            result[node] = ip;
+        }
+        return result;
+    }
+
+    internal static NodeExporterMetricSample? ParseNodeExporterMetrics(string text)
+    {
+        double totalCpu = 0;
+        double idleCpu = 0;
+        double stealCpu = 0;
+        var hasCpu = false;
+        var hasIdleCpu = false;
+        var temperatures = new List<(double Value, string Label)>();
+        foreach (var rawLine in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (line.Length == 0 || line[0] == '#' || !TryParsePrometheusSample(line, out var name, out var labels, out var value))
+                continue;
+            if (name == "node_cpu_seconds_total")
+            {
+                totalCpu += value;
+                hasCpu = true;
+                var mode = PrometheusLabel(labels, "mode");
+                if (mode == "steal") stealCpu += value;
+                if (mode == "idle") { idleCpu += value; hasIdleCpu = true; }
+                continue;
+            }
+            if (name is not ("node_hwmon_temp_celsius" or "node_thermalzone_temp_celsius") || value is < -100 or > 200)
+                continue;
+            var label = PrometheusLabel(labels, "label") ?? PrometheusLabel(labels, "type") ??
+                PrometheusLabel(labels, "chip") ?? PrometheusLabel(labels, "zone") ?? "";
+            if (label.Length == 0 && PrometheusLabel(labels, "sensor") is { } sensor) label = sensor;
+            temperatures.Add((value, label));
+        }
+        var cpuTemps = temperatures.Where(item => Regex.IsMatch(item.Label, "cpu|core|package|tctl|tdie|x86_pkg", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)).ToArray();
+        var selectedTemperature = (cpuTemps.Length > 0 ? cpuTemps.AsEnumerable() : temperatures.AsEnumerable())
+            .OrderByDescending(item => item.Value).FirstOrDefault();
+        var hasTemperature = temperatures.Count > 0;
+        if (!hasCpu && !hasTemperature) return null;
+        return new NodeExporterMetricSample(hasCpu && totalCpu > 0 ? totalCpu : null, hasIdleCpu ? idleCpu : null, hasCpu ? stealCpu : null,
+            hasTemperature ? selectedTemperature.Value : null, hasTemperature ? selectedTemperature.Label : null);
+    }
+
+    private static bool TryParsePrometheusSample(string line, out string name, out string labels, out double value)
+    {
+        name = "";
+        labels = "";
+        value = 0;
+        var open = line.IndexOf('{');
+        var close = open < 0 ? -1 : line.IndexOf('}', open + 1);
+        if (open <= 0 || close <= open || !double.TryParse(line.AsSpan(close + 1).Trim(), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out value) || !double.IsFinite(value)) return false;
+        name = line[..open];
+        labels = line[(open + 1)..close];
+        return true;
+    }
+
+    private static string? PrometheusLabel(string labels, string name)
+    {
+        var match = Regex.Match(labels, $"(?:^|,){Regex.Escape(name)}=\\\"((?:\\\\.|[^\\\"])*)\\\"", RegexOptions.CultureInvariant);
+        return match.Success ? match.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\") : null;
+    }
+
+    private (double? CpuPercent, double? CpuStealPercent) RecordHostCpuPercent(string nodeId, NodeExporterMetricSample? sample, DateTimeOffset at, double? cpuCount)
+    {
+        if (sample?.TotalCpuSeconds is not { } total || sample.IdleCpuSeconds is not { } idle || sample.StealCpuSeconds is not { } steal)
+            return (null, null);
+        lock (_hostMetricsGate)
+        {
+            var previous = _hostCpuCounters.GetValueOrDefault(nodeId);
+            if (previous is null)
+            {
+                _hostCpuCounters[nodeId] = new HostCpuCounterSample(at, total, idle, steal);
+                return (null, null);
+            }
+            if (at <= previous.At) return (null, null);
+            _hostCpuCounters[nodeId] = new HostCpuCounterSample(at, total, idle, steal);
+            return CalculateHostCpuPercent(total - previous.TotalCpuSeconds, idle - previous.IdleCpuSeconds,
+                steal - previous.StealCpuSeconds, (at - previous.At).TotalSeconds, cpuCount);
+        }
+    }
+
+    internal static (double? CpuPercent, double? CpuStealPercent) CalculateHostCpuPercent(
+        double totalDelta, double idleDelta, double stealDelta, double elapsedSeconds, double? cpuCount)
+    {
+        if (!double.IsFinite(totalDelta) || !double.IsFinite(idleDelta) || !double.IsFinite(stealDelta) ||
+            !double.IsFinite(elapsedSeconds) || totalDelta <= 0 || elapsedSeconds <= 0 || idleDelta < 0 ||
+            idleDelta > totalDelta || stealDelta < 0 || stealDelta > totalDelta - idleDelta)
+            return (null, null);
+        var capacitySeconds = cpuCount is > 0 ? elapsedSeconds * cpuCount.Value : totalDelta;
+        if (capacitySeconds <= 0 || totalDelta > capacitySeconds * 1.25) return (null, null);
+        return (Math.Clamp((totalDelta - idleDelta - stealDelta) / capacitySeconds * 100d, 0d, 100d),
+            Math.Clamp(stealDelta / capacitySeconds * 100d, 0d, 100d));
+    }
+
+    private async Task<NodeExporterMetricSample?> ReadNodeExporterMetricsAsync(string? podIp, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(podIp) || !IPAddress.TryParse(podIp, out _)) return null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        try
+        {
+            using var client = clients.CreateClient(HostMetricsClientName);
+            var address = IPAddress.Parse(podIp);
+            var host = address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]" : address.ToString();
+            using var response = await client.GetAsync($"http://{host}:9100/metrics", HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength is long length && length > 4 * 1024 * 1024) return null;
+            await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
+            using var output = new MemoryStream();
+            var buffer = new byte[8192];
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer, deadline.Token);
+                if (read == 0) break;
+                if (output.Length + read > 4 * 1024 * 1024) return null;
+                output.Write(buffer, 0, read);
+            }
+            return ParseNodeExporterMetrics(System.Text.Encoding.UTF8.GetString(output.ToArray()));
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (HttpRequestException) { return null; }
+        catch (IOException) { return null; }
+    }
+
+    private async Task<Node> ReadNodeMetricsAsync(Node node, string? nodeExporterIp, CancellationToken ct)
+    {
+        var cpuCores = ParseCpuCapacity(node.CpuCapacity);
+        var hostMetrics = await ReadNodeExporterMetricsAsync(nodeExporterIp, ct);
+        var hostMetricsAt = hostMetrics is null ? (DateTimeOffset?)null : DateTimeOffset.UtcNow;
+        var hostCpu = RecordHostCpuPercent(node.Id, hostMetrics, hostMetricsAt ?? DateTimeOffset.UtcNow, cpuCores);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         try
@@ -698,37 +853,45 @@ internal sealed class KubernetesClusterService
             var memoryUsed = Long(memory, "workingSetBytes") ?? Long(memory, "usageBytes");
             var memoryTotal = Long(memory, "capacityBytes") ?? ParseMemoryQuantity(node.MemoryCapacity);
             var startedAt = Text(statsNode, "startTime");
-            var cpuCores = ParseCpuCapacity(node.CpuCapacity);
-
             return node with
             {
                 CpuPercent = cpuNanoCores is { } nano && cpuCores is > 0
                     ? Math.Clamp(nano / (cpuCores.Value * 1_000_000_000d) * 100d, 0d, 100d)
-                    : null,
+                    : hostCpu.CpuPercent,
                 MemoryUsedBytes = memoryUsed,
                 MemoryTotalBytes = memoryTotal,
                 DiskUsedBytes = Long(filesystem, "usedBytes"),
                 DiskTotalBytes = Long(filesystem, "capacityBytes"),
                 StartedAt = DateTimeOffset.TryParse(startedAt, out var parsedStart) ? parsedStart.ToString("O") : null,
                 MetricsAt = DateTimeOffset.UtcNow,
-                MetricsError = null
+                MetricsError = null,
+                CpuStealPercent = hostCpu.CpuStealPercent,
+                TemperatureC = hostMetrics?.TemperatureC,
+                TemperatureLabel = hostMetrics?.TemperatureLabel,
+                HostMetricsAt = hostMetricsAt
             };
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             logger.LogWarning("Kubelet node metrics timed out for {Node}", node.Id);
-            return node with { MetricsError = "Kubelet не ответил за 5 секунд." };
+            return node with { CpuPercent = hostCpu.CpuPercent, CpuStealPercent = hostCpu.CpuStealPercent,
+                TemperatureC = hostMetrics?.TemperatureC, TemperatureLabel = hostMetrics?.TemperatureLabel,
+                HostMetricsAt = hostMetricsAt, MetricsError = "Kubelet не ответил за 5 секунд." };
         }
         catch (HttpRequestException ex)
         {
             logger.LogWarning("Kubelet node metrics unavailable for {Node}: HTTP {StatusCode}", node.Id, (int?)ex.StatusCode);
             var status = ex.StatusCode is { } code ? $" HTTP {(int)code}." : "";
-            return node with { MetricsError = $"Метрики Kubelet недоступны.{status}" };
+            return node with { CpuPercent = hostCpu.CpuPercent, CpuStealPercent = hostCpu.CpuStealPercent,
+                TemperatureC = hostMetrics?.TemperatureC, TemperatureLabel = hostMetrics?.TemperatureLabel,
+                HostMetricsAt = hostMetricsAt, MetricsError = $"Метрики Kubelet недоступны.{status}" };
         }
         catch (JsonException)
         {
             logger.LogWarning("Kubelet node metrics response was invalid for {Node}", node.Id);
-            return node with { MetricsError = "Kubelet вернул некорректный снимок метрик." };
+            return node with { CpuPercent = hostCpu.CpuPercent, CpuStealPercent = hostCpu.CpuStealPercent,
+                TemperatureC = hostMetrics?.TemperatureC, TemperatureLabel = hostMetrics?.TemperatureLabel,
+                HostMetricsAt = hostMetricsAt, MetricsError = "Kubelet вернул некорректный снимок метрик." };
         }
     }
 

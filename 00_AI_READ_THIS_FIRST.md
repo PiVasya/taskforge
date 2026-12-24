@@ -43,6 +43,10 @@ examples. Copy them outside the source tree or to ignored `deploy/cluster.json`
 and `deploy/images.json`, replace every placeholder and use immutable image refs.
 The K3s installer download must match `k3sInstallScriptSha256`.
 
+Host CPU steal and temperature are read by a read-only node-exporter DaemonSet on
+every cluster member. Only observability can reach its metrics port; it has no
+Service, Kubernetes token, host network, host PID or writable host mount.
+
 The installer refuses an existing K3s installation without a matching local
 TaskForge identity. It does not adopt, merge, reset or uninstall a live cluster.
 A fresh installation is the default; conversion of an existing installation is a

@@ -401,6 +401,8 @@ export function buildClusterManifests(config,imageMap){
   // Rating projects one durable stream; its existing singleton semantics stay.
   const item=clone(obj);pin(podOf(item),config.storageNode);return [item];
  });
+ const nodeExporter=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
+ if(nodeExporter)nodeExporter.spec.template.spec.nodeSelector={...(nodeExporter.spec.template.spec.nodeSelector||{}),[member]:'true','taskforge.io/cluster-id':config.clusterId};
  const appConfigHash=createHash('sha256').update(JSON.stringify(appConfig.data)).digest('hex');
  for(const obj of files.apps.filter(item=>['Deployment','DaemonSet'].includes(item.kind))){
   obj.spec.template.metadata.annotations={...(obj.spec.template.metadata.annotations||{}),

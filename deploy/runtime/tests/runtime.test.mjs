@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildLocalManifests,localImageNames,gatewayConfig,STORAGE_IMAGE,GATEWAY_IMAGE} from '../runtime.mjs';
+import {buildLocalManifests,localImageNames,gatewayConfig,STORAGE_IMAGE,GATEWAY_IMAGE,NODE_EXPORTER_IMAGE} from '../runtime.mjs';
 import {DATABASE_SERVICES} from '../manifest.mjs';
 
 const all=f=>[...f.infra,...f.jobs,...f.apps,...f.web];
@@ -50,6 +50,22 @@ test('application image inventory is complete and contains no Node Agent',()=>{
 test('pinned storage and gateway versions cannot silently float',()=>{
  assert.equal(STORAGE_IMAGE,'docker.io/chrislusf/seaweedfs:4.56');
  assert.match(GATEWAY_IMAGE,/nginx:1\.30\.8-alpine$/);
+ assert.equal(NODE_EXPORTER_IMAGE,'docker.io/prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe');
+});
+test('host metrics only read cpu and temperature files and are restricted to observability',()=>{
+ const files=buildLocalManifests('all-api'),exporter=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
+ assert.ok(exporter);
+ const p=pod(exporter),container=p.containers[0];
+ assert.equal(p.automountServiceAccountToken,false);
+ assert.equal(p.hostNetwork,undefined);
+ assert.equal(p.hostPID,undefined);
+ assert.deepEqual(p.tolerations.map(t=>t.key),['node-role.kubernetes.io/control-plane','node-role.kubernetes.io/master']);
+ assert.equal(container.securityContext.readOnlyRootFilesystem,true);
+ assert.deepEqual(container.args.slice(-3),['--collector.cpu','--collector.hwmon','--collector.thermal_zone']);
+ assert.deepEqual(container.volumeMounts.map(v=>[v.mountPath,v.readOnly]),[['/host/proc',true],['/host/sys',true]]);
+ const policy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='node-exporter-isolation');
+ assert.deepEqual(policy.spec.egress,[]);
+ assert.deepEqual(policy.spec.ingress[0].from,[{podSelector:{matchLabels:{app:'observability-api'}}}]);
 });
 
 test('gateway does not expose internal API or accept forwarded host',()=>{

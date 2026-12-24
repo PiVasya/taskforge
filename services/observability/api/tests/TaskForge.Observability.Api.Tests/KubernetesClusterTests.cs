@@ -75,6 +75,54 @@ public sealed class KubernetesClusterTests
     }
 
     [Fact]
+    public void NodeExporterMetricsExposeCpuStealAndPreferCpuTemperatureSensors()
+    {
+        const string metrics = """
+            node_cpu_seconds_total{cpu="0",mode="user"} 10
+            node_cpu_seconds_total{cpu="0",mode="idle"} 100
+            node_cpu_seconds_total{cpu="0",mode="steal"} 2
+            node_cpu_seconds_total{cpu="1",mode="user"} 12
+            node_cpu_seconds_total{cpu="1",mode="idle"} 108
+            node_cpu_seconds_total{cpu="1",mode="steal"} 4
+            node_hwmon_temp_celsius{chip="nvme",sensor="temp1",label="Composite"} 63
+            node_hwmon_temp_celsius{chip="coretemp",sensor="temp1",label="Package id 0"} 48.5
+            """;
+        var parsed = KubernetesClusterService.ParseNodeExporterMetrics(metrics);
+        Assert.NotNull(parsed);
+        Assert.Equal(236, parsed.TotalCpuSeconds);
+        Assert.Equal(208, parsed.IdleCpuSeconds);
+        Assert.Equal(6, parsed.StealCpuSeconds);
+        Assert.Equal(48.5, parsed.TemperatureC);
+        Assert.Equal("Package id 0", parsed.TemperatureLabel);
+    }
+
+    [Fact]
+    public void HostCpuUsageAndStealAreCalculatedAgainstAvailableVcpuTime()
+    {
+        var rates = KubernetesClusterService.CalculateHostCpuPercent(19, 10, 2, 5, 4);
+        Assert.Equal(35, rates.CpuPercent);
+        Assert.Equal(10, rates.CpuStealPercent);
+
+        var invalid = KubernetesClusterService.CalculateHostCpuPercent(12, 14, 1, 5, 4);
+        Assert.Null(invalid.CpuPercent);
+        Assert.Null(invalid.CpuStealPercent);
+    }
+
+    [Fact]
+    public void NodeExporterMetricsWithoutCountersOrSensorsAreUnavailable()
+    {
+        Assert.Null(KubernetesClusterService.ParseNodeExporterMetrics("# HELP node_exporter_build_info build info\n"));
+    }
+
+    [Fact]
+    public void NodeExporterReadsThermalZoneTemperature()
+    {
+        var parsed = KubernetesClusterService.ParseNodeExporterMetrics("node_thermalzone_temp_celsius{type=\"x86_pkg_temp\"} 44\n");
+        Assert.Equal(44, parsed?.TemperatureC);
+        Assert.Equal("x86_pkg_temp", parsed?.TemperatureLabel);
+    }
+
+    [Fact]
     public void UnscheduledDaemonSetDoesNotInventCapacity()
     {
         using var json = JsonDocument.Parse("""{"metadata":{"name":"identity-api"},"status":{}}""");

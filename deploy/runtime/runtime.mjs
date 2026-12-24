@@ -27,6 +27,7 @@ export const RABBIT_NODE='rabbit@taskforge-rabbitmq';
 export const SQL_IMAGE_DEFAULTS=Object.freeze({postgres:'postgres:18-bookworm',mysql:'mysql@sha256:3466ba4a4828aa8d46fb7c3bc16b67b781c98413cf4ea0fac6feaa6e881faa26'});
 export const STORAGE_IMAGE='docker.io/chrislusf/seaweedfs:4.56';
 export const STORAGE_PROBE_IMAGE='docker.io/curlimages/curl:8.20.0';
+export const NODE_EXPORTER_IMAGE='docker.io/prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe';
 export const STORAGE_BUCKET='taskforge-k3s-lab-files';
 export const LANGUAGE_RUNNERS=Object.freeze(['cpp','csharp','java','python','pascal','javascript'].map(x=>`${x}-runner`));
 export const EXECUTION_IMAGES=Object.freeze(['code-analyzer','execution-worker','image-analyzer','sql-worker',...LANGUAGE_RUNNERS]);
@@ -401,6 +402,25 @@ export function kubernetesTelemetryResources(apiAccess=null){
  return resources;
 }
 
+function nodeExporterDaemonSet(){
+ return {apiVersion:'apps/v1',kind:'DaemonSet',metadata:{name:'node-exporter',namespace:LOCAL_NAMESPACE},
+  spec:{selector:{matchLabels:{app:'node-exporter'}},updateStrategy:{type:'RollingUpdate',rollingUpdate:{maxUnavailable:1}},
+   template:{metadata:{labels:{app:'node-exporter','taskforge.io/node-control':'true'}},spec:{
+    automountServiceAccountToken:false,terminationGracePeriodSeconds:10,
+    tolerations:[{key:'node-role.kubernetes.io/control-plane',operator:'Exists',effect:'NoSchedule'},{key:'node-role.kubernetes.io/master',operator:'Exists',effect:'NoSchedule'}],
+    securityContext:{runAsNonRoot:true,runAsUser:65534,runAsGroup:65534,seccompProfile:{type:'RuntimeDefault'}},
+    containers:[{name:'node-exporter',image:NODE_EXPORTER_IMAGE,imagePullPolicy:'IfNotPresent',args:[
+     '--web.listen-address=:9100','--path.procfs=/host/proc','--path.sysfs=/host/sys','--collector.disable-defaults',
+     '--collector.cpu','--collector.hwmon','--collector.thermal_zone'],ports:[{name:'metrics',containerPort:9100,protocol:'TCP'}],
+     readinessProbe:{tcpSocket:{port:'metrics'},periodSeconds:15,timeoutSeconds:4,failureThreshold:2},
+     livenessProbe:{tcpSocket:{port:'metrics'},periodSeconds:30,timeoutSeconds:5,failureThreshold:3},
+     resources:{requests:{cpu:'10m',memory:'32Mi'},limits:{cpu:'200m',memory:'128Mi'}},
+     securityContext:{runAsNonRoot:true,runAsUser:65534,runAsGroup:65534,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,
+      capabilities:{drop:['ALL']},seccompProfile:{type:'RuntimeDefault'}},
+     volumeMounts:[{name:'host-proc',mountPath:'/host/proc',readOnly:true},{name:'host-sys',mountPath:'/host/sys',readOnly:true}]}],
+    volumes:[{name:'host-proc',hostPath:{path:'/proc',type:'Directory'}},{name:'host-sys',hostPath:{path:'/sys',type:'Directory'}}]}}}};
+}
+
 // The release selection applies to every pod using a TaskForge image, including
 // migration Jobs and the signing-key/Mono init containers. Infra stays unchanged.
 function applicationContainers(files){
@@ -530,6 +550,7 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
   pod.containers[0].volumeMounts=[...(pod.containers[0].volumeMounts||[]),{name:'kube-api-access',mountPath:'/var/run/secrets/taskforge-kube-api',readOnly:true}];
   pod.containers[0].env.push({name:'KubernetesTelemetry__Enabled',value:'true'},{name:'ClusterControl__Enabled',value:'true'});
  }
+ apps.push(nodeExporterDaemonSet());
  const ns={apiVersion:'v1',kind:'Namespace',metadata:{name:LOCAL_NAMESPACE,labels:{'taskforge.io/use':'k3s-isolated-lab'}}};
  const isolation={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',
   metadata:{namespace:LOCAL_NAMESPACE,name:'sandbox-no-external-egress'},
@@ -539,6 +560,9 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
     {to:[{namespaceSelector:{matchLabels:{'kubernetes.io/metadata.name':'kube-system'}}}],ports:[{protocol:'UDP',port:53},{protocol:'TCP',port:53}]}
   ]}
  };
+ const nodeExporterPolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'node-exporter-isolation'},
+  spec:{podSelector:{matchLabels:{app:'node-exporter'}},policyTypes:['Ingress','Egress'],egress:[],
+   ingress:[{from:[{podSelector:{matchLabels:{app:'observability-api'}}}],ports:[{protocol:'TCP',port:9100}]}]}};
  // Only S3 is reachable from other pods; mini's filer/master/admin ports are
  // internal implementation details, not an alternative unauthenticated API.
  const storageIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',
@@ -566,7 +590,7 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  const sqlPolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-isolation'},spec:{podSelector:sqlSelector,policyTypes:['Ingress','Egress'],ingress:[],egress:[{to:[{podSelector:sqlApiSelector}],ports:[{protocol:'TCP',port:8080}]},{to:[{podSelector:sqlRabbitSelector}],ports:[{protocol:'TCP',port:5672}]},{to:[{podSelector:pgSelector}],ports:[{protocol:'TCP',port:5432}]},{to:[{podSelector:mySelector}],ports:[{protocol:'TCP',port:3306}]},isolation.spec.egress[2]]}};
  const sqlApiIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-api-ingress'},spec:{podSelector:sqlApiSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:8080}]}]}};
  const sqlRabbitIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-rabbit-ingress'},spec:{podSelector:sqlRabbitSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:5672}]}]}};
- const infra=[ns,isolation,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,providerPolicy,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api'),AdminDirectory__MinecraftEnabled:String(profile==='all-api')}),
+ const infra=[ns,isolation,nodeExporterPolicy,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,providerPolicy,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api'),AdminDirectory__MinecraftEnabled:String(profile==='all-api')}),
   ...(observability?kubernetesTelemetryResources(apiAccess):[]),
   pvc('redis','2Gi'),pvc('rabbitmq','2Gi'),pvc('seaweedfs','5Gi'),
   dep('redis','redis:7.4-alpine',6379,{mount:'/data',memory:'256Mi',command:['sh','-ec'],args:['exec redis-server --appendonly yes --appendfsync always --requirepass "$REDIS_PASSWORD"'],env:[envSecret('REDIS_PASSWORD','REDIS_PASSWORD')]}),
@@ -623,7 +647,7 @@ export function writeLocalFiles(dir,profile='core',apiAccess=null,sqlImages=SQL_
  fs.mkdirSync(dir,{recursive:true});
  for(const [name,value] of Object.entries({'01-infra.json.yaml':files.infra,'02-migrations.json.yaml':files.jobs,'03-apis.json.yaml':files.apps,'04-web.json.yaml':files.web}))
   fs.writeFileSync(path.join(dir,name),toYaml(value));
- fs.writeFileSync(path.join(dir,'inventory.json'),JSON.stringify({profile,databases:files.dbNames,thirdPartyImages:[...new Set([...files.infra,...files.web].filter(x=>x.kind==='Deployment').map(x=>x.spec.template.spec.containers[0]).filter(c=>c.imagePullPolicy!=='Never').map(c=>c.image).concat(STORAGE_PROBE_IMAGE))],images:[...new Set(applicationContainers(files).map(c=>c.image))]},null,2)+'\n');
+ fs.writeFileSync(path.join(dir,'inventory.json'),JSON.stringify({profile,databases:files.dbNames,thirdPartyImages:[...new Set([...files.infra,...files.apps,...files.web].filter(x=>['Deployment','DaemonSet'].includes(x.kind)).flatMap(x=>x.spec.template.spec.containers).filter(c=>c.imagePullPolicy!=='Never').map(c=>c.image).concat(STORAGE_PROBE_IMAGE))],images:[...new Set(applicationContainers(files).map(c=>c.image))]},null,2)+'\n');
  return files;
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){

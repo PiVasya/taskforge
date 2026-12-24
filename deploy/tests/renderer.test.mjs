@@ -20,7 +20,7 @@ const onlyNode=o=>pod(o).affinity.nodeAffinity.requiredDuringSchedulingIgnoredDu
 
 test('all APIs and public site run as a full group on every full-api node',()=>{
  const m=buildClusterManifests(config(),images);
- const api=m.apps.filter(o=>o.kind==='DaemonSet'&&!o.metadata.name.startsWith('taskforge-node-agent'));
+ const api=m.apps.filter(o=>o.kind==='DaemonSet'&&DATABASE_SERVICES.some(s=>s.name===o.metadata.name));
  assert.deepEqual(new Set(api.map(o=>o.metadata.name)),new Set(DATABASE_SERVICES.map(s=>s.name)));
  for(const o of [...api,...m.web.filter(o=>o.kind==='DaemonSet')]){
   assert.deepEqual(pod(o).nodeSelector,{'taskforge.io/member':'true','taskforge.io/full-api':'true','taskforge.io/cluster-id':config().clusterId});
@@ -30,6 +30,17 @@ test('all APIs and public site run as a full group on every full-api node',()=>{
  assert.equal(m.web.filter(o=>o.kind==='DaemonSet').length,2);
  assert.equal(m.jobs.length,11);
  assert.ok(m.jobs.every(o=>o.metadata.name.endsWith('-r-test')));
+});
+test('host metrics run on every member with read-only mounts and observability-only access',()=>{
+ const m=buildClusterManifests(config(),images),exporter=m.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
+ assert.ok(exporter);
+ assert.deepEqual(pod(exporter).nodeSelector,{'taskforge.io/member':'true','taskforge.io/cluster-id':config().clusterId});
+ assert.deepEqual(pod(exporter).volumes.map(v=>[v.hostPath.path,v.hostPath.type]),[['/proc','Directory'],['/sys','Directory']]);
+ assert.ok(pod(exporter).containers[0].volumeMounts.every(v=>v.readOnly));
+ assert.equal(pod(exporter).containers[0].securityContext.readOnlyRootFilesystem,true);
+ const policy=m.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='node-exporter-isolation');
+ assert.deepEqual(policy.spec.egress,[]);
+ assert.deepEqual(policy.spec.ingress,[{from:[{podSelector:{matchLabels:{app:'observability-api'}}}],ports:[{protocol:'TCP',port:9100}]}]);
 });
 test('draining removes effective workloads without rejecting preserved computeReplicas',()=>{
  const c=config();
