@@ -557,6 +557,15 @@ def create_service_databases(c):
         for service in SERVICES:
             database = db_name(service)
             psql(c, node, database, 'CREATE EXTENSION IF NOT EXISTS spock;')
+    # The observability worker reports this node's local Spock state from the
+    # observability database. Keep its access read-only and limited to the
+    # catalog objects used by ClusterDatabaseTelemetryWorker.
+    telemetry_role = quote_ident(role_name('observability'))
+    telemetry_db = db_name('observability')
+    for node in nodes:
+        psql(c, node, telemetry_db,
+             f'GRANT USAGE ON SCHEMA spock TO {telemetry_role}; '
+             f'GRANT SELECT ON TABLE spock.node, spock.local_node, spock.lag_tracker TO {telemetry_role};')
     repair_node_catalog(c)
     # Full mesh: each primary subscribes to both peers. No application request
     # is routed through these DSNs; PostgreSQL Spock workers own this traffic.
@@ -779,6 +788,18 @@ def verify(c, credentials=None):
                          ' AND rolcanlogin AND NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole '
                          'AND NOT rolreplication AND NOT rolbypassrls;')
             require(roles == '1', f'Missing least-privilege application role {role} on {node["name"]}')
+    telemetry_role = role_name('observability')
+    telemetry_db = db_name('observability')
+    telemetry_access = (
+        'SELECT has_schema_privilege(' + sql_lit(telemetry_role) + ", 'spock', 'USAGE')::int || '|' || "
+        'has_table_privilege(' + sql_lit(telemetry_role) + ", 'spock.node', 'SELECT')::int || '|' || "
+        'has_table_privilege(' + sql_lit(telemetry_role) + ", 'spock.local_node', 'SELECT')::int || '|' || "
+        'has_table_privilege(' + sql_lit(telemetry_role) + ", 'spock.lag_tracker', 'SELECT')::int;"
+    )
+    for node in c['databaseNodes']:
+        grants = psql(c, node, telemetry_db, telemetry_access)
+        require(grants == '1|1|1|1',
+                f'Observability role lacks least-privilege Spock telemetry access on {node["name"]}')
     wait_for_replication(c)
     verify_schema_mesh(c)
     for node in c['databaseNodes']:
