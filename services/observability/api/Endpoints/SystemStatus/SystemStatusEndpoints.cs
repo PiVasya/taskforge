@@ -80,6 +80,19 @@ internal static partial class ObservabilityApiEndpoints
                     return Results.Json(new { code = "KUBERNETES_LOG_ARCHIVE_FAILED", message = "Не удалось собрать архив Kubernetes." }, statusCode: 503);
                 }
             });
+            app.MapGet("/api/admin/cluster/kubernetes/namespaces/{ns}/pods/{pod}/containers/{container}/logs", async (
+                string ns, string pod, string container, bool? previous, int? tailLines,
+                KubernetesClusterService service, HttpResponse response, ILoggerFactory logs, CancellationToken ct) =>
+            {
+                response.Headers.CacheControl = "no-store";
+                try { return await service.ReadContainerLogsAsync(ns, pod, container, previous ?? false, tailLines ?? 200, ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested &&
+                    (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or TimeoutException))
+                {
+                    logs.CreateLogger("KubernetesTelemetry").LogWarning("Kubernetes container log request failed: {Type}", ex.GetType().Name);
+                    return Results.Json(new { code = "KUBERNETES_CONTAINER_LOG_UNAVAILABLE", message = "Не удалось прочитать лог контейнера Kubernetes." }, statusCode: 503);
+                }
+            });
         }
         else
         {
@@ -100,6 +113,7 @@ internal static partial class ObservabilityApiEndpoints
             app.MapPost("/api/admin/cluster/update", (HttpResponse response) => Disabled(response));
             app.MapGet("/api/admin/cluster/update/{updateId}", (HttpResponse response) => Disabled(response));
             app.MapGet("/api/admin/cluster/kubernetes/logs/download", Disabled);
+            app.MapGet("/api/admin/cluster/kubernetes/namespaces/{ns}/pods/{pod}/containers/{container}/logs", (HttpResponse response) => Disabled(response));
         }
 
         app.MapGet("/api/system-status", () => Results.Ok(new { status = "ok", generatedAt = DateTimeOffset.UtcNow }));

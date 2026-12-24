@@ -21,6 +21,17 @@ export async function getKubernetesClusterRollout(updateId, { signal } = {}) {
   return data;
 }
 
+export async function getKubernetesContainerLogs({ namespace, pod, container, previous = false, tailLines = 200, signal }) {
+  const path = `/api/admin/cluster/kubernetes/namespaces/${encodeURIComponent(namespace)}/pods/${encodeURIComponent(pod)}/containers/${encodeURIComponent(container)}/logs`;
+  const { data } = await api.get(path, {
+    params: { previous, tailLines },
+    responseType: 'text',
+    timeout: 20 * 1000,
+    signal,
+  });
+  return data;
+}
+
 function downloadFileName(response, fallback) {
   const disposition = response.headers?.['content-disposition'] || '';
   const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)?.[1];

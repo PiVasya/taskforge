@@ -4,6 +4,8 @@ import { downloadKubernetesLogs } from '../../api/systemStatus';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import { Empty, Tag, Metric, ResourceBar } from './ClusterShared';
+import ClusterResourceCharts from './ClusterResourceCharts';
+import KubernetesNodeDetails from './KubernetesNodeDetails';
 import ClusterTopologyPanel from './ClusterTopologyPanel';
 import { bytes, dateTime, duration, nodeShortCode } from './clusterModel';
 
@@ -32,9 +34,11 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const notify = useNotify();
   const [scope, setScope] = useState('all');
   const [issuesOnly, setIssuesOnly] = useState(false);
+  const [selectedNodeId, setSelectedNodeId] = useState(null);
   const [exporting, setExporting] = useState(false);
   const [downloaded, setDownloaded] = useState(0);
   const exportRequest = useRef(null);
+  const detailsRef = useRef(null);
   useEffect(() => () => exportRequest.current?.abort(), []);
   const nodes = data?.nodes || [];
   const pods = data?.pods || [];
@@ -43,6 +47,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const namespaces = [...new Set([data?.appNamespace, data?.databaseNamespace,
     ...pods.map(p => p.namespace), ...workloads.map(w => w.namespace)].filter(Boolean))].sort();
   const databaseNamespace = data?.databaseNamespace;
+  const selectedNode = nodes.find(node => node.id === selectedNodeId) || null;
   const readyNodes = nodes.filter(n => n.ready).length;
   const activePods = pods.filter(p => p.phase !== 'Succeeded');
   const readyPods = activePods.filter(p => p.ready && p.phase === 'Running' && !p.deletionTimestamp).length;
@@ -52,6 +57,9 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
     && readyPods === activePods.length && workloadProblems.length === 0 && dbReady;
   const visiblePods = pods.filter(p => (scope === 'all' || p.namespace === scope) && (!issuesOnly || (!p.ready && p.phase !== 'Succeeded') || p.deletionTimestamp));
   const visibleWorkloads = workloads.filter(w => (scope === 'all' || w.namespace === scope) && (!issuesOnly || workloadProblems.includes(w)));
+  useEffect(() => {
+    if (selectedNodeId && detailsRef.current) detailsRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [selectedNodeId]);
   const exportLogs = async () => {
     if (exportRequest.current) return;
     const controller = new AbortController();
@@ -109,11 +117,14 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
         <Overview icon={Activity} label="Workload готовы" value={`${workloads.length - workloadProblems.length}/${workloads.length}`} hint="Deployment, DaemonSet и StatefulSet" good={workloadProblems.length === 0} />
         <Overview icon={Database} label="pgEdge / CNPG" value={dbReady ? 'Готово' : 'Проверить'} hint="CNPG Cluster readiness; Spock показан по нодам" good={dbReady} />
       </section>
+      <ClusterResourceCharts nodes={nodes} />
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Серверы</h2><Tag>{nodes.length} узел(ов)</Tag></div>
         <div className="tf-cluster-detail-content grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {nodes.map(node => <div key={node.id} className="tf-cluster-subpanel">
-            <div className="tf-cluster-title-group mb-4"><span className="tf-cluster-server-mark"><Server size={24} /></span><div className="flex items-center gap-2 flex-wrap"><h2>{node.id}</h2><Tag tone="muted">{nodeShortCode(node.id)}</Tag><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></div></div>
+            <button type="button" className={`tf-cluster-title-group tf-cluster-node-open mb-4${selectedNodeId === node.id ? ' is-selected' : ''}`} onClick={() => setSelectedNodeId(current => current === node.id ? null : node.id)} aria-expanded={selectedNodeId === node.id}>
+              <span className="tf-cluster-server-mark"><Server size={24} /></span><span className="tf-cluster-node-open-label"><span className="flex items-center gap-2 flex-wrap"><strong>{node.id}</strong><Tag tone="muted">{nodeShortCode(node.id)}</Tag><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></span><small>Нажми, чтобы открыть Pod, контейнеры и логи</small></span>
+            </button>
             <div className="tf-cluster-resource-grid">
               <ResourceBar label="CPU · сейчас" used={node.cpuPercent} total={100} unit="percent" hint={`${node.cpuCapacity || '—'} vCPU`} />
               <ResourceBar label="Оперативная память" used={node.memoryUsedBytes} total={node.memoryTotalBytes} />
@@ -133,6 +144,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
           {!nodes.length && <Empty>Узлы не найдены.</Empty>}
         </div>
       </section>
+      {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} pods={pods} onClose={() => setSelectedNodeId(null)} /></div>}
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Микросервисы и базы данных</h2><div className="flex flex-wrap gap-3 items-center">
           <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? 'pgEdge / PostgreSQL' : ns}</option>)}</select>

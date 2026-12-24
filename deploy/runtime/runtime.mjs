@@ -373,11 +373,18 @@ export function kubernetesTelemetryResources(apiAccess=null){
   {apiGroups:[''],resources:['nodes/proxy'],verbs:['get']}
  ]},
   {apiVersion:rbac,kind:'ClusterRoleBinding',metadata:{name:nodeRole},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'ClusterRole',name:nodeRole},subjects:[subject]});
+ const podRole='taskforge-k3s-lab-observability-pods';
+ resources.push({apiVersion:rbac,kind:'ClusterRole',metadata:{name:podRole},rules:[
+  // The cluster page lists containers on every K3s node, including system Pods.
+  // This grants only Pod metadata reads and bounded log reads; no exec, secrets or writes.
+  {apiGroups:[''],resources:['pods'],verbs:['get','list']},
+  {apiGroups:[''],resources:['pods/log'],verbs:['get']}
+ ]},
+  {apiVersion:rbac,kind:'ClusterRoleBinding',metadata:{name:podRole},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'ClusterRole',name:podRole},subjects:[subject]});
  for(const namespace of [LOCAL_NAMESPACE,'taskforge-k3s-lab-db']){
   const name=`${namespace}-observability-read`;
   resources.push({apiVersion:rbac,kind:'Role',metadata:{name,namespace},rules:[
-   {apiGroups:[''],resources:['pods','events'],verbs:['get','list']},
-   {apiGroups:[''],resources:['pods/log'],verbs:['get']},
+   {apiGroups:[''],resources:['events'],verbs:['get','list']},
    {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],verbs:['get','list']}
   ]},{apiVersion:rbac,kind:'RoleBinding',metadata:{name,namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name},subjects:[subject]});
  }

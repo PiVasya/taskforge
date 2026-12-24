@@ -9,8 +9,8 @@ using System.Text.RegularExpressions;
 
 namespace TaskForge.Observability.Api.Services.Cluster;
 
-// Kubernetes API client with read access to the configured app/database
-// namespaces and one explicit, app-namespace-only rollout patch permission.
+// Kubernetes API client with read access to cluster Pod metadata/logs, the
+// configured app/database namespaces, and one explicit rollout patch permission.
 // No host mounts, exec, secret listing, Docker socket or user-supplied URLs.
 // The projected account is scoped to ONE Kubernetes cluster.
 internal sealed class KubernetesClusterService
@@ -43,6 +43,10 @@ internal sealed class KubernetesClusterService
     internal const int PerLogBytes = 2 * 1024 * 1024;
     internal const int TotalLogBytes = 256 * 1024 * 1024;
     private readonly SemaphoreSlim _archiveGate = new(1, 1);
+    private readonly object _metricHistoryGate = new();
+    private readonly Dictionary<string, List<NodeMetricSample>> _metricHistory = new(StringComparer.Ordinal);
+    private static readonly TimeSpan MetricHistoryRetention = TimeSpan.FromHours(1);
+    private const int MetricHistoryMaxSamplesPerNode = 720;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
     internal static string[] ReadNamespaceConfiguration(IConfiguration configuration)
@@ -95,14 +99,15 @@ internal sealed class KubernetesClusterService
         }
     };
 
-    internal sealed record Container(string Name, string Image, bool Ready, int Restarts, string State, string? Reason, bool Init);
+    internal sealed record Container(string Name, string Image, bool Ready, int Restarts, string State, string? Reason, bool Init, bool Ephemeral = false);
+    internal sealed record NodeMetricSample(DateTimeOffset At, double? CpuPercent, long? MemoryUsedBytes, long? MemoryTotalBytes);
     internal sealed record Pod(string Namespace, string Name, string? NodeName, string Phase, bool Ready, string? OwnerKind, string? OwnerName,
         string? CreatedAt, string? DeletionTimestamp, Container[] Containers);
     internal sealed record Node(string Id, bool Ready, string? KubeletVersion, string? OsImage, string? Architecture, string? CpuCapacity,
         string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings,
         double? CpuPercent = null, long? MemoryUsedBytes = null, long? MemoryTotalBytes = null,
         long? DiskUsedBytes = null, long? DiskTotalBytes = null, string? StartedAt = null,
-        DateTimeOffset? MetricsAt = null, string? MetricsError = null);
+        DateTimeOffset? MetricsAt = null, string? MetricsError = null, NodeMetricSample[]? History = null);
     internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available);
     internal sealed record Event(string Namespace, string? Type, string? Reason, string? Object, string? Message, string? At, int Count);
     internal sealed record DatabaseCluster(string Namespace, string Name, string Phase, int Instances, int ReadyInstances,
@@ -133,7 +138,7 @@ internal sealed class KubernetesClusterService
     internal async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct)
     {
         var nodeTask = ListAsync("api/v1/nodes", ct);
-        var podsTask = ReadNamespacesAsync("api/v1", "pods", ct);
+        var podsTask = ListAsync("api/v1/pods", ct);
         var deploymentTask = ReadNamespacesAsync("apis/apps/v1", "deployments", ct);
         var statefulTask = ReadNamespacesAsync("apis/apps/v1", "statefulsets", ct);
         var daemonTask = ReadNamespacesAsync("apis/apps/v1", "daemonsets", ct);
@@ -145,10 +150,11 @@ internal sealed class KubernetesClusterService
         await Task.WhenAll(nodeTask, podsTask, deploymentTask, statefulTask, daemonTask, eventTask, claimTask, clusterTask);
         var parsedNodes = (await nodeTask).Select(ParseNode).ToArray();
         var measuredNodes = await Task.WhenAll(parsedNodes.Select(node => ReadNodeMetricsAsync(node, ct)));
+        var nodesWithHistory = RecordMetricHistory(measuredNodes);
         var podItems = await podsTask;
         var pods = podItems.Select(ParsePod).OrderBy(p => p.Namespace).ThenBy(p => p.Name).ToArray();
         return new Snapshot("kubernetes", DateTimeOffset.UtcNow,
-            measuredNodes.OrderBy(n => n.Id).ToArray(), pods,
+            nodesWithHistory.OrderBy(n => n.Id).ToArray(), pods,
             (await deploymentTask).Select(x => ParseWorkload(x, "Deployment"))
                 .Concat((await statefulTask).Select(x => ParseWorkload(x, "StatefulSet")))
                 .Concat((await daemonTask).Select(x => ParseWorkload(x, "DaemonSet")))
@@ -158,6 +164,33 @@ internal sealed class KubernetesClusterService
             (await clusterTask).Select(ParseDatabaseCluster).OrderBy(x => x.Name).ToArray(),
             (await claimTask).Select(x => ParseVolumeClaim(x, podItems)).OrderBy(x => x.Namespace).ThenBy(x => x.Name).ToArray(),
             "Готовность SeaweedFS Pod/PVC не доказывает побайтовую синхронизацию объектов. Проверяйте репликацию и audit отдельно.");
+    }
+
+    private Node[] RecordMetricHistory(Node[] nodes)
+    {
+        var now = DateTimeOffset.UtcNow;
+        lock (_metricHistoryGate)
+        {
+            var result = new Node[nodes.Length];
+            for (var index = 0; index < nodes.Length; index++)
+            {
+                var node = nodes[index];
+                if (!_metricHistory.TryGetValue(node.Id, out var history))
+                    _metricHistory[node.Id] = history = [];
+
+                if (node.MetricsError is null && node.MetricsAt is { } at &&
+                    (node.CpuPercent.HasValue || node.MemoryUsedBytes.HasValue) &&
+                    (history.Count == 0 || at - history[^1].At >= TimeSpan.FromSeconds(5)))
+                    history.Add(new NodeMetricSample(at, node.CpuPercent, node.MemoryUsedBytes, node.MemoryTotalBytes));
+
+                var cutoff = now - MetricHistoryRetention;
+                history.RemoveAll(sample => sample.At < cutoff);
+                if (history.Count > MetricHistoryMaxSamplesPerNode)
+                    history.RemoveRange(0, history.Count - MetricHistoryMaxSamplesPerNode);
+                result[index] = node with { History = history.ToArray() };
+            }
+            return result;
+        }
     }
 
     // This restarts already-rendered application workloads in sequence and
@@ -497,6 +530,41 @@ internal sealed class KubernetesClusterService
         return request;
     }
 
+    internal async Task<IResult> ReadContainerLogsAsync(string ns, string pod, string container, bool previous, int tailLines, CancellationToken ct)
+    {
+        static bool ValidName(string value) => Regex.IsMatch(value, @"\A[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\z", RegexOptions.CultureInvariant);
+        if (!ValidName(ns) || !ValidName(pod) || !ValidName(container))
+            return Results.NotFound();
+
+        JsonElement podObject;
+        try
+        {
+            podObject = await GetObjectAsync($"api/v1/namespaces/{Uri.EscapeDataString(ns)}/pods/{Uri.EscapeDataString(pod)}", ct);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return Results.NotFound();
+        }
+
+        var spec = Field(podObject, "spec");
+        var declared = Items(spec, "containers").Concat(Items(spec, "initContainers")).Concat(Items(spec, "ephemeralContainers"));
+        if (!declared.Any(item => string.Equals(Text(item, "name"), container, StringComparison.Ordinal)))
+            return Results.NotFound();
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        using var client = clients.CreateClient(ClientName);
+        var boundedLines = Math.Clamp(tailLines, 1, 500);
+        var path = $"api/v1/namespaces/{Uri.EscapeDataString(ns)}/pods/{Uri.EscapeDataString(pod)}/log" +
+            $"?container={Uri.EscapeDataString(container)}&timestamps=true&tailLines={boundedLines}&limitBytes=524288&previous={previous.ToString().ToLowerInvariant()}";
+        using var request = await RequestAsync(path, deadline.Token);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token));
+        if (!response.IsSuccessStatusCode)
+            return Results.Json(new { code = "KUBERNETES_CONTAINER_LOG_UNAVAILABLE", message = $"Kubernetes вернул HTTP {(int)response.StatusCode} для лога контейнера." }, statusCode: (int)response.StatusCode);
+        var text = await response.Content.ReadAsStringAsync(deadline.Token);
+        return Results.Text(text, "text/plain; charset=utf-8");
+    }
+
     internal async Task<IResult> DownloadLogsAsync(CancellationToken ct)
     {
         if (!await _archiveGate.WaitAsync(0, ct))
@@ -518,7 +586,7 @@ internal sealed class KubernetesClusterService
             using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
             {
                 await WriteJsonAsync(zip, "snapshot.json", snapshot, ct);
-                foreach (var pod in snapshot.Pods)
+                foreach (var pod in snapshot.Pods.Where(pod => _namespaces.Contains(pod.Namespace, StringComparer.Ordinal)))
                     foreach (var container in pod.Containers)
                         foreach (var previous in container.Restarts > 0 ? new[] { false, true } : new[] { false })
                         {
@@ -699,7 +767,7 @@ internal sealed class KubernetesClusterService
         var meta = Field(x, "metadata"); var status = Field(x, "status"); var spec = Field(x, "spec");
         var owners = Items(meta, "ownerReferences"); var owner = owners.FirstOrDefault(o => Bool(o, "controller"));
         if (owner.ValueKind == JsonValueKind.Undefined) owner = owners.FirstOrDefault();
-        Container[] Containers(string field, string statuses, bool init)
+        Container[] Containers(string field, string statuses, bool init, bool ephemeral = false)
         {
             var byName = Items(status, statuses).Where(c => Text(c, "name") != null).ToDictionary(c => Text(c, "name")!);
             return Items(spec, field).Select(c =>
@@ -709,12 +777,14 @@ internal sealed class KubernetesClusterService
                 var state = Field(s, "state");
                 var phase = new[] { "running", "waiting", "terminated" }.FirstOrDefault(p => Field(state, p).ValueKind == JsonValueKind.Object) ?? "unknown";
                 var reason = Text(Field(state, phase), "reason");
-                return new Container(name, Text(s, "image") ?? Text(c, "image") ?? "", Bool(s, "ready"), Int(s, "restartCount"), phase, reason, init);
+                return new Container(name, Text(s, "image") ?? Text(c, "image") ?? "", Bool(s, "ready"), Int(s, "restartCount"), phase, reason, init, ephemeral);
             }).ToArray();
         }
         return new Pod(Text(meta, "namespace") ?? "", Text(meta, "name") ?? "unknown", Text(spec, "nodeName"), Text(status, "phase") ?? "Unknown",
             Condition(status, "Ready"), Text(owner, "kind"), Text(owner, "name"), Text(meta, "creationTimestamp"), Text(meta, "deletionTimestamp"),
-            Containers("containers", "containerStatuses", false).Concat(Containers("initContainers", "initContainerStatuses", true)).ToArray());
+            Containers("containers", "containerStatuses", false)
+                .Concat(Containers("initContainers", "initContainerStatuses", true))
+                .Concat(Containers("ephemeralContainers", "ephemeralContainerStatuses", false, true)).ToArray());
     }
 
     internal static Workload ParseWorkload(JsonElement x, string kind)
