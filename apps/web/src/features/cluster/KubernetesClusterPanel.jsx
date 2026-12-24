@@ -102,7 +102,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
         <button type="button" className="tf-cluster-button" disabled={loading || updating} onClick={onRefresh}><RefreshCw size={15} className={loading ? 'tf-cluster-spin' : ''} />Обновить состояние</button>
         <button type="button" className="tf-cluster-button is-primary" disabled={!canUpdate || updating} onClick={onUpdate}
           title={canUpdate
-            ? 'Последовательно перезапустить готовые управляемые Deployment, DaemonSet и StatefulSet по текущим образам. Образы и миграции не меняются; K3s, pgEdge и сам observability-api не перезапускаются.'
+            ? 'Скачать последний успешный CI release, выполнить нужные миграции и последовательно обновить все управляемые образы TaskForge до immutable refs. Сам observability-api обновляется через отдельный Job.'
             : 'Запуск доступен только суперадминистратору.'}>
           <RefreshCw size={15} className={updating ? 'tf-cluster-spin' : ''} />{updating
             ? `Обновление ${rolloutProgress?.completed || 0}/${rolloutProgress?.workloadCount || '…'}`

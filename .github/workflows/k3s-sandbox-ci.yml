@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       build_all:
-        description: Explicitly rebuild and publish all 26 K3s images.
+        description: Explicitly rebuild and publish all 27 K3s images.
         type: boolean
         default: false
       images:
@@ -34,7 +34,7 @@ concurrency:
 jobs:
   # Same incremental release rule as develop-build.yml: only affected images,
   # diffed against the LAST SUCCESSFUL run (not merely the previous push).
-  # First use after switching from the old eight-image workflow bootstraps all 29.
+  # First use after switching from the older image workflow bootstraps all 27.
   changes:
     name: 01 | Select affected OCI images
     if: github.ref == 'refs/heads/cluster-v2' || startsWith(github.ref, 'refs/heads/k3s-') || startsWith(github.ref, 'refs/heads/k3s/')
@@ -72,6 +72,12 @@ jobs:
             -f branch="$GITHUB_REF_NAME" -f event=push -f status=success -F per_page=1 \
             --jq '.workflow_runs[0].head_sha // empty')"
           force_all=false
+          # The in-cluster updater consumes a complete immutable image map.
+          # Bootstrap every image once when that map has not been published yet.
+          if ! gh api "repos/${GITHUB_REPOSITORY}/branches/k3s-release" >/dev/null 2>&1; then
+            echo 'No published image release map; building the complete image catalog.'
+            force_all=true
+          fi
           if [[ "$BUILD_ALL" == 'true' ]]; then
             echo 'Manual full rebuild requested.'
             force_all=true
@@ -510,4 +516,92 @@ jobs:
             echo 'Incremental K3s release: only affected images are rebuilt.'
             echo 'Unchanged images remain available under the stable branch tag.'
             echo 'Isolated experimental image; no production deployment was triggered.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-release-manifest:
+    name: 05 | Publish immutable cluster release map
+    needs: [changes, publish-lab-images]
+    if: github.ref == 'refs/heads/cluster-v2' && needs.changes.result == 'success' && needs.publish-lab-images.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Build complete release manifest from successful image builds
+        env:
+          RELEASE_MATRIX: ${{ needs.changes.outputs.matrix }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          if git ls-remote --exit-code --heads origin k3s-release >/dev/null 2>&1; then
+            git fetch origin k3s-release:refs/remotes/origin/k3s-release
+          fi
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          catalog = json.loads(subprocess.check_output([sys.executable, 'scripts/ci/k3s-image-impact.py', '--all'], text=True))
+          expected = {item['name'] for item in catalog['include']}
+          selected = {item['name'] for item in json.loads(os.environ['RELEASE_MATRIX'])['include']}
+          previous = {}
+          try:
+              raw = subprocess.check_output(['git', 'show', 'refs/remotes/origin/k3s-release:images.json'], text=True)
+              document = json.loads(raw)
+              if document.get('schemaVersion') != 1 or document.get('repository') != os.environ['GITHUB_REPOSITORY'] or document.get('branch') != 'cluster-v2':
+                  raise SystemExit('Existing K3s release manifest has unexpected provenance.')
+              previous = document.get('images', {})
+          except subprocess.CalledProcessError:
+              pass
+
+          if previous and set(previous) != expected:
+              raise SystemExit('Existing K3s release manifest does not contain the complete image catalog.')
+          if not previous and selected != expected:
+              raise SystemExit('Initial K3s release must build every image before publishing its manifest.')
+          images = dict(previous)
+          owner = os.environ['GITHUB_REPOSITORY'].split('/', 1)[0].lower()
+          for name in selected:
+              images[name] = f'ghcr.io/{owner}/taskforge-k3s-lab/{name}:{os.environ["GITHUB_SHA"]}'
+          if set(images) != expected:
+              raise SystemExit('Release manifest is incomplete after applying the successful image matrix.')
+
+          manifest = {
+              'schemaVersion': 1,
+              'repository': os.environ['GITHUB_REPOSITORY'],
+              'branch': 'cluster-v2',
+              'commit': os.environ['GITHUB_SHA'],
+              'workflowRunId': os.environ['GITHUB_RUN_ID'],
+              'createdAt': datetime.now(timezone.utc).isoformat(),
+              'images': dict(sorted(images.items())),
+          }
+          Path(os.environ['RUNNER_TEMP'], 'k3s-release-images.json').write_text(
+              json.dumps(manifest, separators=(',', ':')) + '\n')
+          PY
+      - name: Publish latest successful image map
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -Eeuo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          manifest_branch="$RUNNER_TEMP/k3s-release-branch"
+          git worktree add --detach "$manifest_branch" "$GITHUB_SHA"
+          if git ls-remote --exit-code --heads origin k3s-release >/dev/null 2>&1; then
+            git -C "$manifest_branch" fetch origin k3s-release
+            git -C "$manifest_branch" checkout -B k3s-release FETCH_HEAD
+          else
+            git -C "$manifest_branch" checkout --orphan k3s-release
+            git -C "$manifest_branch" rm -rf . >/dev/null 2>&1 || true
+          fi
+          cp "$RUNNER_TEMP/k3s-release-images.json" "$manifest_branch/images.json"
+          git -C "$manifest_branch" add images.json
+          git -C "$manifest_branch" commit -m "Опубликована карта образов K3s ${GITHUB_SHA:0:12}"
+          git -C "$manifest_branch" push origin HEAD:refs/heads/k3s-release
+          {
+            echo '### Cluster update release map'
+            echo "- Published complete immutable image references for \`$GITHUB_SHA\`."
+            echo '- The SuperAdmin update button consumes this branch only after all quality and image jobs succeed.'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -497,13 +497,23 @@ export function buildClusterManifests(config,imageMap){
    if(rule.apiGroups.includes('apps')&&!rule.resources.includes('daemonsets'))rule.resources.push('daemonsets');
    if(rule.apiGroups.includes('')&&rule.resources.includes('pods')&&!rule.resources.includes('persistentvolumeclaims'))rule.resources.push('persistentvolumeclaims');
   }
-  // The cluster page can explicitly request a rolling restart of this
-  // cluster's managed application workloads. Keep the write scope in the app
-  // namespace and limited to Pod-template patches; the DB namespace stays read-only.
-  if(r.metadata.namespace===config.namespace&&rolloutWorkloadNames.length)
-   r.rules.push({apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],resourceNames:rolloutWorkloadNames,verbs:['patch']});
+  // The SuperAdmin API may enqueue and inspect a short-lived updater Job. Its
+  // dedicated ServiceAccount owns the actual application rollout permissions.
+  if(r.metadata.namespace===config.namespace)
+   r.rules.push({apiGroups:['batch'],resources:['jobs'],verbs:['get','list','create']});
   if(pgEdgeDatabase&&r.metadata.namespace===config.dbNamespace)r.rules.push({apiGroups:['postgresql.cnpg.io'],resources:['clusters'],verbs:['get','list']});
  }
+ const updaterAccount='taskforge-cluster-updater';
+ const updaterRole=`${config.namespace}-cluster-updater`;
+ files.infra.push(
+  {apiVersion:'v1',kind:'ServiceAccount',metadata:{name:updaterAccount,namespace:config.namespace},automountServiceAccountToken:false},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'Role',metadata:{name:updaterRole,namespace:config.namespace},rules:[
+   {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],verbs:['get','list']},
+   ...(rolloutWorkloadNames.length?[{apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],resourceNames:rolloutWorkloadNames,verbs:['patch']}]:[]),
+   {apiGroups:['batch'],resources:['jobs'],verbs:['get','list','create','patch']}
+  ]},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'RoleBinding',metadata:{name:updaterRole,namespace:config.namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name:updaterRole},subjects:[{kind:'ServiceAccount',name:updaterAccount,namespace:config.namespace}]}
+ );
  for(const job of files.jobs){
   job.metadata.name=job.metadata.name.replace(/-lab1$/,`-${config.releaseId}`);
   job.spec.template.spec.nodeSelector={[member]:'true','taskforge.io/full-api':'true'};

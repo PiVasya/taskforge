@@ -7,7 +7,9 @@ using System.Net.Http.Json;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Collections.Concurrent;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace TaskForge.Observability.Api.Services.Cluster;
@@ -133,6 +135,11 @@ internal sealed class KubernetesClusterService
         DateTimeOffset UpdatedAt, RolloutTarget[] Targets);
     internal sealed record RolloutView(string UpdateId, string Namespace, string Phase, int Completed,
         int WorkloadCount, string? CurrentWorkload, string? FailedWorkload, string? Error,
+        DateTimeOffset StartedAt, DateTimeOffset UpdatedAt, string? ReleaseCommit = null);
+    internal sealed record ClusterImageRelease(int SchemaVersion, string Repository, string Branch, string Commit,
+        string WorkflowRunId, DateTimeOffset CreatedAt, Dictionary<string, string> Images);
+    internal sealed record ClusterUpdateState(string UpdateId, string ReleaseCommit, string Phase, int Completed,
+        int WorkloadCount, string? CurrentWorkload, string? FailedWorkload, string? Error,
         DateTimeOffset StartedAt, DateTimeOffset UpdatedAt);
     internal sealed class RolloutConflictException(string message)
         : Exception(message)
@@ -143,6 +150,476 @@ internal sealed class KubernetesClusterService
     private static readonly TimeSpan WorkloadRolloutTimeout = TimeSpan.FromMinutes(3);
     private static readonly TimeSpan WorkloadPollInterval = TimeSpan.FromSeconds(2);
     private static readonly ConcurrentDictionary<string, byte> LocalRollouts = new(StringComparer.Ordinal);
+
+    private const string ReleaseUpdateLabel = "taskforge.io/cluster-update";
+    private const string ReleaseUpdateStateAnnotation = "taskforge.io/cluster-update-state";
+    private static readonly HashSet<string> ReleaseImageNames = new(StringComparer.Ordinal)
+    {
+        "ai-api", "browser-api", "code-analyzer", "cpp-runner", "csharp-runner", "education-api",
+        "execution-api", "execution-worker", "files-api", "front", "gateway", "identity-api",
+        "image-analyzer", "java-runner", "javascript-runner", "minecraft-api", "node-agent",
+        "notifications-api", "observability-api", "pascal-runner", "python-runner", "rating-worker",
+        "solutions-api", "sql-worker", "support-api", "support-bot", "tasks-api"
+    };
+
+    // The browser downloads the latest successful CI manifest and submits it
+    // here. This API validates provenance and immutable GHCR references, then
+    // starts a separate updater Job so observability-api can update itself.
+    internal async Task<RolloutView> StartReleaseUpdateAsync(string manifestJson, CancellationToken ct)
+    {
+        var release = ParseReleaseManifest(manifestJson);
+        var active = await ReadActiveReleaseUpdateAsync(ct);
+        if (active is not null) return active;
+
+        var observer = await GetObjectAsync(
+            $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/daemonsets/observability-api", ct);
+        if (Text(Field(Field(observer, "metadata"), "labels"), "taskforge.io/cluster") != _clusterName ||
+            !IsWorkloadReady(observer, "DaemonSet", out var desired) || desired == 0)
+            throw new RolloutConflictException("observability-api должен быть готов до запуска обновления кластера.");
+
+        var updateId = Guid.NewGuid().ToString("N");
+        var jobName = $"taskforge-cluster-update-{updateId[..12]}";
+        var now = DateTimeOffset.UtcNow;
+        var state = new ClusterUpdateState(updateId, release.Commit, "running", 0, 0,
+            "Подготовка release", null, null, now, now);
+        var job = BuildReleaseUpdateJob(observer, release, state, jobName);
+        await CreateJobAsync(job, ct);
+        return ToView(state);
+    }
+
+    internal async Task<RolloutView?> ReadReleaseUpdateAsync(string updateId, CancellationToken ct)
+    {
+        if (!Regex.IsMatch(updateId, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant)) return null;
+        return await ReadReleaseUpdateJobAsync($"taskforge-cluster-update-{updateId[..12]}", ct);
+    }
+
+    internal async Task<RolloutView?> ReadActiveReleaseUpdateAsync(CancellationToken ct)
+    {
+        var jobs = await ListAsync($"apis/batch/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/jobs", ct);
+        foreach (var job in jobs
+            .Where(item => Text(Field(Field(item, "metadata"), "labels"), ReleaseUpdateLabel) == "true")
+            .OrderByDescending(item => Text(Field(item, "metadata"), "creationTimestamp"), StringComparer.Ordinal))
+        {
+            var name = Text(Field(job, "metadata"), "name");
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var view = ReadReleaseUpdateState(job);
+            if (view is { Phase: "running" }) return view;
+        }
+        return null;
+    }
+
+    // This entrypoint runs only inside the isolated updater Job, not in the
+    // HTTP process. The Job survives the rolling restart of observability-api.
+    internal async Task ExecuteReleaseUpdateAsync(string manifestJson, string updateId, string jobName, CancellationToken ct)
+    {
+        var release = ParseReleaseManifest(manifestJson);
+        var current = new ClusterUpdateState(updateId, release.Commit, "running", 0, 0,
+            "Проверка состава кластера", null, null, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        try
+        {
+            var groups = new[]
+            {
+                (Resource: "deployments", Kind: "Deployment"),
+                (Resource: "daemonsets", Kind: "DaemonSet"),
+                (Resource: "statefulsets", Kind: "StatefulSet")
+            };
+            var workloads = new List<(string Resource, string Kind, JsonElement Item)>();
+            foreach (var group in groups)
+            {
+                var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/{group.Resource}";
+                workloads.AddRange((await ListAsync(path, ct)).Select(item => (group.Resource, group.Kind, item)));
+            }
+            workloads = workloads
+                .Where(item => Text(Field(Field(item.Item, "metadata"), "labels"), "taskforge.io/cluster") == _clusterName)
+                .OrderBy(item => item.Kind == "DaemonSet" && Text(Field(item.Item, "metadata"), "name") == "observability-api" ? 1 : 0)
+                .ThenBy(item => item.Kind, StringComparer.Ordinal)
+                .ThenBy(item => Text(Field(item.Item, "metadata"), "name"), StringComparer.Ordinal)
+                .ToList();
+
+            var changedWorkloads = new List<(string Resource, string Kind, string Name, int Desired)>();
+            foreach (var item in workloads)
+            {
+                var metadata = Field(item.Item, "metadata");
+                var name = Text(metadata, "name") ?? throw new InvalidOperationException("Managed workload has no name.");
+                if (!IsWorkloadReady(item.Item, item.Kind, out var desired) && desired > 0)
+                    throw new RolloutConflictException($"{item.Kind}/{name} не готов; сначала восстановите его, затем повторите обновление.");
+                var template = Field(Field(item.Item, "spec"), "template");
+                if (PodImagesNeedUpdate(Field(template, "spec"), release.Images))
+                    changedWorkloads.Add((item.Resource, item.Kind, name, desired));
+            }
+
+            var migrationTargets = await FindChangedMigrationJobsAsync(release, updateId, ct);
+            current = current with
+            {
+                WorkloadCount = migrationTargets.Count + changedWorkloads.Count,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            await SaveReleaseUpdateStateAsync(jobName, current, ct);
+
+            foreach (var migration in migrationTargets)
+            {
+                var label = $"Миграция {migration.Service}";
+                current = current with { CurrentWorkload = label, UpdatedAt = DateTimeOffset.UtcNow };
+                await SaveReleaseUpdateStateAsync(jobName, current, ct);
+                await CreateJobAsync(migration.Job, ct);
+                await WaitForMigrationJobAsync(migration.Name, migration.Service, ct);
+                current = current with { Completed = current.Completed + 1, CurrentWorkload = null, UpdatedAt = DateTimeOffset.UtcNow };
+                await SaveReleaseUpdateStateAsync(jobName, current, ct);
+            }
+
+            foreach (var target in changedWorkloads)
+            {
+                var workloadName = $"{target.Kind}/{target.Name}";
+                current = current with { CurrentWorkload = workloadName, UpdatedAt = DateTimeOffset.UtcNow };
+                await SaveReleaseUpdateStateAsync(jobName, current, ct);
+                var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/{target.Resource}/{Uri.EscapeDataString(target.Name)}";
+                var item = await GetObjectAsync(path, ct);
+                await PatchWorkloadImagesAsync(path, item, release, ct);
+                if (target.Desired > 0) await WaitForWorkloadReadyAsync(path, target.Kind, ct);
+                current = current with { Completed = current.Completed + 1, CurrentWorkload = null, UpdatedAt = DateTimeOffset.UtcNow };
+                await SaveReleaseUpdateStateAsync(jobName, current, ct);
+            }
+
+            current = current with { Phase = "succeeded", CurrentWorkload = null, Error = null, UpdatedAt = DateTimeOffset.UtcNow };
+            await SaveReleaseUpdateStateAsync(jobName, current, ct);
+            logger.LogInformation("[TFK8S] RELEASE_UPDATE_COMPLETED updateId={UpdateId} release={Release} workloads={Count}",
+                updateId, release.Commit, current.WorkloadCount);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            current = current with
+            {
+                Phase = "failed",
+                FailedWorkload = current.CurrentWorkload,
+                CurrentWorkload = null,
+                Error = ex is RolloutConflictException ? ex.Message : "Обновление остановлено; проверьте состояние workload и логи Job.",
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+            try { await SaveReleaseUpdateStateAsync(jobName, current, CancellationToken.None); }
+            catch (Exception stateError) { logger.LogError(stateError, "Could not persist failed image update updateId={UpdateId}", updateId); }
+            logger.LogError(ex, "[TFK8S] RELEASE_UPDATE_FAILED updateId={UpdateId} release={Release}", updateId, release.Commit);
+            throw;
+        }
+    }
+
+    private static ClusterImageRelease ParseReleaseManifest(string json)
+    {
+        if (string.IsNullOrWhiteSpace(json) || json.Length > 64 * 1024)
+            throw new InvalidOperationException("CI release manifest is missing or too large.");
+        ClusterImageRelease? release;
+        try { release = JsonSerializer.Deserialize<ClusterImageRelease>(json, JsonOptions); }
+        catch (JsonException) { release = null; }
+        if (release is null || release.SchemaVersion != 1 || release.Repository != "PiVasya/taskforge" || release.Branch != "cluster-v2" ||
+            !Regex.IsMatch(release.Commit ?? "", @"\A[0-9a-f]{40}\z", RegexOptions.CultureInvariant) ||
+            release.Images is null || !ReleaseImageNames.SetEquals(release.Images.Keys))
+            throw new InvalidOperationException("CI release manifest is incomplete or has unexpected provenance.");
+        foreach (var (name, image) in release.Images)
+        {
+            var prefix = $"ghcr.io/pivasya/taskforge-k3s-lab/{name}:";
+            if (image is null || !image.StartsWith(prefix, StringComparison.Ordinal) ||
+                !Regex.IsMatch(image[prefix.Length..], @"\A[0-9a-f]{40}\z", RegexOptions.CultureInvariant))
+                throw new InvalidOperationException($"CI release manifest has an invalid immutable image for {name}.");
+        }
+        return release;
+    }
+
+    private JsonObject BuildReleaseUpdateJob(JsonElement observer, ClusterImageRelease release, ClusterUpdateState state, string jobName)
+    {
+        var templateNode = JsonNode.Parse(Field(Field(observer, "spec"), "template").GetRawText()) as JsonObject
+            ?? throw new InvalidOperationException("observability-api Pod template is invalid.");
+        var templateMetadata = templateNode["metadata"] as JsonObject ?? new JsonObject();
+        templateNode["metadata"] = templateMetadata;
+        templateMetadata["labels"] = JsonSerializer.SerializeToNode(new Dictionary<string, string>
+        {
+            ["app"] = "cluster-update",
+            ["taskforge.io/cluster"] = _clusterName,
+            [ReleaseUpdateLabel] = "true"
+        });
+        templateMetadata["annotations"] = new JsonObject();
+        var podSpec = templateNode["spec"] as JsonObject ?? throw new InvalidOperationException("observability-api Pod spec is missing.");
+        var sourceContainers = podSpec["containers"] as JsonArray ?? throw new InvalidOperationException("observability-api container is missing.");
+        var sourceContainer = sourceContainers.Select(node => node as JsonObject)
+            .FirstOrDefault(node => node?["name"]?.GetValue<string>() == "observability-api")?.DeepClone() as JsonObject
+            ?? throw new InvalidOperationException("observability-api container is missing.");
+        var tokenVolume = (podSpec["volumes"] as JsonArray)?.Select(node => node as JsonObject)
+            .FirstOrDefault(node => node?["name"]?.GetValue<string>() == "kube-api-access")?.DeepClone();
+        if (tokenVolume is null) throw new InvalidOperationException("Kubernetes API token volume is missing.");
+
+        sourceContainer["name"] = "cluster-update";
+        sourceContainer["command"] = JsonSerializer.SerializeToNode(new[] { "dotnet" });
+        sourceContainer["args"] = JsonSerializer.SerializeToNode(new[] { "TaskForge.Observability.Api.dll", "--taskforge-cluster-update" });
+        sourceContainer["ports"] = null;
+        sourceContainer["readinessProbe"] = null;
+        sourceContainer["livenessProbe"] = null;
+        sourceContainer["startupProbe"] = null;
+        sourceContainer["envFrom"] = null;
+        sourceContainer["volumeMounts"] = JsonSerializer.SerializeToNode(new[]
+        {
+            new { name = "kube-api-access", mountPath = CredentialDirectory, readOnly = true }
+        });
+        sourceContainer["env"] = JsonSerializer.SerializeToNode(new[]
+        {
+            new { name = "KubernetesTelemetry__Namespace", value = _namespaces[0] },
+            new { name = "KubernetesTelemetry__DatabaseNamespace", value = _namespaces[1] },
+            new { name = "KubernetesTelemetry__ClusterName", value = _clusterName },
+            new { name = "TASKFORGE_UPDATE_ID", value = state.UpdateId },
+            new { name = "TASKFORGE_UPDATE_JOB", value = jobName },
+            new { name = "TASKFORGE_RELEASE_MANIFEST_B64", value = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(release, JsonOptions))) }
+        });
+        podSpec["containers"] = new JsonArray(sourceContainer);
+        podSpec["volumes"] = new JsonArray(tokenVolume);
+        podSpec["automountServiceAccountToken"] = false;
+        podSpec["serviceAccountName"] = "taskforge-cluster-updater";
+        podSpec["restartPolicy"] = "Never";
+
+        return new JsonObject
+        {
+            ["apiVersion"] = "batch/v1",
+            ["kind"] = "Job",
+            ["metadata"] = new JsonObject
+            {
+                ["name"] = jobName,
+                ["namespace"] = _namespaces[0],
+                ["labels"] = JsonSerializer.SerializeToNode(new Dictionary<string, string>
+                {
+                    ["app"] = "cluster-update",
+                    ["taskforge.io/cluster"] = _clusterName,
+                    [ReleaseUpdateLabel] = "true",
+                    ["taskforge.io/update-id"] = state.UpdateId
+                }),
+                ["annotations"] = JsonSerializer.SerializeToNode(new Dictionary<string, string>
+                {
+                    [ReleaseUpdateStateAnnotation] = JsonSerializer.Serialize(state, JsonOptions)
+                })
+            },
+            ["spec"] = new JsonObject
+            {
+                ["backoffLimit"] = 0,
+                ["activeDeadlineSeconds"] = 14400,
+                ["ttlSecondsAfterFinished"] = 86400,
+                ["template"] = templateNode
+            }
+        };
+    }
+
+    private async Task CreateJobAsync(JsonObject job, CancellationToken ct)
+    {
+        var name = job["metadata"]?["name"]?.GetValue<string>() ?? throw new InvalidOperationException("Kubernetes Job has no name.");
+        var path = $"apis/batch/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/jobs";
+        using var content = JsonContent.Create(job, mediaType: new MediaTypeHeaderValue("application/json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Post, content);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (response.IsSuccessStatusCode) return;
+        if (response.StatusCode == HttpStatusCode.Conflict)
+        {
+            _ = await GetObjectAsync($"{path}/{Uri.EscapeDataString(name)}", ct);
+            return;
+        }
+        throw new HttpRequestException($"Kubernetes rejected Job {name} with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    private async Task<List<(string Name, string Service, JsonObject Job)>> FindChangedMigrationJobsAsync(
+        ClusterImageRelease release, string updateId, CancellationToken ct)
+    {
+        var path = $"apis/batch/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/jobs";
+        var jobs = await ListAsync(path, ct);
+        var templates = jobs
+            .Where(job => Text(Field(Field(job, "metadata"), "labels"), "taskforge.io/cluster") == _clusterName)
+            .Where(job => Text(Field(Field(Field(Field(job, "spec"), "template"), "metadata"), "labels"), "taskforge.io/role") == "migration")
+            .ToArray();
+        var results = new List<(string Name, string Service, JsonObject Job)>();
+
+        foreach (var group in templates
+            .GroupBy(job => Text(Field(Field(job, "metadata"), "labels"), "app"), StringComparer.Ordinal)
+            .Where(group => !string.IsNullOrWhiteSpace(group.Key) && ReleaseImageNames.Contains(group.Key!)))
+        {
+            var source = group.OrderByDescending(job => Text(Field(job, "metadata"), "creationTimestamp"), StringComparer.Ordinal).First();
+            var sourceNode = JsonNode.Parse(source.GetRawText()) as JsonObject ?? throw new InvalidOperationException("Migration Job template is invalid.");
+            var spec = sourceNode["spec"] as JsonObject ?? throw new InvalidOperationException("Migration Job spec is missing.");
+            var pod = spec["template"]?["spec"] as JsonObject ?? throw new InvalidOperationException("Migration Pod spec is missing.");
+            if (!ReplacePodImages(pod, release.Images)) continue;
+            var service = group.Key!;
+            var name = $"migrate-{service}-{updateId[..8]}";
+            spec.Remove("selector");
+            spec.Remove("manualSelector");
+            spec["ttlSecondsAfterFinished"] = 86400;
+            var labels = new Dictionary<string, string>
+            {
+                ["app"] = service,
+                ["taskforge.io/cluster"] = _clusterName,
+                ["taskforge.io/release"] = release.Commit,
+                ["taskforge.io/role"] = "migration"
+            };
+            sourceNode["metadata"] = JsonSerializer.SerializeToNode(new Dictionary<string, object?>
+            {
+                ["name"] = name,
+                ["namespace"] = _namespaces[0],
+                ["labels"] = labels
+            });
+            sourceNode.Remove("status");
+            var templateMetadata = (JsonObject)spec["template"]!["metadata"]!;
+            templateMetadata["labels"] = JsonSerializer.SerializeToNode(new Dictionary<string, string>
+            {
+                ["app"] = service,
+                ["taskforge.io/cluster"] = _clusterName,
+                ["taskforge.io/role"] = "migration",
+                ["taskforge.io/release"] = release.Commit
+            });
+            results.Add((name, service, sourceNode));
+        }
+        return results;
+    }
+
+    private async Task WaitForMigrationJobAsync(string name, string service, CancellationToken ct)
+    {
+        var path = $"apis/batch/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/jobs/{Uri.EscapeDataString(name)}";
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(20);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            var job = await GetObjectAsync(path, ct);
+            var status = Field(job, "status");
+            var failed = Items(status, "conditions").FirstOrDefault(condition =>
+                Text(condition, "type") is "Failed" or "FailureTarget" && Text(condition, "status") == "True");
+            if (failed.ValueKind == JsonValueKind.Object)
+                throw new InvalidOperationException($"Миграция {service} завершилась с ошибкой.");
+            if (Condition(status, "Complete")) return;
+            await Task.Delay(TimeSpan.FromSeconds(2), ct);
+        }
+        throw new TimeoutException($"Миграция {service} не завершилась за 20 минут.");
+    }
+
+    private async Task PatchWorkloadImagesAsync(string path, JsonElement item, ClusterImageRelease release, CancellationToken ct)
+    {
+        var template = Field(Field(item, "spec"), "template");
+        var podSpec = Field(template, "spec");
+        var patchSpec = new JsonObject();
+        foreach (var collectionName in new[] { "containers", "initContainers" })
+        {
+            var updates = GetImagePatch(Field(podSpec, collectionName), release.Images);
+            if (updates.Count > 0) patchSpec[collectionName] = updates;
+        }
+        if (patchSpec.Count == 0) return;
+        var patch = new JsonObject
+        {
+            ["spec"] = new JsonObject
+            {
+                ["template"] = new JsonObject
+                {
+                    ["metadata"] = new JsonObject
+                    {
+                        ["annotations"] = new JsonObject { ["taskforge.io/release-commit"] = release.Commit }
+                    },
+                    ["spec"] = patchSpec
+                }
+            }
+        };
+        using var content = JsonContent.Create(patch, mediaType: new MediaTypeHeaderValue("application/strategic-merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, content);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Kubernetes rejected image update with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    private static JsonArray GetImagePatch(JsonElement containers, IReadOnlyDictionary<string, string> images)
+    {
+        var result = new JsonArray();
+        foreach (var container in ItemsFrom(containers))
+        {
+            var name = Text(container, "name");
+            var image = Text(container, "image");
+            if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(image)) continue;
+            var key = ImageKey(image);
+            if (key is null) continue;
+            if (!images.TryGetValue(key, out var wanted)) throw new InvalidOperationException($"Release image {key} is missing.");
+            if (wanted == image) continue;
+            result.Add(new JsonObject { ["name"] = name, ["image"] = wanted });
+        }
+        return result;
+    }
+
+    private static bool PodImagesNeedUpdate(JsonElement podSpec, IReadOnlyDictionary<string, string> images) =>
+        GetImagePatch(Field(podSpec, "containers"), images).Count > 0 ||
+        GetImagePatch(Field(podSpec, "initContainers"), images).Count > 0;
+
+    private static bool ReplacePodImages(JsonObject podSpec, IReadOnlyDictionary<string, string> images)
+    {
+        var changed = false;
+        foreach (var collectionName in new[] { "containers", "initContainers" })
+        {
+            if (podSpec[collectionName] is not JsonArray containers) continue;
+            foreach (var node in containers)
+            {
+                if (node is not JsonObject container || container["image"] is not JsonValue imageNode || !imageNode.TryGetValue<string>(out var image)) continue;
+                var key = ImageKey(image);
+                if (key is null) continue;
+                if (!images.TryGetValue(key, out var wanted)) throw new InvalidOperationException($"Release image {key} is missing.");
+                if (image == wanted) continue;
+                container["image"] = wanted;
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private static string? ImageKey(string image)
+    {
+        const string prefix = "ghcr.io/pivasya/taskforge-k3s-lab/";
+        if (!image.StartsWith(prefix, StringComparison.Ordinal)) return null;
+        var remaining = image[prefix.Length..];
+        var end = remaining.IndexOfAny([':', '@']);
+        if (end <= 0) throw new InvalidOperationException("Managed image reference is malformed.");
+        var name = remaining[..end];
+        if (!ReleaseImageNames.Contains(name)) throw new InvalidOperationException($"Unknown managed image {name}.");
+        return name;
+    }
+
+    private static IEnumerable<JsonElement> ItemsFrom(JsonElement value) =>
+        value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().ToArray() : [];
+
+    private async Task SaveReleaseUpdateStateAsync(string jobName, ClusterUpdateState state, CancellationToken ct)
+    {
+        var patch = JsonSerializer.SerializeToNode(new
+        {
+            metadata = new { annotations = new Dictionary<string, string> { [ReleaseUpdateStateAnnotation] = JsonSerializer.Serialize(state, JsonOptions) } }
+        });
+        using var content = JsonContent.Create(patch, mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        var path = $"apis/batch/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/jobs/{Uri.EscapeDataString(jobName)}";
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, content);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Could not save cluster update progress (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
+    }
+
+    private async Task<RolloutView?> ReadReleaseUpdateJobAsync(string jobName, CancellationToken ct)
+    {
+        try { return ReadReleaseUpdateState(await GetObjectAsync(
+            $"apis/batch/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/jobs/{Uri.EscapeDataString(jobName)}", ct)); }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { return null; }
+    }
+
+    private RolloutView? ReadReleaseUpdateState(JsonElement job)
+    {
+        var metadata = Field(job, "metadata");
+        if (Text(Field(metadata, "labels"), "taskforge.io/cluster") != _clusterName || Text(Field(metadata, "labels"), ReleaseUpdateLabel) != "true") return null;
+        var raw = Text(Field(metadata, "annotations"), ReleaseUpdateStateAnnotation);
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        ClusterUpdateState? state;
+        try { state = JsonSerializer.Deserialize<ClusterUpdateState>(raw, JsonOptions); }
+        catch (JsonException) { return null; }
+        if (state is null || !Regex.IsMatch(state.UpdateId, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant)) return null;
+        var status = Field(job, "status");
+        if (state.Phase == "running" && Condition(status, "Complete")) state = state with { Phase = "succeeded", CurrentWorkload = null };
+        if (state.Phase == "running" && (Int(status, "failed") > 0 || Condition(status, "Failed")))
+            state = state with { Phase = "failed", FailedWorkload = "Updater Job", CurrentWorkload = null, Error = "Updater Job не смог запуститься или завершился с ошибкой." };
+        return ToView(state);
+    }
+
+    private RolloutView ToView(ClusterUpdateState state) => new(state.UpdateId, _namespaces[0], state.Phase,
+        state.Completed, state.WorkloadCount, state.CurrentWorkload, state.FailedWorkload,
+        state.Error, state.StartedAt, state.UpdatedAt, state.ReleaseCommit);
 
     internal async Task<Snapshot> ReadSnapshotAsync(CancellationToken ct)
     {

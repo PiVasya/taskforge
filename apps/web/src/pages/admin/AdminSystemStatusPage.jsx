@@ -93,7 +93,8 @@ export default function AdminSystemStatusPage() {
     if (result?.phase === 'failed') {
       notifyRef.current.error(`Обновление остановлено на ${result.failedWorkload || 'workload'}: ${result.error || 'не удалось дождаться готовности'}`);
     } else if (result?.phase === 'succeeded') {
-      notifyRef.current.success(`Обновление завершено: ${result.completed}/${result.workloadCount} workload готовы.`);
+      const release = result.releaseCommit ? ` · ${result.releaseCommit.slice(0, 12)}` : '';
+      notifyRef.current.success(`CI release применён${release}: ${result.completed}/${result.workloadCount} этапов выполнено.`);
     }
     setRolloutNotice('');
     await load(true);

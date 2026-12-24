@@ -6,9 +6,18 @@ export async function getSystemStatus({ signal } = {}) {
 }
 
 export async function updateKubernetesCluster({ signal } = {}) {
-  const { data } = await api.post('/api/admin/cluster/update', {}, {
+  const cacheBust = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const releaseResponse = await fetch(
+    `https://raw.githubusercontent.com/PiVasya/taskforge/k3s-release/images.json?update=${cacheBust}`,
+    { cache: 'no-store', signal, headers: { 'Cache-Control': 'no-cache' } },
+  );
+  if (!releaseResponse.ok) {
+    throw new Error(`Не удалось скачать карту образов из CI: HTTP ${releaseResponse.status}.`);
+  }
+  const releaseManifest = await releaseResponse.json();
+  const { data } = await api.post('/api/admin/cluster/update', { releaseManifest }, {
     signal,
-    timeout: 2 * 60 * 1000,
+    timeout: 30 * 1000,
   });
   return data;
 }

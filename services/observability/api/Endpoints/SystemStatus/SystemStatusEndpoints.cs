@@ -1,4 +1,5 @@
 using TaskForge.Observability.Api.Services.Cluster;
+using System.Text.Json;
 
 namespace TaskForge.Observability.Api.Endpoints;
 
@@ -26,9 +27,10 @@ internal static partial class ObservabilityApiEndpoints
                 if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
                 try
                 {
-                    var result = await service.StartApplicationRolloutAsync(ct);
-                    if (result.WorkloadCount == 0)
-                        return Results.Conflict(new { code = "NO_MANAGED_CLUSTER_WORKLOADS", message = "В namespace TaskForge не найдены управляемые workload." });
+                    var payload = await http.Request.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
+                    var manifest = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("releaseManifest", out var value)
+                        ? value.GetRawText() : string.Empty;
+                    var result = await service.StartReleaseUpdateAsync(manifest, ct);
                     return Results.Accepted($"/api/admin/cluster/update/{result.UpdateId}", result);
                 }
                 catch (KubernetesClusterService.RolloutConflictException ex) when (!ct.IsCancellationRequested)
@@ -40,8 +42,13 @@ internal static partial class ObservabilityApiEndpoints
                         message = ex.Message
                     }, statusCode: StatusCodes.Status409Conflict);
                 }
+                catch (InvalidOperationException ex) when (!ct.IsCancellationRequested)
+                {
+                    return Results.Json(new { code = "KUBERNETES_RELEASE_INVALID", message = ex.Message },
+                        statusCode: StatusCodes.Status409Conflict);
+                }
                 catch (Exception ex) when (!ct.IsCancellationRequested &&
-                    (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or TimeoutException))
+                    (ex is HttpRequestException or IOException or OperationCanceledException or TimeoutException or JsonException))
                 {
                     logs.CreateLogger("KubernetesTelemetry").LogWarning("Kubernetes rollout request failed: {Type}", ex.GetType().Name);
                     return Results.Json(new
@@ -57,7 +64,7 @@ internal static partial class ObservabilityApiEndpoints
                 if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
                 try
                 {
-                    var result = await service.ReadActiveApplicationRolloutAsync(ct);
+                    var result = await service.ReadActiveReleaseUpdateAsync(ct);
                     return result is null ? Results.NoContent() : Results.Ok(result);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested &&
@@ -76,7 +83,7 @@ internal static partial class ObservabilityApiEndpoints
                 if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
                 try
                 {
-                    var result = await service.ReadApplicationRolloutAsync(updateId, ct);
+                    var result = await service.ReadReleaseUpdateAsync(updateId, ct);
                     return result is null ? Results.NotFound() : Results.Ok(result);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested &&

@@ -13,6 +13,12 @@ using static TaskForge.Observability.Api.Services.Common.ObservabilityApiCommonS
 using static TaskForge.Observability.Api.Services.Mapping.ObservabilityApiMappingService;
 using static TaskForge.Observability.Api.Services.Serialization.ObservabilityApiSerializationService;
 
+if (args.Length == 1 && args[0] == "--taskforge-cluster-update")
+{
+    await KubernetesClusterUpdateCommand.RunAsync();
+    return;
+}
+
 var builder = WebApplication.CreateBuilder(args);
 
 // Schema migrations and one-off initialization are deployment jobs in a cluster.
