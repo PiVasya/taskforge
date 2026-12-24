@@ -43,7 +43,7 @@ internal sealed class SubmissionLiveProgress
         internal readonly HashSet<Subscription> Subscribers = new();
     }
 
-    internal SubmissionLiveProgress(IServiceProvider services, IConfiguration configuration)
+    public SubmissionLiveProgress(IServiceProvider services, IConfiguration configuration)
     {
         if (configuration.GetValue("Cluster:NodeLocalRedis", false))
         {

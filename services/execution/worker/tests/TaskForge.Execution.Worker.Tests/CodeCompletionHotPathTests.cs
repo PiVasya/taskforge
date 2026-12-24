@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
@@ -10,7 +11,7 @@ public sealed class CodeCompletionHotPathTests
 {
     private sealed class PipelineHandler(bool analyzerAvailable = true) : HttpMessageHandler, IHttpClientFactory
     {
-        internal List<string> Calls { get; } = [];
+        internal ConcurrentQueue<string> Calls { get; } = new();
         internal JsonElement Completion { get; private set; }
         internal JsonElement RunnerRequest { get; private set; }
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
@@ -18,7 +19,7 @@ public sealed class CodeCompletionHotPathTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var path = request.RequestUri!.AbsolutePath;
-            Calls.Add(path);
+            Calls.Enqueue(path);
             var body = request.Content is null ? "{}" : await request.Content.ReadAsStringAsync(ct);
             if (path == "/analyze")
                 return new(analyzerAvailable ? HttpStatusCode.OK : HttpStatusCode.ServiceUnavailable)
@@ -29,6 +30,8 @@ public sealed class CodeCompletionHotPathTests
                 return new(HttpStatusCode.OK)
                 { Content = new StringContent("{\"results\":[{\"passed\":true,\"exitCode\":0},{\"passed\":true,\"exitCode\":0}]}") };
             }
+            if (path.EndsWith("/live-progress", StringComparison.Ordinal))
+                return new(HttpStatusCode.OK) { Content = new StringContent("{\"ok\":true}") };
             if (path.EndsWith("/complete", StringComparison.Ordinal))
             {
                 Completion = JsonSerializer.Deserialize<JsonElement>(body);
@@ -54,7 +57,12 @@ public sealed class CodeCompletionHotPathTests
         using var worker = new Worker(NullLogger<Worker>.Instance, handler, new ConfigurationBuilder().Build());
         var job = Job();
         await worker.ProcessJobAsync(job, CancellationToken.None);
-        Assert.Equal(["/analyze", "/run-tests", $"/api/internal/execution/jobs/{job.Id}/complete"], handler.Calls);
+        var liveProgressPath = $"/api/internal/solutions/submissions/{job.SubmissionId:D}/live-progress";
+        var completionPath = $"/api/internal/execution/jobs/{job.Id}/complete";
+        Assert.Equal(new[] { "/analyze", liveProgressPath, "/run-tests" }, handler.Calls.Take(3).ToArray());
+        Assert.Equal(2, handler.Calls.Count(path => path == liveProgressPath));
+        Assert.Contains(completionPath, handler.Calls);
+        Assert.Equal(5, handler.Calls.Count);
         Assert.Equal("print(2)", handler.RunnerRequest.GetProperty("code").GetString());
         Assert.Equal(2, handler.RunnerRequest.GetProperty("tests").GetArrayLength());
         Assert.Equal("test-attestation", handler.RunnerRequest.GetProperty("attestation").GetProperty("signature").GetString());
@@ -70,7 +78,13 @@ public sealed class CodeCompletionHotPathTests
         using var worker = new Worker(NullLogger<Worker>.Instance, handler, new ConfigurationBuilder().Build());
         var job = Job();
         await worker.ProcessJobAsync(job, CancellationToken.None);
-        Assert.Equal(["/analyze", $"/api/internal/execution/jobs/{job.Id}/complete"], handler.Calls);
+        var liveProgressPath = $"/api/internal/solutions/submissions/{job.SubmissionId:D}/live-progress";
+        var completionPath = $"/api/internal/execution/jobs/{job.Id}/complete";
+        Assert.Equal(new[] { "/analyze", liveProgressPath }, handler.Calls.Take(2).ToArray());
+        Assert.Equal(2, handler.Calls.Count(path => path == liveProgressPath));
+        Assert.Contains(completionPath, handler.Calls);
+        Assert.DoesNotContain("/run-tests", handler.Calls);
+        Assert.Equal(4, handler.Calls.Count);
         Assert.Equal("JudgeUnavailable", handler.Completion.GetProperty("status").GetString());
         Assert.False(handler.Completion.GetProperty("passed").GetBoolean());
     }
