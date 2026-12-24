@@ -51,6 +51,25 @@ internal static partial class ObservabilityApiEndpoints
                     }, statusCode: StatusCodes.Status503ServiceUnavailable);
                 }
             });
+            app.MapGet("/api/admin/cluster/update/active", async (KubernetesClusterService service, HttpContext http, IConfiguration cfg, CancellationToken ct) =>
+            {
+                http.Response.Headers.CacheControl = "no-store";
+                if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+                try
+                {
+                    var result = await service.ReadActiveApplicationRolloutAsync(ct);
+                    return result is null ? Results.NoContent() : Results.Ok(result);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested &&
+                    (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException))
+                {
+                    return Results.Json(new
+                    {
+                        code = "KUBERNETES_ROLLOUT_STATUS_UNAVAILABLE",
+                        message = "Не удалось прочитать состояние обновления Kubernetes. Сам rollout продолжает выполняться."
+                    }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+            });
             app.MapGet("/api/admin/cluster/update/{updateId}", async (string updateId, KubernetesClusterService service, HttpContext http, IConfiguration cfg, CancellationToken ct) =>
             {
                 http.Response.Headers.CacheControl = "no-store";
@@ -111,6 +130,7 @@ internal static partial class ObservabilityApiEndpoints
             app.MapGet("/api/admin/system-status", Disabled);
             app.MapGet("/api/admin/cluster", Disabled);
             app.MapPost("/api/admin/cluster/update", (HttpResponse response) => Disabled(response));
+            app.MapGet("/api/admin/cluster/update/active", (HttpResponse response) => Disabled(response));
             app.MapGet("/api/admin/cluster/update/{updateId}", (HttpResponse response) => Disabled(response));
             app.MapGet("/api/admin/cluster/kubernetes/logs/download", Disabled);
             app.MapGet("/api/admin/cluster/kubernetes/namespaces/{ns}/pods/{pod}/containers/{container}/logs", (HttpResponse response) => Disabled(response));

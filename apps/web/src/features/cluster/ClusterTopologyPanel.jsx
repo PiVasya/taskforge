@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import api from '../../api/http';
+import { emitAuthRequired } from '../../auth/authEvents';
 import { Empty, Metric, ResourceBar, Row, Tag } from './ClusterShared';
 import { bytes, dateTime, duration, nodeShortCode } from './clusterModel';
 
@@ -136,7 +137,10 @@ export default function ClusterTopologyPanel({ auto, snapshot }) {
       setForm(current => current ? { ...current, expectedRevision: r.data.revision } : current);
       setError('');
     } catch (e) {
-      if (!signal?.aborted && e.response?.status !== 404) setError(describeError(e));
+      if (!signal?.aborted && e.response?.status !== 404) {
+        if (Number(e?.response?.status) === 401) emitAuthRequired();
+        setError(describeError(e));
+      }
     }
   }, []);
   useEffect(() => {

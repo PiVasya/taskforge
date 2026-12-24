@@ -280,6 +280,14 @@ internal sealed class KubernetesClusterService
         return all is not null && all.UpdateId == updateId ? ToView(all) : null;
     }
 
+    internal async Task<RolloutView?> ReadActiveApplicationRolloutAsync(CancellationToken ct)
+    {
+        var state = await ReadRolloutAnchorAsync(ct);
+        return state is { Phase: "running" } && DateTimeOffset.UtcNow - state.UpdatedAt < RolloutHeartbeatExpiry
+            ? ToView(state)
+            : null;
+    }
+
     private async Task<RolloutState?> ReadRolloutAnchorAsync(CancellationToken ct)
     {
         var listed = new List<(string Resource, string Kind, JsonElement Item)>();

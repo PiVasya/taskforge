@@ -30,7 +30,7 @@ function PodState({ pod }) {
 // A real Kubernetes snapshot, not an imitation of the retired HA/Patroni panel.
 // A completed migration Job is not a broken Pod; scaled-down deployments are
 // shown explicitly even when no Pod exists for them.
-export default function KubernetesClusterPanel({ data, loading, updating = false, rolloutProgress, error, auto, canUpdate = false, onAuto, onRefresh, onUpdate }) {
+export default function KubernetesClusterPanel({ data, loading, updating = false, rolloutProgress, rolloutNotice, error, auto, canUpdate = false, onAuto, onRefresh, onUpdate }) {
   const notify = useNotify();
   const [scope, setScope] = useState('all');
   const [issuesOnly, setIssuesOnly] = useState(false);
@@ -108,6 +108,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
       </div>
     </div>
     {error && <div role="alert" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{error}</div>}
+    {rolloutNotice && <div role="status" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{rolloutNotice}</div>}
     <ClusterTopologyPanel auto={auto} snapshot={data} />
     {!data ? <section className="tf-cluster-panel"><Empty>{loading ? 'Получаем состояние Kubernetes…' : 'Kubernetes API недоступен. Проверьте observability-api, RBAC и сеть.'}</Empty></section> : <>
       <div className="tf-cluster-callout"><Server size={17} />Состояние всех узлов и сервисов из общего Kubernetes API. Готовность Pod не заменяет проверку работы приложения и базы данных.</div>

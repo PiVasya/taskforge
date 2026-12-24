@@ -385,6 +385,7 @@ export function kubernetesTelemetryResources(apiAccess=null){
   const name=`${namespace}-observability-read`;
   resources.push({apiVersion:rbac,kind:'Role',metadata:{name,namespace},rules:[
    {apiGroups:[''],resources:['events'],verbs:['get','list']},
+   {apiGroups:[''],resources:['persistentvolumeclaims'],verbs:['get','list']},
    {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],verbs:['get','list']}
   ]},{apiVersion:rbac,kind:'RoleBinding',metadata:{name,namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name},subjects:[subject]});
  }
