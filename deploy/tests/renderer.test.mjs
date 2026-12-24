@@ -231,6 +231,10 @@ test('no Node Agent is rendered and only the dedicated app updater gets rollout 
  assert.equal(updaterBinding.roleRef.name,updaterRole.metadata.name);
  assert.deepEqual(updaterBinding.subjects,[{kind:'ServiceAccount',name:updaterAccount.metadata.name,namespace:config().namespace}]);
  assert.equal(updaterAccount.automountServiceAccountToken,false);
+ const updaterEgress=all(m).find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='cluster-updater-local-kube-api');
+ const observabilityEgress=all(m).find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='observability-local-kube-api');
+ assert.deepEqual(updaterEgress.spec.podSelector.matchLabels,{'taskforge.io/cluster-update':'true'});
+ assert.deepEqual(updaterEgress.spec.egress,observabilityEgress.spec.egress);
  assert.ok(appRole.rules.every(r=>!r.verbs.includes('patch')));
  assert.ok(roles.every(o=>o.rules.every(r=>!r.verbs.includes('delete'))));
  assert.ok(dbRole.rules.every(r=>!r.verbs.includes('patch')));

@@ -505,6 +505,8 @@ export function buildClusterManifests(config,imageMap){
  }
  const updaterAccount='taskforge-cluster-updater';
  const updaterRole=`${config.namespace}-cluster-updater`;
+ const observabilityApiPolicy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='observability-local-kube-api');
+ assert(observabilityApiPolicy,'Missing exact local Kubernetes API egress policy');
  files.infra.push(
   {apiVersion:'v1',kind:'ServiceAccount',metadata:{name:updaterAccount,namespace:config.namespace},automountServiceAccountToken:false},
   {apiVersion:'rbac.authorization.k8s.io/v1',kind:'Role',metadata:{name:updaterRole,namespace:config.namespace},rules:[
@@ -512,7 +514,9 @@ export function buildClusterManifests(config,imageMap){
    ...(rolloutWorkloadNames.length?[{apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],resourceNames:rolloutWorkloadNames,verbs:['patch']}]:[]),
    {apiGroups:['batch'],resources:['jobs'],verbs:['get','list','create','patch']}
   ]},
-  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'RoleBinding',metadata:{name:updaterRole,namespace:config.namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name:updaterRole},subjects:[{kind:'ServiceAccount',name:updaterAccount,namespace:config.namespace}]}
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'RoleBinding',metadata:{name:updaterRole,namespace:config.namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name:updaterRole},subjects:[{kind:'ServiceAccount',name:updaterAccount,namespace:config.namespace}]},
+  {apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'cluster-updater-local-kube-api',namespace:config.namespace},
+   spec:{podSelector:{matchLabels:{'taskforge.io/cluster-update':'true'}},policyTypes:['Egress'],egress:clone(observabilityApiPolicy.spec.egress)}}
  );
  for(const job of files.jobs){
   job.metadata.name=job.metadata.name.replace(/-lab1$/,`-${config.releaseId}`);
