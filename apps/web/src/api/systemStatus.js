@@ -9,7 +9,7 @@ export async function updateKubernetesCluster({ signal } = {}) {
   const cacheBust = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const releaseResponse = await fetch(
     `https://raw.githubusercontent.com/PiVasya/taskforge/k3s-release/images.json?update=${cacheBust}`,
-    { cache: 'no-store', signal, headers: { 'Cache-Control': 'no-cache' } },
+    { cache: 'no-store', signal },
   );
   if (!releaseResponse.ok) {
     throw new Error(`Не удалось скачать карту образов из CI: HTTP ${releaseResponse.status}.`);
