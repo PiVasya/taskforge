@@ -1,6 +1,16 @@
 export const DASH = '\u2014';
 export const number = (value) => ((typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value))) ? Number(value) : null;
 
+export function nodeShortCode(value) {
+  const node = String(value || '').trim().toLowerCase();
+  if (node === 'taskforge-176') return 'TF';
+  if (node === 'taskforge-91') return 'TN';
+  if (node === 'taskforge-244') return 'ET';
+  if (node === 'fedora') return 'FD';
+  const letters = node.replace(/[^a-z]/g, '').slice(0, 2).toUpperCase();
+  return letters.length === 2 ? letters : 'XX';
+}
+
 export function bytes(value) {
   const n = number(value);
   if (n === null || n < 0) return DASH;

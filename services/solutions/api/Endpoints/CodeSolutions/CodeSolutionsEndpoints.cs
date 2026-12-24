@@ -5,6 +5,7 @@ using TaskForge.Realtime;
 using TaskForge.Solutions.Api.Contracts;
 using TaskForge.Solutions.Api.Data;
 using TaskForge.Solutions.Api.Services.Code;
+using TaskForge.Solutions.Api.Services.Results;
 using static TaskForge.Solutions.Api.Services.Access.SolutionsApiAccessService;
 using static TaskForge.Solutions.Api.Services.Common.SolutionsApiCommonService;
 using static TaskForge.Solutions.Api.Services.Mapping.SolutionsApiMappingService;
@@ -17,11 +18,11 @@ internal static partial class SolutionsApiEndpoints
 {
     private static WebApplication MapCodeSolutionsEndpoints(WebApplication app)
     {
-        app.MapPost("/api/code-solutions", async (CodeSolutionSubmitRequest request, HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory httpFactory, CancellationToken ct) =>
+        app.MapPost("/api/code-solutions", async (CodeSolutionSubmitRequest request, HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory httpFactory, SubmissionLiveProgress liveProgress, CancellationToken ct) =>
         {
             if (request.AssignmentId == Guid.Empty)
                 return Problem(400, "ASSIGNMENT_ID_REQUIRED", "code-solutions.validation", "Для code solution требуется assignmentId.");
-            return await CodeSolutionService.SubmitAsync(request.AssignmentId, new SubmitRequest(request.Language, request.Code, request.Input, null), http, cfg, db, httpFactory, ct);
+            return await CodeSolutionService.SubmitAsync(request.AssignmentId, new SubmitRequest(request.Language, request.Code, request.Input, null), http, cfg, db, httpFactory, liveProgress, ct);
         });
 
         app.MapGet("/api/code-solutions", async (HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory httpFactory, Guid? assignmentId, int? days, int skip = 0, int take = 50, CancellationToken ct = default) =>
@@ -54,6 +55,60 @@ internal static partial class SolutionsApiEndpoints
             if (waitMs.HasValue) return Microsoft.AspNetCore.Http.Results.Ok(ToDto(row, IsEditor(http, cfg)));
             var metadata = await LoadAssignmentMetadataAsync(new[] { row.AssignmentId }, cfg, httpFactory, ct);
             return Microsoft.AspNetCore.Http.Results.Ok(ToDto(row, IsEditor(http, cfg), metadata.GetValueOrDefault(row.AssignmentId)));
+        });
+
+        app.MapGet("/api/code-solutions/{id:guid}/events", async (Guid id, HttpContext http, IConfiguration cfg, SolutionsDbContext db, SubmissionLiveProgress liveProgress, CancellationToken ct) =>
+        {
+            var uid = CurrentUserId(http, cfg);
+            if (uid == null) return Unauthorized();
+            var knownOwner = liveProgress.IsOwner(id, uid.Value);
+            if (knownOwner == false) return Microsoft.AspNetCore.Http.Results.Json(new { code = "SOLUTION_FORBIDDEN" }, statusCode: 403);
+            var row = knownOwner == true ? null : await db.Submissions.AsNoTracking()
+                .Where(x => x.Id == id && x.AssignmentId != Guid.Empty && x.SqlSpecVersionId == null)
+                .Select(x => new { x.UserId, x.Status, x.Score, x.ResultJson })
+                .FirstOrDefaultAsync(ct);
+            if (knownOwner is null && row is null) return Microsoft.AspNetCore.Http.Results.NotFound(new { code = "SOLUTION_NOT_FOUND" });
+            if (row is not null && row.UserId != uid.Value)
+                return Microsoft.AspNetCore.Http.Results.Json(new { code = "SOLUTION_FORBIDDEN" }, statusCode: 403);
+
+            if (row is not null && !IsPendingVerdict(row.Status) && !liveProgress.HasFinished(id))
+            {
+                liveProgress.Publish(id, new SubmissionLiveProgressRequest("claimed"));
+                liveProgress.Publish(id, new SubmissionLiveProgressRequest("testing"));
+                var testStatuses = ReadLiveTestStatuses(row.ResultJson);
+                if (testStatuses.Length > 0)
+                    liveProgress.Publish(id, new SubmissionLiveProgressRequest("tests", Tests: testStatuses));
+                liveProgress.Publish(id, new SubmissionLiveProgressRequest("finished", Status: row.Status,
+                    Score: row.Score, PassedAllTests: string.Equals(row.Status, "Accepted", StringComparison.OrdinalIgnoreCase)));
+            }
+
+            var cursor = long.TryParse(http.Request.Headers["Last-Event-ID"].ToString(), out var parsedCursor) ? parsedCursor : 0;
+            using var subscription = liveProgress.Observe(id, cursor);
+            http.Response.StatusCode = StatusCodes.Status200OK;
+            http.Response.ContentType = "text/event-stream; charset=utf-8";
+            http.Response.Headers.CacheControl = "no-cache, no-store";
+            http.Response.Headers["X-Accel-Buffering"] = "no";
+            await http.Response.StartAsync(ct);
+
+            while (!ct.IsCancellationRequested)
+            {
+                using var heartbeat = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                heartbeat.CancelAfter(TimeSpan.FromSeconds(15));
+                SubmissionLiveEvent evt;
+                try { evt = await subscription.ReadAsync(heartbeat.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    await http.Response.WriteAsync(": keepalive\n\n", ct);
+                    await http.Response.Body.FlushAsync(ct);
+                    continue;
+                }
+
+                var json = JsonSerializer.Serialize(evt, JsonOptions());
+                await http.Response.WriteAsync($"id: {evt.Sequence}\nevent: progress\ndata: {json}\n\n", ct);
+                await http.Response.Body.FlushAsync(ct);
+                if (string.Equals(evt.Kind, "finished", StringComparison.Ordinal)) break;
+            }
+            return Microsoft.AspNetCore.Http.Results.Empty;
         });
 
         app.MapGet("/api/code-solutions/top", async (Guid assignmentId, HttpContext http, IConfiguration cfg, SolutionsDbContext db, IHttpClientFactory httpFactory, int top = 20, CancellationToken ct = default) =>
@@ -97,5 +152,21 @@ internal static partial class SolutionsApiEndpoints
         });
 
         return app;
+    }
+
+    private static bool[] ReadLiveTestStatuses(string? resultJson)
+    {
+        if (string.IsNullOrWhiteSpace(resultJson)) return [];
+        try
+        {
+            using var document = JsonDocument.Parse(resultJson);
+            foreach (var name in new[] { "results", "cases", "testCases" })
+                if (document.RootElement.ValueKind == JsonValueKind.Object
+                    && document.RootElement.TryGetProperty(name, out var values)
+                    && values.ValueKind == JsonValueKind.Array)
+                    return values.EnumerateArray().Take(512).Select(IsPassedResult).ToArray();
+        }
+        catch (JsonException) { }
+        return [];
     }
 }

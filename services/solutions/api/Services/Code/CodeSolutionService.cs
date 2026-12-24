@@ -44,6 +44,7 @@ internal static class CodeSolutionService
         IConfiguration cfg,
         SolutionsDbContext db,
         IHttpClientFactory httpFactory,
+        SubmissionLiveProgress liveProgress,
         CancellationToken ct)
     {
         var queueLogger = http.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("TaskForge.CodeQueue");
@@ -141,6 +142,7 @@ internal static class CodeSolutionService
             await NodeTopEnergy.CommitAdmissionAsync(db, admission, energy, receipt, cfg, queueLogger, ct);
         }
         RecordCreated();
+        liveProgress.Publish(sub.Id, new SubmissionLiveProgressRequest("received", OwnerUserId: userId.Value));
 
         var enqueueStarted = Stopwatch.GetTimestamp();
         queueLogger.LogInformation("[TFQUEUE] ENQUEUE_START submission={SubmissionId} assignment={AssignmentId} language={Language} testCount={TestCount}",
@@ -213,20 +215,16 @@ internal static class CodeSolutionService
             sub.Id, enqueue.JobId, pendingChanged, pendingChanged == 0);
         db.Entry(sub).State = EntityState.Detached;
 
-        var waitStarted = Stopwatch.GetTimestamp();
-        var final = await WaitForTerminalSubmissionAsync(db, sub.Id, cfg,
-            http.RequestServices.GetRequiredService<SubmissionCompletionSignal>(), ct);
-        var returned = final ?? await db.Submissions.AsNoTracking().SingleAsync(x => x.Id == sub.Id, ct);
-        queueLogger.LogInformation("[TFQUEUE] SUBMISSION_RETURN submission={SubmissionId} job={JobId} status={Status} score={Score} terminal={Terminal} waitedMs={WaitedMs:F1} ageSec={AgeSec}",
-            sub.Id, enqueue.JobId, returned.Status, returned.Score, IsTerminalVerdict(returned.Status),
-            Stopwatch.GetElapsedTime(waitStarted).TotalMilliseconds, Math.Max(0, (long)(DateTimeOffset.UtcNow - returned.CreatedAt).TotalSeconds));
+        var returned = await db.Submissions.AsNoTracking().SingleAsync(x => x.Id == sub.Id, ct);
+        queueLogger.LogInformation("[TFQUEUE] SUBMISSION_RETURN submission={SubmissionId} job={JobId} status={Status} score={Score} terminal={Terminal} mode=live-progress",
+            sub.Id, enqueue.JobId, returned.Status, returned.Score, IsTerminalVerdict(returned.Status));
         TaskForgeDebugTrace.Map("SUBMISSION_RETURN",
             ("submission", sub.Id),
             ("user", userId.Value),
             ("assignment", assignmentId),
             ("status", returned.Status),
             ("score", returned.Score),
-            ("terminalObserved", IsTerminalVerdict(final?.Status)));
+            ("terminalObserved", IsTerminalVerdict(returned.Status)));
         var completedQuota = await TaskEnergyResultRecovery.ObserveAsync(energy, returned.Id, returned.UserId, returned.Status, cfg, queueLogger, ct);
         if (completedQuota is not null) WriteQuotaHeaders(http.Response, completedQuota);
         return Microsoft.AspNetCore.Http.Results.Ok(ToSubmitDto(returned, canRevealHidden));

@@ -92,6 +92,7 @@ function executionWorker(){
  pod.securityContext={runAsNonRoot:true,runAsUser:1654,runAsGroup:1654,fsGroup:1654};
  pod.volumes=[tmpVolume];c.volumeMounts=[{name:'tmp',mountPath:'/tmp'}];
  c.env=[{name:'Cluster__Namespace',value:LOCAL_NAMESPACE},{name:'HOME',value:'/tmp'},{name:'DOTNET_EnableDiagnostics',value:'0'},{name:'TASKFORGE_DEBUG_LOGS',value:'1'},
+  {name:'TASKFORGE_NODE_LABEL',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}},
   {name:'CodeAnalyzer__Enabled',value:'true'},{name:'CodeAnalyzer__FailClosed',value:'true'},
   {name:'CodeAnalyzer__Url',value:'http://code-analyzer:8080'},
   {name:'Services__ExecutionApi',value:'http://execution-api:8080'},

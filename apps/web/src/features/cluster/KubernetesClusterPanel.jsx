@@ -5,7 +5,7 @@ import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import { Empty, Tag, Metric, ResourceBar } from './ClusterShared';
 import ClusterTopologyPanel from './ClusterTopologyPanel';
-import { bytes, dateTime, duration } from './clusterModel';
+import { bytes, dateTime, duration, nodeShortCode } from './clusterModel';
 
 const memory = (quantity) => {
   const match = /^(\d+)(Ki|Mi|Gi|Ti)?$/.exec(String(quantity || ''));
@@ -113,7 +113,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
         <div className="tf-cluster-panel-head"><h2>Серверы</h2><Tag>{nodes.length} узел(ов)</Tag></div>
         <div className="tf-cluster-detail-content grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           {nodes.map(node => <div key={node.id} className="tf-cluster-subpanel">
-            <div className="tf-cluster-title-group mb-4"><span className="tf-cluster-server-mark"><Server size={24} /></span><div><h2>{node.id}</h2><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></div></div>
+            <div className="tf-cluster-title-group mb-4"><span className="tf-cluster-server-mark"><Server size={24} /></span><div className="flex items-center gap-2 flex-wrap"><h2>{node.id}</h2><Tag tone="muted">{nodeShortCode(node.id)}</Tag><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></div></div>
             <div className="tf-cluster-resource-grid">
               <ResourceBar label="CPU · сейчас" used={node.cpuPercent} total={100} unit="percent" hint={`${node.cpuCapacity || '—'} vCPU`} />
               <ResourceBar label="Оперативная память" used={node.memoryUsedBytes} total={node.memoryTotalBytes} />

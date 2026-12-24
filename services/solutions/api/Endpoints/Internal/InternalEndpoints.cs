@@ -51,6 +51,31 @@ internal static partial class SolutionsApiEndpoints
         app.MapGet("/api/internal/solutions/code-verdict-reconciliation/ready", () =>
             Microsoft.AspNetCore.Http.Results.Ok(new { supported = true }));
 
+        app.MapPost("/api/internal/solutions/submissions/{submissionId:guid}/live-progress", (
+            Guid submissionId, SubmissionLiveProgressRequest request, SubmissionLiveProgress progress,
+            HttpContext http, ILoggerFactory logs) =>
+        {
+            var code = request.NodeCode?.Trim().ToUpperInvariant();
+            if (submissionId == Guid.Empty || code is null || code.Length != 2 || !code.All(char.IsAsciiLetter))
+                return HttpResults.BadRequest(new { code = "INVALID_LIVE_PROGRESS" });
+            if (request.Kind is not ("claimed" or "testing" or "tests" or "finished"))
+                return HttpResults.BadRequest(new { code = "INVALID_LIVE_PROGRESS_KIND" });
+            if (request.Kind == "finished" && string.IsNullOrWhiteSpace(request.Status))
+                return HttpResults.BadRequest(new { code = "LIVE_VERDICT_REQUIRED" });
+            if (request.Kind == "finished" && request.Status is not ("Accepted" or "Rejected" or "CompileError" or "PolicyFailed"
+                or "TimeLimitExceeded" or "OutputLimitExceeded" or "RuntimeError" or "NoTestsConfigured" or "JudgeUnavailable"))
+                return HttpResults.BadRequest(new { code = "INVALID_LIVE_VERDICT" });
+            if (request.Tests is { Length: > 512 })
+                return HttpResults.BadRequest(new { code = "LIVE_TEST_BATCH_TOO_LARGE" });
+
+            progress.Publish(submissionId, request with { NodeCode = code });
+            logs.CreateLogger("TaskForge.CodeQueue").LogDebug(
+                "[TFQUEUE] LIVE_PROGRESS submission={SubmissionId} kind={Kind} node={NodeCode} tests={TestCount} status={Status}",
+                submissionId, request.Kind, code, request.Tests?.Length ?? 0, request.Status);
+            http.Response.Headers["Cache-Control"] = "no-store";
+            return HttpResults.Ok(new { accepted = true });
+        });
+
         app.MapPost("/api/internal/quotas/consume", async (QuotaMutationRequest request, HttpContext http, IConfiguration cfg, NodeTopEnergy topEnergy, CancellationToken ct) =>
         {
             if (request.UserId == Guid.Empty)
@@ -93,7 +118,7 @@ internal static partial class SolutionsApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(new { ok = true, refunded = true, quota, request.Reason });
         });
 
-        async Task<IResult> ReceiveCodeVerdict(Guid submissionId, SolutionVerdictRequest request, SolutionsDbContext db, HttpContext http, ILoggerFactory logs, TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal notifications, CancellationToken ct)
+        async Task<IResult> ReceiveCodeVerdict(Guid submissionId, SolutionVerdictRequest request, SolutionsDbContext db, HttpContext http, ILoggerFactory logs, TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal notifications, SubmissionLiveProgress liveProgress, CancellationToken ct)
         {
             // v2 identifies a missing submission separately from an old replica
             // that does not implement this versioned delivery route yet.
@@ -171,6 +196,9 @@ internal static partial class SolutionsApiEndpoints
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
             notifications.Publish(submissionId);
+            liveProgress.Publish(submissionId, new SubmissionLiveProgressRequest("finished", Status: sub.Status,
+                Tests: ReadLiveTestStatuses(request.Result), Score: sub.Score,
+                PassedAllTests: string.Equals(sub.Status, "Accepted", StringComparison.OrdinalIgnoreCase)));
             await TaskEnergyResultRecovery.ObserveAsync(http.RequestServices.GetRequiredService<NodeTopEnergy>(), sub.Id, sub.UserId, sub.Status,
                 http.RequestServices.GetRequiredService<IConfiguration>(), queueLogger, ct);
             queueLogger.LogInformation("[TFQUEUE] VERDICT_COMMITTED submission={SubmissionId} job={JobId} worker={Worker} previous={PreviousVerdict} verdict={Verdict} score={Score} reconciliation={Reconciliation} createdAt={CreatedAt:O}",
@@ -583,6 +611,15 @@ internal static partial class SolutionsApiEndpoints
 
 
         return app;
+    }
+
+    private static bool[] ReadLiveTestStatuses(JsonElement? result)
+    {
+        if (!result.HasValue || result.Value.ValueKind != JsonValueKind.Object) return [];
+        foreach (var name in new[] { "results", "cases", "testCases" })
+            if (result.Value.TryGetProperty(name, out var values) && values.ValueKind == JsonValueKind.Array)
+                return values.EnumerateArray().Take(512).Select(IsPassedResult).ToArray();
+        return [];
     }
 
     private static string QueueWorkerLabel(string? value)

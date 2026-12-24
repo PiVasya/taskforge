@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import api from '../../api/http';
 import { Empty, Metric, ResourceBar, Row, Tag } from './ClusterShared';
-import { bytes, dateTime, duration } from './clusterModel';
+import { bytes, dateTime, duration, nodeShortCode } from './clusterModel';
 
 const path = '/api/admin/cluster/topology';
 const emptyNode = { id: '', fullApi: true, compute: true, database: true, enabled: true, draining: false, priority: 100, originIp: '', rotateToken: false };
@@ -98,7 +98,7 @@ function NodeCard(props) {
   const { node } = props;
   const [tab, setTab] = useState('overview');
   return <article className="tf-cluster-subpanel">
-    <div className="tf-cluster-panel-head"><div><h3>{node.id}</h3><small>{[node.fullApi && 'Full API', node.compute && 'Compute', node.database && 'Database'].filter(Boolean).join(' · ')} · priority {node.priority}</small></div><Tag dot tone={healthTone(node.health)}>{node.health}</Tag></div>
+    <div className="tf-cluster-panel-head"><div className="flex items-center gap-2 flex-wrap"><h3>{node.id}</h3><Tag tone="muted">{nodeShortCode(node.id)}</Tag><small>{[node.fullApi && 'Full API', node.compute && 'Compute', node.database && 'Database'].filter(Boolean).join(' · ')} · priority {node.priority}</small></div><Tag dot tone={healthTone(node.health)}>{node.health}</Tag></div>
     <div className="flex flex-wrap gap-2 my-3" role="tablist" aria-label={`Разделы ${node.id}`}>{[['overview', 'Обзор'], ['workers', 'Воркеры'], ['network', 'Сеть и БД']].map(([id, label]) => <button type="button" role="tab" aria-selected={tab === id} key={id} className={`tf-cluster-button ${tab === id ? 'is-primary' : ''}`} onClick={() => setTab(id)}>{label}</button>)}</div>
     {tab === 'overview' && <OverviewTab node={node} report={node.report || {}} />}
     {tab === 'workers' && <WorkersTab {...props} />}

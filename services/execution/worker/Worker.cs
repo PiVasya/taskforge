@@ -89,7 +89,11 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                     try
                     {
                         var job = await ClaimJobAsync(message, token);
-                        if (job is not null) await ProcessJobAsync(job, token);
+                        if (job is not null)
+                        {
+                            await PublishLiveProgressAsync(job, "claimed", token);
+                            await ProcessJobAsync(job, token);
+                        }
                         // Duplicate/stale messages are safe to acknowledge; the DB owns expiry recovery.
                         await channel.BasicAckAsync(delivery.DeliveryTag, false, token);
                     }
@@ -162,6 +166,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                     _workerInstance, job.Id, job.AttemptCount, Stopwatch.GetElapsedTime(analyzerStarted).TotalMilliseconds,
                     policy.Attestation.HasValue, policy.Block?.Verdict ?? "none");
                 stage = "runner";
+                await PublishLiveProgressAsync(job, "testing", ct);
                 runnerResult = policy.Block
                     ?? (policy.Attestation.HasValue
                         ? await RunTestsAsync(job, tests, policy.Attestation.Value, work.Token)
@@ -183,16 +188,25 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                 AttemptCount: job.AttemptCount,
                 LeaseToken: job.LeaseToken);
 
+            if (!job.Budget.IsAlive) throw new ExecutionClaimLostException();
+            work.Token.ThrowIfCancellationRequested();
+
+            // Runner currently returns its test array as one batch. Forward only
+            // pass/fail bits; the UI reveals them in order without exposing test data.
+            // Start that compact browser event and the durable result write together.
+            var liveDelivery = PublishLiveProgressAsync(job, "finished", work.Token,
+                tests: GetLiveTestStatuses(runnerResult.Results), status: runnerResult.Verdict,
+                score: runnerResult.Score, passedAllTests: runnerResult.Passed);
+            var durableCompletion = CompleteJobAsync(job, complete, work.Token);
+            await Task.WhenAll(liveDelivery, durableCompletion);
+
             // Completion atomically checks the same worker/token/attempt and
             // unexpired lease under the job row lock. A separate final heartbeat
             // duplicated that transaction without strengthening this fence.
             // Periodic renewal and the monotonic deadline still protect long runs.
-            if (!job.Budget.IsAlive) throw new ExecutionClaimLostException();
-            work.Token.ThrowIfCancellationRequested();
             stage = "job-complete";
             logger.LogInformation("[TFQUEUE] COMPLETE_SEND worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt}",
                 _workerInstance, job.Id, job.SubmissionId, job.AttemptCount);
-            await CompleteJobAsync(job, complete, work.Token);
             stage = "finished";
             logger.LogInformation("[TFQUEUE] WORK_FINISHED worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} verdict={Verdict} score={Score} elapsedMs={ElapsedMs}",
                 _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, runnerResult.Verdict, runnerResult.Score, started.ElapsedMilliseconds);
@@ -621,6 +635,61 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             $"Failed to complete execution job {jobId} after {attempts} attempts. Last HTTP status: {lastStatus}",
             lastException);
     }
+
+    private async Task PublishLiveProgressAsync(ExecutionJobDto job, string kind, CancellationToken ct,
+        bool[]? tests = null, string? status = null, int? score = null, bool? passedAllTests = null)
+    {
+        var client = httpClientFactory.CreateClient();
+        client.Timeout = TimeSpan.FromSeconds(2);
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"{ServiceUrl("SolutionsApi", "http://solutions-api:8080")}/api/internal/solutions/submissions/{job.SubmissionId:D}/live-progress")
+        {
+            Content = JsonContent.Create(new LiveProgressRequest(kind, ShortNodeCode(), tests, status, score, passedAllTests), options: JsonOptions)
+        };
+        AddInternalKey(request);
+        AddWorkerHeaders(request, job);
+        try
+        {
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+            if (!response.IsSuccessStatusCode)
+                logger.LogWarning("[TFQUEUE] LIVE_PROGRESS_FAILED worker={Worker} job={JobId} submission={SubmissionId} kind={Kind} httpStatus={HttpStatus}",
+                    _workerInstance, job.Id, job.SubmissionId, kind, (int)response.StatusCode);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            logger.LogWarning("[TFQUEUE] LIVE_PROGRESS_TIMEOUT worker={Worker} job={JobId} submission={SubmissionId} kind={Kind}",
+                _workerInstance, job.Id, job.SubmissionId, kind);
+        }
+        catch (HttpRequestException ex)
+        {
+            logger.LogWarning("[TFQUEUE] LIVE_PROGRESS_UNAVAILABLE worker={Worker} job={JobId} submission={SubmissionId} kind={Kind} errorType={ErrorType}",
+                _workerInstance, job.Id, job.SubmissionId, kind, ex.GetType().Name);
+        }
+    }
+
+    private static bool[] GetLiveTestStatuses(JsonElement? results)
+    {
+        if (!results.HasValue || results.Value.ValueKind != JsonValueKind.Array) return [];
+        return results.Value.EnumerateArray().Take(512).Select(IsPassedResult).ToArray();
+    }
+
+    internal static string ShortNodeCode()
+    {
+        var node = Environment.GetEnvironmentVariable("TASKFORGE_NODE_LABEL")
+            ?? Environment.GetEnvironmentVariable("TASKFORGE_NODE_NAME")
+            ?? Environment.MachineName;
+        return node.Trim().ToLowerInvariant() switch
+        {
+            "taskforge-176" => "TF",
+            "taskforge-91" => "TN",
+            "taskforge-244" => "ET",
+            "fedora" => "FD",
+            _ => new string(node.Where(char.IsAsciiLetter).Take(2).Select(char.ToUpperInvariant).ToArray()) is { Length: 2 } code ? code : "XX"
+        };
+    }
+
+    private sealed record LiveProgressRequest(string Kind, string NodeCode, bool[]? Tests,
+        string? Status, int? Score, bool? PassedAllTests);
 
     private string ServiceUrl(string name, string fallback)
         => (configuration[$"Services:{name}"] ?? configuration[$"ServiceUrls:{name}"] ?? fallback).TrimEnd('/');

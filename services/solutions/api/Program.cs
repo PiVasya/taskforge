@@ -45,6 +45,7 @@ if (builder.Configuration.GetValue("Cluster:NodeLocalRedis", false) && !builder.
     TaskForge.Cluster.NodeEventFanout.Add(builder.Services, "solutions-api");
 builder.Services.AddSingleton<TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<TaskForge.Solutions.Api.Services.Results.SubmissionCompletionSignal>());
+builder.Services.AddSingleton<TaskForge.Solutions.Api.Services.Results.SubmissionLiveProgress>();
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));
 builder.Services.AddDbContext<SolutionsDbContext>((sp, options) =>
 {
@@ -54,6 +55,8 @@ builder.Services.AddHostedService<TaskForge.Solutions.Api.Services.Sql.SqlSubmis
 builder.Services.AddHostedService<TaskForge.Solutions.Api.Services.Code.CodeSubmissionRecovery>();
 
 var app = builder.Build();
+// Register the progress fanout before any runner can publish its first event.
+_ = app.Services.GetRequiredService<TaskForge.Solutions.Api.Services.Results.SubmissionLiveProgress>();
 // Validate the explicitly selected energy configuration before serving requests.
 _ = app.Services.GetRequiredService<NodeTopEnergy>();
 

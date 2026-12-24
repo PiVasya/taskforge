@@ -9,7 +9,7 @@ import { MathTaskSolve } from '../math-task';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import StatementViewer from '../../components/tiptap/StatementViewer';
 import { getAssignmentSolve } from '../../api/assignments';
-import { listCodeSubmissions, submitCodeSolution as submitCodeSolutionRequest } from '../../api/codeSolutions';
+import { listCodeSubmissions, submitCodeSolution as submitCodeSolutionRequest, watchCodeSubmission } from '../../api/codeSolutions';
 import { runImageCode } from '../../api/imageAssignments';
 import { submitImageSolution } from '../../api/imageSolutions';
 import { recordAssignmentActivityBatch, sendAssignmentActivityBeacon } from '../../api/assignmentActivity';
@@ -110,6 +110,7 @@ function AssignmentSolveScreen() {
 
   const [submitting, setSubmitting] = useState(false);
   const [submitPhase, setSubmitPhase] = useState('idle');
+  const [liveEvents, setLiveEvents] = useState([]);
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
   const [checkedDraftKey, setCheckedDraftKey] = useState('');
@@ -520,7 +521,9 @@ function AssignmentSolveScreen() {
     setSubmitPhase('submitting');
     setError('');
     setResult(null);
+    setLiveEvents([]);
     setCheckedDraftKey('');
+    requestAnimationFrame(() => document.getElementById('assignment-tests-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     queueActivity('submit_started', {
       codeLength: code.length,
       codeHash: hashActivityText(code),
@@ -545,31 +548,62 @@ function AssignmentSolveScreen() {
       }
       let solutionId = r?.id || r?.Id || r?.solutionId || r?.SolutionId || null;
       let timedOut = false;
+      setResult(r);
+      setSubmitPhase(isPendingSolution(r) ? 'queued' : 'final');
 
-      if (isPendingSolution(r) && solutionId) {
-        setSubmitPhase('queued');
-        notify.info('Решение поставлено в очередь проверки. Страница результата будет обновляться автоматически.');
-
-        const pollResult = await waitForSolutionVerdict(assignmentId, solutionId, {
-          maxAttempts: 18,
-          onUpdate: (latest) => {
-            const status = String(latest?.status || latest?.verdict || '').trim().toLowerCase();
-            if (status === 'running') setSubmitPhase('running');
-            else if (isPendingSolution(latest)) setSubmitPhase('queued');
-          },
-        });
-
-        if (pollResult?.solution) {
-          r = pollResult.solution;
-          solutionId = r?.id || r?.Id || solutionId;
+      let liveFinal = null;
+      let observedLiveEvents = [];
+      if (solutionId) {
+        try {
+          let scrolledToResults = false;
+          liveFinal = await watchCodeSubmission(solutionId, event => {
+            if (!observedLiveEvents.some(item => item.sequence === event.sequence && item.kind === event.kind)) {
+              observedLiveEvents = [...observedLiveEvents, event];
+              setLiveEvents(observedLiveEvents);
+            }
+            if (event.kind === 'claimed' || event.kind === 'testing' || event.kind === 'test') setSubmitPhase('running');
+            if (event.kind === 'test' && !scrolledToResults) {
+              scrolledToResults = true;
+              requestAnimationFrame(() => document.getElementById('solution-tests-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+            }
+            if (event.kind === 'finished') setSubmitPhase('final');
+          });
+          if (liveFinal) {
+            const passed = liveFinal.passedAllTests === true;
+            r = {
+              ...r,
+              status: liveFinal.status || r?.status,
+              verdict: liveFinal.status || r?.verdict,
+              score: liveFinal.score ?? r?.score,
+              isPending: false,
+              passedAllTests: passed,
+              passedAll: passed,
+              __liveTests: true,
+            };
+          }
+        } catch {
+          // Keep the durable status read as a fallback if the event stream is unavailable.
+          if (isPendingSolution(r)) {
+            const pollResult = await waitForSolutionVerdict(assignmentId, solutionId, {
+              maxAttempts: 18,
+              onUpdate: (latest) => {
+                const status = String(latest?.status || latest?.verdict || '').trim().toLowerCase();
+                if (status === 'running') setSubmitPhase('running');
+                else if (isPendingSolution(latest)) setSubmitPhase('queued');
+              },
+            });
+            if (pollResult?.solution) {
+              r = pollResult.solution;
+              solutionId = r?.id || r?.Id || solutionId;
+            }
+            timedOut = pollResult?.timedOut === true && isPendingSolution(r);
+          }
         }
-        timedOut = pollResult?.timedOut === true && isPendingSolution(r);
-        setSubmitPhase(timedOut ? 'timeout' : 'final');
-      } else {
-        setSubmitPhase('final');
       }
+      setSubmitPhase(timedOut ? 'timeout' : 'final');
 
       const cases = getSolutionCases(r);
+      const liveTests = observedLiveEvents.filter(event => event.kind === 'test');
       const statusKey = getSolutionStatusKey(r);
       const explicitPassedAll = r?.passedAllTests === true || r?.passedAll === true || r?.PassedAllTests === true || r?.PassedAll === true;
       const explicitFailed = r?.passedAllTests === false || r?.passedAll === false || r?.PassedAllTests === false || r?.PassedAll === false;
@@ -577,7 +611,7 @@ function AssignmentSolveScreen() {
         ? false
         : explicitPassedAll || statusKey === 'accepted' || (cases.length > 0 && cases.every(isCasePassed));
 
-      const nextResult = { ...r, __allPassed: allOk };
+      const nextResult = { ...r, __liveTests: liveFinal ? liveTests : r?.__liveTests, __allPassed: allOk };
       queueActivity('submit_finished', {
         codeLength: code.length,
         codeHash: hashActivityText(code),
@@ -648,7 +682,7 @@ function AssignmentSolveScreen() {
   const submitMessage = ({
     submitting: 'Отправляю решение…',
     queued: 'Решение поставлено в очередь проверки',
-    running: 'Проверяется execution-worker…',
+    running: 'Исполнитель проверяет решение…',
     timeout: 'Проверка ещё выполняется. Результат появится в «Моих решениях».',
     final: result?.__allPassed ? 'Проверка завершена: все тесты пройдены' : 'Проверка завершена',
     error: 'Ошибка отправки решения',
@@ -658,7 +692,7 @@ function AssignmentSolveScreen() {
     const text = ({
       submitting: 'Отправляю решение…',
       queued: 'Решение поставлено в очередь проверки…',
-      running: 'Решение проверяется execution-worker…',
+      running: 'Исполнитель проверяет решение…',
       timeout: 'Проверка ещё выполняется. Страница результатов обновится автоматически.',
       final: result?.__allPassed ? 'Готово: решение принято.' : 'Проверка завершена.',
       error: error || 'Ошибка отправки',
@@ -683,7 +717,15 @@ function AssignmentSolveScreen() {
     if (!result) return null;
 
     const rawCases = getSolutionCases(result);
-    const cases = rawCases.filter((c) => canViewHiddenTests || !isHiddenTestCase(c));
+    const displayedTestEvents = Array.isArray(result?.__liveTests)
+      ? result.__liveTests
+      : liveEvents.filter(event => event.kind === 'test');
+    const cases = rawCases.length > 0
+      ? rawCases.filter((c) => canViewHiddenTests || !isHiddenTestCase(c))
+      : displayedTestEvents.map(event => ({
+        passed: event.passed === true,
+        status: event.passed === true ? 'Accepted' : 'Rejected',
+      }));
     const summary = getResultSummary(result);
     const output = getSolutionOutput(result);
     const pending = isPendingSolution(result);
@@ -761,6 +803,14 @@ function AssignmentSolveScreen() {
 
           <div id="solution-tests-result" className="space-y-3 scroll-mt-24">
             <div className="font-semibold">Результаты тестов</div>
+            {liveEvents.filter(event => ['received', 'claimed', 'testing', 'finished'].includes(event.kind)).map(event => (
+              <div key={`${event.sequence}-${event.kind}`} className="text-xs text-neutral-500">
+                {event.kind === 'received' ? 'Решение принято сервером'
+                  : event.kind === 'claimed' ? (event.nodeCode ? `Раннер ${event.nodeCode} принял работу` : 'Исполнитель принял работу')
+                    : event.kind === 'testing' ? (event.nodeCode ? `Раннер ${event.nodeCode} начал проверку` : 'Началась проверка тестов')
+                      : event.nodeCode ? `Раннер ${event.nodeCode} передал вердикт` : 'Вердикт готов'}
+              </div>
+            ))}
             {cases.length > 0 ? cases.map((c, i) => {
               const passed = isCasePassed(c);
               const expectedText = c.expected ?? c.expectedOutput ?? c.ExpectedOutput ?? '';
@@ -835,9 +885,9 @@ function AssignmentSolveScreen() {
               );
             }) : pending ? (
               <div className="rounded-2xl border border-white/10 p-4 text-sm text-neutral-400">
-                Жду результат проверки…
+                {liveEvents.some(event => event.kind === 'testing') ? 'Раннер выполняет тесты…' : 'Ждём, пока исполнитель заберёт работу…'}
               </div>
-            ) : null}
+            ) : <div className="text-sm text-neutral-500">Для этого вердикта отдельные результаты тестов не доступны.</div>}
           </div>
         </div>
       </Card>
@@ -1281,7 +1331,7 @@ function AssignmentSolveScreen() {
   };
 
   const renderTestsCard = () => (
-    <Card className="solve-tests-card solve-user-reveal-block" data-taskforge-automation-id="assignment-tests" data-taskforge-agent-role="assignment-tests" data-taskforge-agent-kind={a?.type || "code-test"}>
+    <Card id="assignment-tests-card" className="solve-tests-card solve-user-reveal-block scroll-mt-24" data-taskforge-automation-id="assignment-tests" data-taskforge-agent-role="assignment-tests" data-taskforge-agent-kind={a?.type || "code-test"}>
       <div className="flex items-center justify-between mb-3">
         <div className="font-medium">{assignmentTestsTitle}</div>
       </div>
