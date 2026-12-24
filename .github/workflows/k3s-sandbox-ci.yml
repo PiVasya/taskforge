@@ -521,7 +521,7 @@ jobs:
   publish-release-manifest:
     name: 05 | Publish immutable cluster release map
     needs: [changes, publish-lab-images]
-    if: github.ref == 'refs/heads/cluster-v2' && needs.changes.result == 'success' && needs.publish-lab-images.result == 'success'
+    if: always() && github.ref == 'refs/heads/cluster-v2' && needs.changes.result == 'success' && needs.publish-lab-images.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
