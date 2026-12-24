@@ -15,7 +15,7 @@ def check():
     branches = [line.split("-", 1)[1].strip().strip("'\"") for line in block.group(1).splitlines()]
     assert set(branches) == {"cluster-v2", "k3s-*", "k3s/**"}
     guards = re.findall(r"^    if: (.+)$", text, flags=re.M)
-    assert len(guards) == 8, f"Expected eight guarded CI jobs, found {len(guards)}"
+    assert len(guards) == 9, f"Expected nine guarded CI jobs, found {len(guards)}"
     for guard in guards:
         assert "github.ref == 'refs/heads/cluster-v2'" in guard
         assert "startsWith(github.ref, 'refs/heads/k3s-')" in guard
