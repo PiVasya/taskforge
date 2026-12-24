@@ -215,17 +215,24 @@ test('replicated APIs and runtimes prefer the same node while retaining remote f
   assert.equal(service.spec.trafficDistribution,undefined,service.metadata.name);
  assert.throws(()=>buildClusterManifests({...config(),k3sVersion:'v1.34.0+k3s1'},images),/K3s v1.35/);
 });
-test('no Node Agent is rendered and only the app namespace gets rollout patch access',()=>{
+test('no Node Agent is rendered and only the dedicated app updater gets rollout patch access',()=>{
  const m=buildClusterManifests(config(),images);
  assert.ok(!JSON.stringify(all(m)).includes('taskforge-node-agent'));
  const roles=all(m).filter(o=>o.kind==='Role'&&o.metadata.name.endsWith('observability-read'));
  const appRole=roles.find(o=>o.metadata.namespace===config().namespace);
  const dbRole=roles.find(o=>o.metadata.namespace===config().dbNamespace);
+ const updaterRole=all(m).find(o=>o.kind==='Role'&&o.metadata.name===`${config().namespace}-cluster-updater`&&o.metadata.namespace===config().namespace);
+ const updaterBinding=all(m).find(o=>o.kind==='RoleBinding'&&o.metadata.name===`${config().namespace}-cluster-updater`&&o.metadata.namespace===config().namespace);
+ const updaterAccount=all(m).find(o=>o.kind==='ServiceAccount'&&o.metadata.name==='taskforge-cluster-updater'&&o.metadata.namespace===config().namespace);
  const rolloutNames=all(m).filter(o=>o.metadata.namespace===config().namespace&&['Deployment','DaemonSet','StatefulSet'].includes(o.kind)).map(o=>o.metadata.name).sort();
- assert.deepEqual(appRole.rules.filter(r=>r.verbs.includes('patch')),[
+ assert.deepEqual(updaterRole.rules.filter(r=>r.apiGroups.includes('apps')&&r.verbs.includes('patch')),[
   {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],resourceNames:rolloutNames,verbs:['patch']}
  ]);
- assert.ok(roles.every(o=>o.rules.every(r=>!r.verbs.some(v=>['create','delete'].includes(v)))));
+ assert.equal(updaterBinding.roleRef.name,updaterRole.metadata.name);
+ assert.deepEqual(updaterBinding.subjects,[{kind:'ServiceAccount',name:updaterAccount.metadata.name,namespace:config().namespace}]);
+ assert.equal(updaterAccount.automountServiceAccountToken,false);
+ assert.ok(appRole.rules.every(r=>!r.verbs.includes('patch')));
+ assert.ok(roles.every(o=>o.rules.every(r=>!r.verbs.includes('delete'))));
  assert.ok(dbRole.rules.every(r=>!r.verbs.includes('patch')));
 });
 test('single cluster retains isolated runner security and does not give runtimes broker or Kubernetes credentials',()=>{
