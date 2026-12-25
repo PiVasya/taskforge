@@ -725,14 +725,25 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
     internal static string ShortNodeCode()
     {
         var node = Environment.GetEnvironmentVariable("TASKFORGE_NODE_LABEL")
-            ?? Environment.GetEnvironmentVariable("TASKFORGE_NODE_NAME")
-            ?? Environment.MachineName;
-        return node.Trim().ToLowerInvariant() switch
+            ?? Environment.GetEnvironmentVariable("TASKFORGE_NODE_NAME");
+        return ShortNodeCode(node, Environment.MachineName);
+    }
+
+    internal static string ShortNodeCode(string? node, string podName)
+    {
+        if (string.IsNullOrWhiteSpace(node))
+        {
+            var pod = podName.Trim().ToLowerInvariant();
+            node = new[] { "taskforge-176", "taskforge-91", "taskforge-244", "fedora" }
+                .FirstOrDefault(name => pod.StartsWith($"execution-worker--{name}-", StringComparison.Ordinal));
+        }
+        return node?.Trim().ToLowerInvariant() switch
         {
             "taskforge-176" => "TF",
             "taskforge-91" => "TN",
             "taskforge-244" => "ET",
             "fedora" => "FD",
+            null or "" => "XX",
             _ => new string(node.Where(char.IsAsciiLetter).Take(2).Select(char.ToUpperInvariant).ToArray()) is { Length: 2 } code ? code : "XX"
         };
     }

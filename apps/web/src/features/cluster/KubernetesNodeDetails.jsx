@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, ChevronDown, Clock3, FileText, X } from 'lucide-react';
 import { getKubernetesContainerLogs } from '../../api/systemStatus';
 import { Empty, Metric, Tag } from './ClusterShared';
-import { bytes, dateTime, duration } from './clusterModel';
+import { bytes, cpuStealPercent, dateTime, duration } from './clusterModel';
 
 const stateLabels = { running: 'Работает', waiting: 'Ожидает', terminated: 'Завершён', unknown: 'Нет состояния' };
 const logKey = (pod, container, previous) => `${pod.namespace}/${pod.name}/${container.name}/${previous ? 'previous' : 'current'}`;
@@ -60,7 +60,7 @@ export default function KubernetesNodeDetails({ node, topologyNode, pods, onClos
   return <section id="tf-cluster-node-details" className="tf-cluster-panel tf-cluster-node-details" aria-label={`Сервер ${node.id}: запущенные контейнеры`}>
     <div className="tf-cluster-panel-head"><div className="tf-cluster-heading"><Box size={18} /><h2>{node.id}</h2><Tag>{running} запущено</Tag><Tag tone="muted">{nodePods.length} Pod</Tag></div><button type="button" className="tf-cluster-icon" onClick={onClose} aria-label="Закрыть детали сервера"><X size={18} /></button></div>
     <div className="tf-cluster-node-metric-grid">
-      <Metric label="CPU" value={cpuPercent === null || cpuPercent === undefined ? '—' : `${Number(cpuPercent).toFixed(1)}%`} hint={`CPU steal ${node.cpuStealPercent === null || node.cpuStealPercent === undefined ? '—' : `${node.cpuStealPercent.toFixed(2)}%`} · ${node.cpuCapacity || host.cpuCount || '—'} vCPU`} />
+      <Metric label="CPU" value={cpuPercent === null || cpuPercent === undefined ? '—' : `${Number(cpuPercent).toFixed(1)}%`} hint={`CPU steal ${cpuStealPercent(node.cpuStealPercent).toFixed(2)}% · ${node.cpuCapacity || host.cpuCount || '—'} vCPU`} />
       <Metric label="Оперативная память" value={`${bytes(memoryUsedBytes)} / ${bytes(memoryTotalBytes)}`} hint={`${node.memoryAllocatable || '—'} / ${node.memoryCapacity || '—'} для workload`} />
       <Metric label="Диск узла" value={`${bytes(diskUsedBytes)} / ${bytes(diskTotalBytes)}`} />
       <Metric label="Температура" value={temperatureC === null || temperatureC === undefined ? '—' : `${Number(temperatureC).toFixed(1)} °C`} hint={node.temperatureLabel || undefined} />

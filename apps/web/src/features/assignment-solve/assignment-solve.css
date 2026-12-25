@@ -162,6 +162,30 @@ html.neo-brutal .solve-constraint-chip.is-forbidden {
   padding-top: 0.1rem;
 }
 
+.solve-progress {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .55rem 1rem;
+  padding: .8rem 1rem;
+  border: 1px solid rgba(var(--border) / .7);
+  border-radius: .9rem;
+  background: rgba(var(--muted) / .3);
+}
+
+.solve-progress-step {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  color: color-mix(in srgb, rgb(var(--text)) 84%, rgb(var(--text-muted)) 16%);
+  font-size: .8125rem;
+  line-height: 1.4;
+}
+
+.solve-progress-step svg {
+  flex: none;
+  color: rgb(var(--accent));
+}
+
 .solve-test-case-reveal {
   opacity: 0;
   animation: solve-test-case-reveal 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
@@ -295,7 +319,7 @@ html.neo-brutal .solve-constraint-chip.is-forbidden {
 }
 
 .solve-action-dock-clearance {
-  height: 5rem;
+  height: calc(10rem + env(safe-area-inset-bottom));
   width: 100%;
   pointer-events: none;
 }

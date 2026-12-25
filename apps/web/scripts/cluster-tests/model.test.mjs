@@ -16,6 +16,12 @@ test('missing metrics stay missing; zero is a valid measurement', () => {
   assert.equal(model.percent(150, 100), 100);
 });
 
+test('missing CPU steal is displayed as zero percent', () => {
+  for (const missing of [null, undefined, '', 'not-a-number', NaN]) assert.equal(model.cpuStealPercent(missing), 0);
+  assert.equal(model.cpuStealPercent(0), 0);
+  assert.equal(model.cpuStealPercent(1.25), 1.25);
+});
+
 test('boolean, whitespace and object metrics are not measurements', () => {
   for (const input of [true, false, '   ', [], {}]) assert.equal(model.number(input), null);
   assert.equal(model.bytes(0.5).includes('undefined'), false);

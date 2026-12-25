@@ -7,7 +7,7 @@ import { Empty, Tag } from './ClusterShared';
 import ClusterResourceCharts from './ClusterResourceCharts';
 import KubernetesNodeDetails from './KubernetesNodeDetails';
 import ClusterTopologyPanel from './ClusterTopologyPanel';
-import { bytes, dateTime, nodeShortCode } from './clusterModel';
+import { bytes, cpuStealPercent, dateTime, nodeShortCode } from './clusterModel';
 
 const hasNumber = value => value !== null && value !== undefined && Number.isFinite(Number(value));
 const percentage = (value, total) => hasNumber(value) && Number(total) > 0
@@ -15,7 +15,7 @@ const percentage = (value, total) => hasNumber(value) && Number(total) > 0
   : '—';
 
 const metricPercent = value => hasNumber(value) ? `${Number(value).toFixed(1)}%` : '—';
-const stealPercent = value => hasNumber(value) ? `${Number(value).toFixed(2)}%` : '—';
+const stealPercent = value => `${cpuStealPercent(value).toFixed(2)}%`;
 
 function Overview({ icon: Icon, label, value, hint, good }) {
   return <div className={`tf-cluster-overview-item ${good === true ? 'is-good' : good === false ? 'is-warn' : 'is-muted'}`}>

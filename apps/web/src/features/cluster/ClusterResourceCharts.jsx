@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Activity, Cpu, MemoryStick } from 'lucide-react';
 import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { bytes } from './clusterModel';
+import { bytes, cpuStealPercent } from './clusterModel';
 import { Tag } from './ClusterShared';
 
 const timeLabel = value => new Date(value).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -13,7 +13,7 @@ function Chart({ node, field, title, icon: Icon, color, now, minutes }) {
     const cpu = finite(sample.cpuPercent);
     const used = finite(sample.memoryUsedBytes);
     const total = finite(sample.memoryTotalBytes);
-    const steal = finite(sample.cpuStealPercent);
+    const steal = cpuStealPercent(sample.cpuStealPercent);
     const value = field === 'cpu' ? cpu : used !== null && total > 0 ? used / total * 100 : null;
     return Number.isFinite(time) && time >= now - minutes * 60_000 && time <= now + 15_000 && value !== null
       ? [{ time, value, steal, used, total }]
@@ -21,7 +21,7 @@ function Chart({ node, field, title, icon: Icon, color, now, minutes }) {
   }), [node.history, field, now, minutes]);
   const latest = points[points.length - 1];
   const currentLabel = !latest ? '—' : field === 'cpu'
-    ? `${latest.value.toFixed(1)}% · steal ${latest.steal === null ? '—' : `${latest.steal.toFixed(2)}%`}`
+    ? `${latest.value.toFixed(1)}% · steal ${latest.steal.toFixed(2)}%`
     : `${bytes(latest.used)} / ${bytes(latest.total)}`;
 
   return <div className="tf-cluster-resource-chart">

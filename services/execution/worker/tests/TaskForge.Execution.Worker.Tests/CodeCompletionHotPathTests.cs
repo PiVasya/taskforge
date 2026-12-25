@@ -9,6 +9,14 @@ namespace TaskForge.Execution.Worker.Tests;
 
 public sealed class CodeCompletionHotPathTests
 {
+    [Theory]
+    [InlineData(null, "execution-worker--fedora-78c85865d5-8nxtk", "FD")]
+    [InlineData(null, "execution-worker--taskforge-91-67c58c44bf-48lhd", "TN")]
+    [InlineData(null, "execution-worker--unknown-abc", "XX")]
+    [InlineData("taskforge-176", "arbitrary", "TF")]
+    public void NodeCodeUsesTheNodeNameOrTheManagedWorkerPodName(string? node, string pod, string expected)
+        => Assert.Equal(expected, Worker.ShortNodeCode(node, pod));
+
     private sealed class PipelineHandler(bool analyzerAvailable = true) : HttpMessageHandler, IHttpClientFactory
     {
         internal ConcurrentQueue<string> Calls { get; } = new();

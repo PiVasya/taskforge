@@ -520,10 +520,10 @@ function AssignmentSolveScreen() {
     setSubmitting(true);
     setSubmitPhase('submitting');
     setError('');
-    setResult(null);
+    setResult({ status: 'Preparing', isPending: true });
     setLiveEvents([]);
     setCheckedDraftKey('');
-    requestAnimationFrame(() => document.getElementById('assignment-tests-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+    requestAnimationFrame(() => document.getElementById('solution-check-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     queueActivity('submit_started', {
       codeLength: code.length,
       codeHash: hashActivityText(code),
@@ -555,18 +555,12 @@ function AssignmentSolveScreen() {
       let observedLiveEvents = [];
       if (solutionId) {
         try {
-          let scrolledToResults = false;
           liveFinal = await watchCodeSubmission(solutionId, event => {
             if (!observedLiveEvents.some(item => item.sequence === event.sequence && item.kind === event.kind)) {
               observedLiveEvents = [...observedLiveEvents, event];
               setLiveEvents(observedLiveEvents);
             }
-            if (event.kind === 'claimed' || event.kind === 'testing' || event.kind === 'test') setSubmitPhase('running');
-            if (event.kind === 'test' && !scrolledToResults) {
-              scrolledToResults = true;
-              requestAnimationFrame(() => document.getElementById('solution-tests-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
-            }
-            if (event.kind === 'finished') setSubmitPhase('final');
+            if (['claimed', 'analyzing', 'compiling', 'testing', 'test'].includes(event.kind)) setSubmitPhase('running');
           });
           if (liveFinal) {
             const passed = liveFinal.passedAllTests === true;
@@ -625,13 +619,6 @@ function AssignmentSolveScreen() {
       setCheckedDraftKey(`${language}\n${code}`);
       setResult(nextResult);
       try { localStorage.setItem(`results:${assignmentId}`, JSON.stringify({ result: nextResult })); } catch {}
-      setTimeout(() => {
-        try {
-          const target = document.getElementById('solution-tests-result') || document.getElementById('solution-check-result');
-          target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        } catch {}
-      }, 0);
-
       if (timedOut || isPendingSolution(r)) {
         notify.info('Проверка ещё выполняется. Код остался на странице, результат обновится здесь и в «Моих решениях».');
       } else if (allOk) {
@@ -668,6 +655,7 @@ function AssignmentSolveScreen() {
         language,
       });
       setSubmitPhase('error');
+      setResult(null);
       setError(msg);
       notify.error(msg);
     } finally {
@@ -723,12 +711,14 @@ function AssignmentSolveScreen() {
     const cases = rawCases.length > 0
       ? rawCases.filter((c) => canViewHiddenTests || !isHiddenTestCase(c))
       : displayedTestEvents.map(event => ({
+        testIndex: event.testIndex,
         passed: event.passed === true,
         status: event.passed === true ? 'Accepted' : 'Rejected',
       }));
     const summary = getResultSummary(result);
     const output = getSolutionOutput(result);
     const pending = isPendingSolution(result);
+    const progressEvents = liveEvents.filter(event => ['received', 'claimed', 'analyzing', 'compiling', 'testing'].includes(event.kind));
     const solutionId = result?.id || result?.Id || result?.solutionId || result?.SolutionId || null;
     const resultUrl = `/assignment/${assignmentId}/results${solutionId ? `?solutionId=${encodeURIComponent(solutionId)}` : ''}`;
 
@@ -747,10 +737,10 @@ function AssignmentSolveScreen() {
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <span className={`solve-result-badge is-${tone} rounded-full px-3 py-1 text-xs font-semibold`}>
-                  {summary.title}
+                  {pending && submitPhase === 'submitting' ? 'Отправляем решение' : pending && submitPhase === 'running' ? 'Решение проверяется' : summary.title}
                 </span>
               </div>
-              <div className="solve-muted-copy mt-2 text-sm">{summary.description}</div>
+              <div className="solve-muted-copy mt-2 text-sm">{pending && submitPhase === 'submitting' ? 'Ожидаем ответа сервера.' : pending && submitPhase === 'running' ? 'Исполнитель проверяет решение.' : summary.description}</div>
             </div>
             {solutionId ? (
               <ShortcutAnchor shortcut="results" href={resultUrl} target="_blank" rel="noreferrer" className="btn-outline shrink-0">
@@ -777,7 +767,7 @@ function AssignmentSolveScreen() {
 
           {(output.message || output.stdout || output.stderr) ? (
             <div className="grid gap-3">
-              {output.message && !policyUi ? (
+              {output.message && !policyUi && !(pending && submitPhase === 'running') ? (
                 <div className="solve-output-panel rounded-2xl p-3 text-sm">
                   {displayRunnerText(output.message)}
                 </div>
@@ -803,17 +793,19 @@ function AssignmentSolveScreen() {
 
           <div id="solution-tests-result" className="space-y-3 scroll-mt-24">
             <div className="font-semibold">Результаты тестов</div>
-            {liveEvents.filter(event => ['received', 'claimed', 'analyzing', 'compiling', 'testing', 'test', 'finished'].includes(event.kind)).map(event => (
-              <div key={`${event.sequence}-${event.kind}`} className="text-xs text-neutral-500">
+            {progressEvents.length > 0 && <div className="solve-progress" aria-label="Этапы проверки" aria-live="polite">
+            {progressEvents.map(event => (
+              <div key={`${event.sequence}-${event.kind}`} className="solve-progress-step solve-test-case-reveal">
+                <CheckCircle2 size={16} aria-hidden="true" />
+                <span>
                 {event.kind === 'received' ? 'Решение принято сервером'
-                  : event.kind === 'claimed' ? (event.nodeCode ? `Раннер ${event.nodeCode} забрал работу` : 'Исполнитель забрал работу')
+                  : event.kind === 'claimed' ? (event.nodeCode && !['XX', 'EX'].includes(event.nodeCode) ? `Исполнитель ${event.nodeCode} забрал работу` : 'Исполнитель забрал работу')
                     : event.kind === 'analyzing' ? 'Проверка безопасности решения'
-                      : event.kind === 'compiling' ? (event.nodeCode ? `Раннер ${event.nodeCode} компилирует решение` : 'Компиляция решения')
-                        : event.kind === 'testing' ? (event.nodeCode ? `Раннер ${event.nodeCode} запустил тесты` : 'Запущены тесты')
-                          : event.kind === 'test' ? `Тест #${event.testIndex}: ${event.passed ? 'пройден' : 'не пройден'}`
-                            : event.nodeCode ? `Раннер ${event.nodeCode} передал вердикт` : 'Вердикт готов'}
+                      : event.kind === 'compiling' ? 'Компиляция решения'
+                        : 'Запущены тесты'}
+                </span>
               </div>
-            ))}
+            ))}</div>}
             {cases.length > 0 ? cases.map((c, i) => {
               const passed = isCasePassed(c);
               const expectedText = c.expected ?? c.expectedOutput ?? c.ExpectedOutput ?? '';
@@ -823,10 +815,10 @@ function AssignmentSolveScreen() {
               const errorText = c.compileStderr || c.stderr || c.error || '';
               const casePolicy = parsePolicyText(errorText);
               return (
-                <div key={`${result?.id || result?.solutionId || checkedDraftKey || 'solution'}-case-${i}`} className={`solve-test-case-reveal solve-test-case-panel rounded-2xl p-3${isHiddenTestCase(c) ? ' is-hidden-test' : ''}`} style={{ '--solve-test-delay': `${Math.min(i, 12) * 75}ms` }}>
-                  <div className="flex items-center justify-between gap-3 mb-3">
+                <div key={`${result?.id || result?.solutionId || checkedDraftKey || 'solution'}-case-${c.testIndex ?? i}`} className={`solve-test-case-reveal solve-test-case-panel rounded-2xl p-3${isHiddenTestCase(c) ? ' is-hidden-test' : ''}`}>
+                  <div className={`flex items-center justify-between gap-3${hasInputText || expectedText !== '' || actualText !== '' || errorText ? ' mb-3' : ''}`}>
                     <div className="flex items-center gap-2">
-                      <div className="text-sm font-medium">Тест #{i + 1}</div>
+                      <div className="text-sm font-medium">Тест #{c.testIndex ?? i + 1}</div>
                       {isHiddenTestCase(c) && <Badge intent="warning">Скрытый тест</Badge>}
                     </div>
                     <span className={`solve-test-verdict ${passed ? 'is-passed' : 'is-failed'} rounded-full px-2 py-0.5 text-xs`}>
@@ -888,7 +880,7 @@ function AssignmentSolveScreen() {
               );
             }) : pending ? (
               <div className="rounded-2xl border border-white/10 p-4 text-sm text-neutral-400">
-                {liveEvents.some(event => event.kind === 'testing') ? 'Раннер выполняет тесты…' : 'Ждём, пока исполнитель заберёт работу…'}
+                {submitPhase === 'submitting' ? 'Отправляем решение…' : liveEvents.some(event => event.kind === 'testing') ? 'Раннер выполняет тесты…' : 'Ждём, пока исполнитель заберёт работу…'}
               </div>
             ) : <div className="text-sm text-neutral-500">Для этого вердикта отдельные результаты тестов не доступны.</div>}
           </div>
@@ -1353,7 +1345,7 @@ function AssignmentSolveScreen() {
     </Card>
   );
 
-  const submitStatusText = submitMessage;
+  const submitStatusText = submitPhase === 'final' ? '' : submitMessage;
   return (
     <>
       
@@ -1403,7 +1395,7 @@ function AssignmentSolveScreen() {
                   onReset={resetSolveUi}
                 />
 
-                {result && (
+                {result && !isPendingSolution(result) && (
                   <div className="flex items-center gap-2 text-sm">
                     {result.__allPassed ? (
                       <>
@@ -1442,7 +1434,7 @@ function AssignmentSolveScreen() {
               <div>
                 <div className="flex items-center justify-between gap-3 mb-2">
                   <div className="font-semibold text-lg">{a.title}</div>
-                  {result && (
+                  {result && !isPendingSolution(result) && (
                     <div className="flex items-center gap-2 text-sm">
                       {result.__allPassed ? (
                         <>

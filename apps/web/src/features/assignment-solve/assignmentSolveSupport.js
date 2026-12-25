@@ -154,6 +154,7 @@ export function getSolutionStatusKey(resObj) {
 }
 
 export function getSolutionOutput(resObj) {
+  const stalePending = resObj?.result?.pending === true && !isPendingSolution(resObj);
   return {
     stdout: resObj?.stdout || resObj?.result?.stdout || '',
     stderr:
@@ -162,7 +163,7 @@ export function getSolutionOutput(resObj) {
       resObj?.result?.stderr ||
       resObj?.result?.compileStderr ||
       '',
-    message: resObj?.message || resObj?.result?.message || '',
+    message: stalePending ? '' : resObj?.message || resObj?.result?.message || '',
   };
 }
 
@@ -190,7 +191,7 @@ export function getResultSummary(resObj) {
     return {
       tone: 'success',
       title: 'Все тесты пройдены',
-      description: 'Решение принято. Результат сохранён в истории.',
+      description: 'Решение принято.',
     };
   }
   const executionFailure = solutionExecutionFailure(status);

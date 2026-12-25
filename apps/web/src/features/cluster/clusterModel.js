@@ -1,6 +1,10 @@
 export const DASH = '\u2014';
 export const number = (value) => ((typeof value === 'number' || (typeof value === 'string' && value.trim() !== '')) && Number.isFinite(Number(value))) ? Number(value) : null;
 
+export function cpuStealPercent(value) {
+  return number(value) ?? 0;
+}
+
 export function nodeShortCode(value) {
   const node = String(value || '').trim().toLowerCase();
   if (node === 'taskforge-176') return 'TF';
