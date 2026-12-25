@@ -83,14 +83,15 @@ export default function KubernetesNodeDetails({ node, topologyNode, pods, onClos
         const state = container.state || 'unknown';
         const podStatus = pod.deletionTimestamp ? 'Удаляется' : pod.phase === 'Running' && !pod.ready ? 'Pod не готов' : pod.ready ? 'Готов' : pod.phase;
         const containerStatus = state === 'running' && container.ready ? 'Работает' : stateLabels[state] || state;
-        const tone = pod.phase === 'Failed' || state === 'waiting' ? 'bad' : pod.ready && state === 'running' && container.ready ? 'good' : 'warn';
+        const completedSuccessfully = state === 'terminated' && container.reason === 'Completed';
+        const tone = pod.phase === 'Failed' || state === 'waiting' ? 'bad' : completedSuccessfully || pod.ready && state === 'running' && container.ready ? 'good' : 'warn';
         return <article className="tf-cluster-container-row" key={`${pod.namespace}/${pod.name}/${container.name}`}>
           <span className="tf-cluster-pod-identity"><strong title={pod.name}>{pod.name}</strong><small>{pod.namespace}</small></span>
           <span className="tf-cluster-container-identity"><strong>{container.init ? 'init · ' : container.ephemeral ? 'debug · ' : ''}{container.name}</strong><small title={container.image}>{container.image}</small></span>
           <Tag dot tone={tone}>{podStatus} · {containerStatus}{container.reason ? ` · ${container.reason}` : ''}</Tag>
           <span className="tf-cluster-container-restarts" title="Рестартов">R {container.restarts}</span>
-          <div className="tf-cluster-container-log-actions"><button type="button" className="tf-cluster-button" disabled={loadingLog} aria-expanded={activeLog === key} onClick={() => showLog(pod, container)}><FileText size={14} />{activeLog === key ? 'Скрыть' : 'Лог'}</button>{container.restarts > 0 && <button type="button" className="tf-cluster-button" disabled={loadingLog} aria-expanded={activeLog === previousKey} onClick={() => showLog(pod, container, true)}><Clock3 size={14} />Предыдущий</button>}</div>
-          {activeLog === key || activeLog === previousKey ? <div className="tf-cluster-log-view">{loadingLog ? <p className="tf-cluster-muted"><ChevronDown size={14} /> Загружаем лог…</p> : logError ? <p className="tf-cluster-callout is-warn" role="alert">{logError}</p> : <><header><span>{activeLog === previousKey ? 'Предыдущий контейнер' : 'Текущий контейнер'} · последние строки</span><span>Ограничено до 512 КиБ</span></header><pre>{logText}</pre></>}</div> : null}
+          <div className="tf-cluster-container-log-actions"><button type="button" className="tf-cluster-button" disabled={loadingLog} aria-expanded={activeLog === key} onClick={() => showLog(pod, container)}><FileText size={14} />{activeLog === key ? 'Скрыть' : 'Лог'}</button>{container.restarts > 0 && <button type="button" className="tf-cluster-button" disabled={loadingLog} aria-label={`Лог контейнера ${container.name} до последнего рестарта`} title="Лог экземпляра контейнера, завершившегося при последнем рестарте" aria-expanded={activeLog === previousKey} onClick={() => showLog(pod, container, true)}><Clock3 size={14} />{activeLog === previousKey ? 'Скрыть' : 'До рестарта'}</button>}</div>
+          {activeLog === key || activeLog === previousKey ? <div className="tf-cluster-log-view">{loadingLog ? <p className="tf-cluster-muted"><ChevronDown size={14} /> Загружаем лог…</p> : logError ? <p className="tf-cluster-callout is-warn" role="alert">{logError}</p> : <><header><span>{activeLog === previousKey ? 'Контейнер до последнего рестарта' : 'Текущий контейнер'} · последние строки</span><span>Ограничено до 512 КиБ</span></header><pre>{logText}</pre></>}</div> : null}
         </article>;
       }))}</div>}
   </section>;
