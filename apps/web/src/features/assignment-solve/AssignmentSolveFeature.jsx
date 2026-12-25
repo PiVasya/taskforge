@@ -181,6 +181,7 @@ function AssignmentSolveScreen() {
       setTestVerdictReveal({ key: resultRevealKey, revealed: new Set() });
     }
 
+    const queuedCountBeforeUpdate = queueState.queued.size;
     if (!queueState.stopped) {
       visibleCases.forEach(({ testCase, index }) => {
         const testIndex = Number(testCase?.testIndex ?? testCase?.TestIndex ?? index + 1);
@@ -193,6 +194,10 @@ function AssignmentSolveScreen() {
         queueState.queued.add(HIDDEN_FAILURE_REVEAL_KEY);
         queueState.waiting.push(HIDDEN_FAILURE_REVEAL_KEY);
       }
+    }
+
+    if (queueState.queued.size > queuedCountBeforeUpdate) {
+      setTestVerdictReveal({ key: resultRevealKey, revealed: new Set(queueState.revealed) });
     }
 
     if (queueState.stepDelayMs === null && queueState.queued.size > 0) {
@@ -240,8 +245,17 @@ function AssignmentSolveScreen() {
   const revealedTestVerdicts = testVerdictReveal.key === resultRevealKey
     ? testVerdictReveal.revealed : new Set();
   const pendingResultCases = result ? isPendingSolution(result) : false;
+  const rawResultCases = result ? getSolutionCases(result) : [];
+  const liveFallbackResultCases = result && rawResultCases.length === 0 && !pendingResultCases && canViewHiddenTests
+    ? (Array.isArray(result?.__liveTests) ? result.__liveTests : liveEvents.filter(event => event.kind === 'test')).map(event => ({
+      testIndex: event.testIndex,
+      passed: event.passed === true,
+      status: event.passed === true ? 'Accepted' : 'Rejected',
+    }))
+    : [];
+  const allResultCases = rawResultCases.length > 0 ? rawResultCases : liveFallbackResultCases;
   const resolvedVisibleResultCases = result
-    ? getSolutionCases(result)
+    ? allResultCases
       .map((testCase, index) => ({ testCase, index }))
       .filter(({ testCase }) => canViewHiddenTests || !isHiddenTestCase(testCase))
       .filter(({ testCase }) => !pendingResultCases || hasResolvedTestVerdict(testCase))
@@ -253,6 +267,10 @@ function AssignmentSolveScreen() {
   const totalResultCaseCount = resolvedVisibleResultCases.length + (hiddenFailureIsRevealable ? 1 : 0);
   const testVerdictsAreRevealing = !!result && !pendingResultCases && totalResultCaseCount > 0
     && !testVerdictQueueRef.current.stopped && revealedResultCaseCount < totalResultCaseCount;
+  const currentRevealKey = testVerdictQueueRef.current.key === resultRevealKey
+    ? testVerdictQueueRef.current.waiting[0]
+    : undefined;
+  const currentRevealIsHiddenFailure = hiddenFailureIsRevealable && currentRevealKey === HIDDEN_FAILURE_REVEAL_KEY;
 
   const activitySessionIdRef = React.useRef('');
   const activityQueueRef = React.useRef([]);
@@ -848,18 +866,14 @@ function AssignmentSolveScreen() {
   const renderSolutionResultCard = () => {
     if (!result) return null;
 
-    const rawCases = getSolutionCases(result);
-    const usingLiveTestEvents = rawCases.length === 0 && canViewHiddenTests && !pendingResultCases;
-    const displayedTestEvents = Array.isArray(result?.__liveTests)
-      ? result.__liveTests
-      : liveEvents.filter(event => event.kind === 'test');
-    const cases = rawCases.length > 0
-      ? rawCases.filter((c) => canViewHiddenTests || !isHiddenTestCase(c))
-      : canViewHiddenTests && !pendingResultCases ? displayedTestEvents.map(event => ({
-        testIndex: event.testIndex,
-        passed: event.passed === true,
-        status: event.passed === true ? 'Accepted' : 'Rejected',
-      })) : [];
+    const cases = allResultCases
+      .map((testCase, index) => ({ testCase, index }))
+      .filter(({ testCase }) => canViewHiddenTests || !isHiddenTestCase(testCase));
+    const visibleCases = cases.filter(({ testCase, index }) => {
+      const testIndex = Number(testCase.testIndex ?? testCase.TestIndex ?? index + 1);
+      return revealedTestVerdicts.has(testIndex) || currentRevealKey === testIndex;
+    });
+    const hiddenFailureRevealed = hiddenFailureIsRevealable && revealedTestVerdicts.has(HIDDEN_FAILURE_REVEAL_KEY);
     const summary = getResultSummary(result);
     const output = getSolutionOutput(result);
     const pending = isPendingSolution(result);
@@ -974,11 +988,10 @@ function AssignmentSolveScreen() {
                 );
               })}
             </div>
-            {cases.length > 0 ? <>{cases.map((c, i) => {
+            {visibleCases.length > 0 || currentRevealIsHiddenFailure || hiddenFailureRevealed ? <>{visibleCases.map(({ testCase: c, index: i }) => {
               const passed = isCasePassed(c);
               const testIndex = Number(c.testIndex ?? c.TestIndex ?? i + 1);
-              const caseHasVerdict = hasResolvedTestVerdict(c) || !pending;
-              const verdictRevealed = usingLiveTestEvents || (caseHasVerdict && revealedTestVerdicts.has(testIndex));
+              const verdictRevealed = revealedTestVerdicts.has(testIndex);
               const expectedText = c.expected ?? c.expectedOutput ?? c.ExpectedOutput ?? '';
               const actualText = c.actual ?? c.actualOutput ?? c.ActualOutput ?? '';
               const hasExpectedText = c.expected != null || c.expectedOutput != null || c.ExpectedOutput != null;
@@ -998,7 +1011,7 @@ function AssignmentSolveScreen() {
                       {isHiddenTestCase(c) && <Badge intent="warning">Скрытый тест</Badge>}
                     </div>
                     <span className={"solve-test-verdict " + (verdictRevealed ? (passed ? 'is-passed' : 'is-failed') : 'is-waiting') + " rounded-full px-2 py-0.5 text-xs"}>
-                      {verdictRevealed ? executionCaseLabel(c, passed) : caseHasVerdict ? 'Ответ получен' : 'Проверяется'}
+                      {verdictRevealed ? executionCaseLabel(c, passed) : 'Проверяется'}
                     </span>
                   </div>
 
@@ -1068,17 +1081,23 @@ function AssignmentSolveScreen() {
                 </div>
               );
             })}
-            {hiddenTestFailed && !canViewHiddenTests && revealedTestVerdicts.has(HIDDEN_FAILURE_REVEAL_KEY) ? (
+            {currentRevealIsHiddenFailure || hiddenFailureRevealed ? (
               <div className="solve-test-case-panel is-hidden-test rounded-2xl p-3" role="status">
                 <div className="flex items-center justify-between gap-3">
                   <div className="text-sm font-medium">Скрытый тест</div>
-                  <span className="solve-test-verdict is-failed rounded-full px-2 py-0.5 text-xs">Не пройден</span>
+                  <span className={`solve-test-verdict rounded-full px-2 py-0.5 text-xs ${hiddenFailureRevealed ? 'is-failed' : 'is-waiting'}`}>
+                    {hiddenFailureRevealed ? 'Не пройден' : 'Проверяется'}
+                  </span>
                 </div>
-                <div className="solve-error-output mt-3 rounded-xl p-3 text-sm">
+                <div className={`solve-hidden-failure-copy solve-error-output${hiddenFailureRevealed ? ' is-revealed' : ''}`} aria-hidden={!hiddenFailureRevealed}>
                   Что-то не так: решение не прошло один из скрытых тестов. Его входные данные и ожидаемый вывод скрыты.
                 </div>
               </div>
-            ) : null}</> : pending ? (
+            ) : null}</> : testVerdictsAreRevealing ? (
+              <div className="rounded-2xl border border-white/10 p-4 text-sm text-neutral-400">
+                Тесты проверяются по очереди…
+              </div>
+            ) : pending ? (
               <div className="rounded-2xl border border-white/10 p-4 text-sm text-neutral-400">
                 {submitPhase === 'submitting' ? 'Отправляем решение…' : liveEvents.some(event => event.kind === 'testing') ? 'Раннер выполняет тесты…' : 'Ждём, пока исполнитель заберёт работу…'}
               </div>

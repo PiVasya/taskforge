@@ -300,6 +300,20 @@ html.neo-brutal .solve-constraint-chip.is-forbidden {
   border-left: 3px solid rgb(var(--accent));
 }
 
+.solve-hidden-failure-copy {
+  display: flex;
+  align-items: center;
+  min-height: 4.25rem;
+  margin-top: .75rem;
+  border-radius: .75rem;
+  padding: .75rem;
+  visibility: hidden;
+}
+
+.solve-hidden-failure-copy.is-revealed {
+  visibility: visible;
+}
+
 .typewriter-text {
   display: block;
   white-space: pre-wrap;
