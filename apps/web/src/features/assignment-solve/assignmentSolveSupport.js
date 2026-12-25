@@ -57,6 +57,18 @@ export function parseAllowedLanguages(raw) {
 }
 
 const PENDING_SOLUTION_STATUSES = new Set(['preparing', 'queued', 'running', 'pending']);
+const FINAL_SOLUTION_STATUSES = new Set([
+  'accepted',
+  'rejected',
+  'wronganswer',
+  'compileerror',
+  'policyfailed',
+  'timelimitexceeded',
+  'outputlimitexceeded',
+  'runtimeerror',
+  'notestsconfigured',
+  'judgeunavailable',
+]);
 
 export function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -72,6 +84,7 @@ export function useStableEvent(handler) {
 
 export function isPendingSolution(value) {
   const status = String(value?.status || value?.verdict || '').trim().toLowerCase();
+  if (FINAL_SOLUTION_STATUSES.has(status)) return false;
   return value?.isPending === true || value?.result?.pending === true || PENDING_SOLUTION_STATUSES.has(status);
 }
 
