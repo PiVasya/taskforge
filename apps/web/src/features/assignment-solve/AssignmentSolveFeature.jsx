@@ -94,6 +94,14 @@ function hasResolvedTestVerdict(testCase) {
 
 const HIDDEN_FAILURE_REVEAL_KEY = 'hidden-test-failure';
 const TARGET_CHECK_PRESENTATION_MS = 2500;
+const SUBMISSION_PROGRESS_STAGES = [
+  { kind: 'received', label: 'Решение принято сервером' },
+  { kind: 'claimed', label: 'Исполнитель забрал работу' },
+  { kind: 'analyzing', label: 'Проверка безопасности решения' },
+  { kind: 'compiling', label: 'Компиляция решения' },
+  { kind: 'testing', label: 'Запущены тесты' },
+];
+
 export default function AssignmentSolvePage() {
   const { assignmentId } = useParams();
   return <AssignmentSolveScreen key={assignmentId} />;
@@ -856,6 +864,18 @@ function AssignmentSolveScreen() {
     const output = getSolutionOutput(result);
     const pending = isPendingSolution(result);
     const progressEvents = liveEvents.filter(event => ['received', 'claimed', 'analyzing', 'compiling', 'testing'].includes(event.kind));
+    const observedStageIndex = progressEvents.reduce((latest, event) => Math.max(
+      latest,
+      SUBMISSION_PROGRESS_STAGES.findIndex(stage => stage.kind === event.kind),
+    ), -1);
+    const fallbackStageIndex = submitPhase === 'submitting' ? -1 : submitPhase === 'queued' ? 0 : submitPhase === 'running' ? 1 : -1;
+    const activeProgressIndex = !pending && !testVerdictsAreRevealing
+      ? SUBMISSION_PROGRESS_STAGES.length
+      : Math.max(observedStageIndex, fallbackStageIndex, testVerdictsAreRevealing ? SUBMISSION_PROGRESS_STAGES.length - 1 : -1);
+    const claimedProgressEvent = progressEvents.find(event => event.kind === 'claimed');
+    const runnerCode = claimedProgressEvent?.nodeCode && !['XX', 'EX'].includes(claimedProgressEvent.nodeCode)
+      ? String(claimedProgressEvent.nodeCode).toUpperCase()
+      : '';
     const solutionId = result?.id || result?.Id || result?.solutionId || result?.SolutionId || null;
     const resultUrl = `/assignment/${assignmentId}/results${solutionId ? `?solutionId=${encodeURIComponent(solutionId)}` : ''}`;
 
@@ -880,7 +900,7 @@ function AssignmentSolveScreen() {
                   {pending && submitPhase === 'submitting' ? 'Отправляем решение' : pending && submitPhase === 'running' ? 'Решение проверяется' : displaySummary.title}
                 </span>
               </div>
-              <div className="solve-muted-copy mt-2 text-sm">{pending && submitPhase === 'submitting' ? 'Ожидаем ответа сервера.' : pending && submitPhase === 'running' ? 'Исполнитель проверяет решение.' : displaySummary.description}</div>
+              <div className="solve-muted-copy solve-result-summary-copy mt-2 text-sm">{pending && submitPhase === 'submitting' ? 'Ожидаем ответа сервера.' : pending && submitPhase === 'running' ? 'Исполнитель проверяет решение.' : displaySummary.description}</div>
             </div>
             {solutionId ? (
               <ShortcutAnchor shortcut="results" href={resultUrl} target="_blank" rel="noreferrer" className="btn-outline shrink-0">
@@ -933,19 +953,27 @@ function AssignmentSolveScreen() {
 
           <div id="solution-tests-result" className="space-y-3 scroll-mt-24">
             <div className="font-semibold">Результаты тестов</div>
-            {progressEvents.length > 0 && <div className="solve-progress" aria-label="Этапы проверки" aria-live="polite">
-            {progressEvents.map(event => (
-              <div key={`${event.sequence}-${event.kind}`} className="solve-progress-step solve-test-case-reveal">
-                <CheckCircle2 size={16} aria-hidden="true" />
-                <span>
-                {event.kind === 'received' ? 'Решение принято сервером'
-                  : event.kind === 'claimed' ? (event.nodeCode && !['XX', 'EX'].includes(event.nodeCode) ? `Исполнитель ${event.nodeCode} забрал работу` : 'Исполнитель забрал работу')
-                    : event.kind === 'analyzing' ? 'Проверка безопасности решения'
-                      : event.kind === 'compiling' ? 'Компиляция решения'
-                        : 'Запущены тесты'}
-                </span>
-              </div>
-            ))}</div>}
+            <div className="solve-progress" aria-label="Этапы проверки" aria-live="off" role="list">
+              {SUBMISSION_PROGRESS_STAGES.map((stage, index) => {
+                const state = index < activeProgressIndex ? 'complete' : index === activeProgressIndex ? 'active' : 'upcoming';
+                const label = stage.kind === 'claimed' && runnerCode ? `${stage.label}: ${runnerCode}` : stage.label;
+                return (
+                  <div
+                    key={stage.kind}
+                    className={`solve-progress-step is-${state}`}
+                    role="listitem"
+                    aria-current={state === 'active' ? 'step' : undefined}
+                  >
+                    <CheckCircle2 size={16} aria-hidden="true" />
+                    <span className="solve-progress-label">{stage.label}</span>
+                    <span className="solve-progress-node" aria-hidden={!runnerCode || stage.kind !== 'claimed'}>
+                      {stage.kind === 'claimed' ? runnerCode : '\u00a0'}
+                    </span>
+                    {state === 'active' && <span className="sr-only" role="status" aria-live="polite">{label}</span>}
+                  </div>
+                );
+              })}
+            </div>
             {cases.length > 0 ? <>{cases.map((c, i) => {
               const passed = isCasePassed(c);
               const testIndex = Number(c.testIndex ?? c.TestIndex ?? i + 1);
@@ -959,9 +987,12 @@ function AssignmentSolveScreen() {
               const inputText = hasInputText ? (c.input ?? c.Input) : '';
               const errorText = c.compileStderr || c.stderr || c.error || '';
               const casePolicy = parsePolicyText(errorText);
+              const hasTestDetails = hasInputText || hasExpectedText || hasActualText || errorText
+                || c.referenceUrl || c.ReferenceUrl || c.expectedUrl || c.submittedUrl || c.SubmittedUrl || c.actualUrl
+                || typeof (c.similarityPercent ?? c.SimilarityPercent ?? c.similarity) === 'number';
               return (
                 <div key={`${result?.id || result?.solutionId || checkedDraftKey || 'solution'}-case-${c.testIndex ?? i}`} className={`solve-test-case-reveal solve-test-case-panel rounded-2xl p-3${isHiddenTestCase(c) ? ' is-hidden-test' : ''}`}>
-                  <div className={`flex items-center justify-between gap-3${hasInputText || expectedText !== '' || actualText !== '' || errorText ? ' mb-3' : ''}`}>
+                  <div className="flex min-h-7 items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
                       <div className="text-sm font-medium">Тест #{c.testIndex ?? i + 1}</div>
                       {isHiddenTestCase(c) && <Badge intent="warning">Скрытый тест</Badge>}
@@ -971,60 +1002,67 @@ function AssignmentSolveScreen() {
                     </span>
                   </div>
 
-                  {hasInputText ? (
-                    <div className="mb-2">
-                      <div className="text-xs text-neutral-500 mb-1">Ввод</div>
-                      <InputTextPreview value={inputText} />
-                    </div>
-                  ) : null}
+                  {hasTestDetails ? (
+                    <details className="solve-test-case-details" open={verdictRevealed && !passed}>
+                      <summary>{verdictRevealed && !passed ? 'Данные проваленного теста' : 'Показать данные теста'}</summary>
+                      <div className="solve-test-case-details-body">
+                        {hasInputText ? (
+                          <div>
+                            <div className="text-xs text-neutral-500 mb-1">Ввод</div>
+                            <InputTextPreview value={inputText} />
+                          </div>
+                        ) : null}
 
-                  {hasExpectedText ? (
-                    <div className="mb-2">
-                      <div className="text-xs text-neutral-500 mb-1">Ожидаемый вывод</div>
-                      <pre className="whitespace-pre-wrap text-sm">{expectedText === '' ? '(пусто)' : displayText(expectedText)}</pre>
-                    </div>
-                  ) : null}
+                        {hasExpectedText ? (
+                          <div>
+                            <div className="text-xs text-neutral-500 mb-1">Ожидаемый вывод</div>
+                            <pre className="whitespace-pre-wrap text-sm">{expectedText === '' ? '(пусто)' : displayText(expectedText)}</pre>
+                          </div>
+                        ) : null}
 
-                  {hasActualText ? (
-                    <div className="mb-2">
-                      <div className="text-xs text-neutral-500 mb-1">Фактически</div>
-                      <pre className="whitespace-pre-wrap text-sm">{actualText === '' ? '(пусто)' : displayText(actualText)}</pre>
-                    </div>
+                        {hasActualText ? (
+                          <div>
+                            <div className="text-xs text-neutral-500 mb-1">Фактически</div>
+                            <pre className="whitespace-pre-wrap text-sm">{actualText === '' ? '(пусто)' : displayText(actualText)}</pre>
+                          </div>
+                        ) : null}
+
+                        {(c.referenceUrl || c.ReferenceUrl || c.expectedUrl || c.submittedUrl || c.SubmittedUrl || c.actualUrl) ? (
+                          <div className="grid sm:grid-cols-2 gap-3">
+                            {(c.referenceUrl || c.ReferenceUrl || c.expectedUrl) ? (
+                              <div>
+                                <div className="text-xs text-neutral-500 mb-1">Ожидаемая картинка</div>
+                                <img className="max-h-56 rounded-xl border border-white/10 bg-white object-contain" src={c.referenceUrl || c.ReferenceUrl || c.expectedUrl} alt={`expected-${i + 1}`} />
+                              </div>
+                            ) : null}
+                            {(c.submittedUrl || c.SubmittedUrl || c.actualUrl) ? (
+                              <div>
+                                <div className="text-xs text-neutral-500 mb-1">Полученная картинка</div>
+                                <img className="max-h-56 rounded-xl border border-white/10 bg-white object-contain" src={c.submittedUrl || c.SubmittedUrl || c.actualUrl} alt={`actual-${i + 1}`} />
+                              </div>
+                            ) : null}
+                          </div>
+                        ) : null}
+
+                        {typeof (c.similarityPercent ?? c.SimilarityPercent ?? c.similarity) === 'number' ? (
+                          <div className="text-xs text-neutral-400">
+                            Схожесть: {Math.round(c.similarityPercent ?? c.SimilarityPercent ?? c.similarity)}% · порог: {Math.round(c.thresholdPercent ?? c.ThresholdPercent ?? c.threshold ?? 0)}%
+                          </div>
+                        ) : null}
+
+                        {errorText && !casePolicy ? (
+                          <div>
+                            <div className="text-xs text-neutral-500 mb-1">Ошибки</div>
+                            <pre className="solve-error-output whitespace-pre-wrap text-xs">{displayRunnerText(errorText)}</pre>
+                          </div>
+                        ) : null}
+                      </div>
+                    </details>
                   ) : null}
 
                   {verdictRevealed && !passed ? (
-                    <div className="solve-error-output mb-2 rounded-xl p-3 text-sm">
+                    <div className="solve-test-failure-note solve-error-output mt-2 rounded-xl p-3 text-sm">
                       Что-то не так: тест не пройден. Сравните ожидаемый и фактический вывод.
-                    </div>
-                  ) : null}
-
-                  {(c.referenceUrl || c.ReferenceUrl || c.expectedUrl || c.submittedUrl || c.SubmittedUrl || c.actualUrl) ? (
-                    <div className="grid sm:grid-cols-2 gap-3 my-3">
-                      {(c.referenceUrl || c.ReferenceUrl || c.expectedUrl) ? (
-                        <div>
-                          <div className="text-xs text-neutral-500 mb-1">Ожидаемая картинка</div>
-                          <img className="max-h-56 rounded-xl border border-white/10 bg-white object-contain" src={c.referenceUrl || c.ReferenceUrl || c.expectedUrl} alt={`expected-${i + 1}`} />
-                        </div>
-                      ) : null}
-                      {(c.submittedUrl || c.SubmittedUrl || c.actualUrl) ? (
-                        <div>
-                          <div className="text-xs text-neutral-500 mb-1">Полученная картинка</div>
-                          <img className="max-h-56 rounded-xl border border-white/10 bg-white object-contain" src={c.submittedUrl || c.SubmittedUrl || c.actualUrl} alt={`actual-${i + 1}`} />
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-
-                  {typeof (c.similarityPercent ?? c.SimilarityPercent ?? c.similarity) === 'number' ? (
-                    <div className="mb-2 text-xs text-neutral-400">
-                      Схожесть: {Math.round(c.similarityPercent ?? c.SimilarityPercent ?? c.similarity)}% · порог: {Math.round(c.thresholdPercent ?? c.ThresholdPercent ?? c.threshold ?? 0)}%
-                    </div>
-                  ) : null}
-
-                  {errorText && !casePolicy ? (
-                    <div>
-                      <div className="text-xs text-neutral-500 mb-1">Ошибки</div>
-                      <pre className="solve-error-output whitespace-pre-wrap text-xs">{displayRunnerText(errorText)}</pre>
                     </div>
                   ) : null}
                 </div>
