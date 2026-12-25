@@ -11,6 +11,8 @@ internal sealed record SubmissionLiveProgressRequest(
     string? Status = null,
     int? Score = null,
     bool? PassedAllTests = null,
+    int? TestIndex = null,
+    bool? Passed = null,
     Guid? OwnerUserId = null);
 
 internal sealed record SubmissionLiveEvent(
@@ -156,10 +158,13 @@ internal sealed class SubmissionLiveProgress
                 Add(submissionId, new SubmissionLiveEvent(0, "testing", request.NodeCode));
             if (request.Tests is { Length: > 0 }) AddTests(submissionId, request.NodeCode, request.Tests);
         }
+        if (string.Equals(request.Kind, "tests", StringComparison.Ordinal)
+            && request.TestIndex is >= 1 and <= MaxEventsPerSubmission && request.Passed.HasValue)
+            Add(submissionId, new SubmissionLiveEvent(0, "test", request.NodeCode, request.TestIndex, request.Passed));
         Add(submissionId, new SubmissionLiveEvent(0, request.Kind, request.NodeCode,
             Status: request.Status, Score: request.Score, PassedAllTests: request.PassedAllTests));
         if (!string.Equals(request.Kind, "finished", StringComparison.Ordinal) && request.Tests is { Length: > 0 })
-            AddTests(submissionId, request.NodeCode, request.Tests);
+            AddTests(submissionId, request.NodeCode, request.Tests, request.TestIndex ?? 1);
     }
 
     private bool HasKind(Guid submissionId, string kind)
@@ -168,10 +173,10 @@ internal sealed class SubmissionLiveProgress
             && state.Events.Any(x => string.Equals(x.Kind, kind, StringComparison.Ordinal));
     }
 
-    private void AddTests(Guid submissionId, string? nodeCode, bool[] tests)
+    private void AddTests(Guid submissionId, string? nodeCode, bool[] tests, int firstTestIndex = 1)
     {
         for (var index = 0; index < Math.Min(tests.Length, MaxEventsPerSubmission); index++)
-            Add(submissionId, new SubmissionLiveEvent(0, "test", nodeCode, index + 1, tests[index]));
+            Add(submissionId, new SubmissionLiveEvent(0, "test", nodeCode, firstTestIndex + index, tests[index]));
     }
 
     public sealed record Envelope(Guid SubmissionId, SubmissionLiveProgressRequest Request);

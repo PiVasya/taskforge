@@ -12,6 +12,7 @@ public sealed class CodeCompletionHotPathTests
     private sealed class PipelineHandler(bool analyzerAvailable = true) : HttpMessageHandler, IHttpClientFactory
     {
         internal ConcurrentQueue<string> Calls { get; } = new();
+        internal ConcurrentQueue<JsonElement> LiveProgress { get; } = new();
         internal JsonElement Completion { get; private set; }
         internal JsonElement RunnerRequest { get; private set; }
         public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
@@ -28,10 +29,21 @@ public sealed class CodeCompletionHotPathTests
             {
                 RunnerRequest = JsonSerializer.Deserialize<JsonElement>(body);
                 return new(HttpStatusCode.OK)
-                { Content = new StringContent("{\"results\":[{\"passed\":true,\"exitCode\":0},{\"passed\":true,\"exitCode\":0}]}") };
+                {
+                    Content = new StringContent(
+                        "{\"kind\":\"stage\",\"stage\":\"compiling\"}\n" +
+                        "{\"kind\":\"stage\",\"stage\":\"testing\"}\n" +
+                        "{\"kind\":\"test\",\"testIndex\":1,\"passed\":true}\n" +
+                        "{\"kind\":\"test\",\"testIndex\":2,\"passed\":true}\n" +
+                        "{\"results\":[{\"passed\":true,\"exitCode\":0},{\"passed\":true,\"exitCode\":0}]}\n",
+                        System.Text.Encoding.UTF8, "application/x-ndjson")
+                };
             }
             if (path.EndsWith("/live-progress", StringComparison.Ordinal))
+            {
+                LiveProgress.Enqueue(JsonSerializer.Deserialize<JsonElement>(body));
                 return new(HttpStatusCode.OK) { Content = new StringContent("{\"ok\":true}") };
+            }
             if (path.EndsWith("/complete", StringComparison.Ordinal))
             {
                 Completion = JsonSerializer.Deserialize<JsonElement>(body);
@@ -51,7 +63,7 @@ public sealed class CodeCompletionHotPathTests
     }
 
     [Fact]
-    public async Task ShortJobKeepsAttestationAndBatchesTestsWithoutAnExtraCompletionHeartbeat()
+    public async Task ShortJobStreamsEachTestAfterTheRunnerCompletesIt()
     {
         using var handler = new PipelineHandler();
         using var worker = new Worker(NullLogger<Worker>.Instance, handler, new ConfigurationBuilder().Build());
@@ -59,10 +71,17 @@ public sealed class CodeCompletionHotPathTests
         await worker.ProcessJobAsync(job, CancellationToken.None);
         var liveProgressPath = $"/api/internal/solutions/submissions/{job.SubmissionId:D}/live-progress";
         var completionPath = $"/api/internal/execution/jobs/{job.Id}/complete";
-        Assert.Equal(new[] { "/analyze", liveProgressPath, "/run-tests" }, handler.Calls.Take(3).ToArray());
-        Assert.Equal(2, handler.Calls.Count(path => path == liveProgressPath));
+        Assert.Equal(new[] { liveProgressPath, "/analyze", "/run-tests" }, handler.Calls.Take(3).ToArray());
+        Assert.Equal(6, handler.Calls.Count(path => path == liveProgressPath));
         Assert.Contains(completionPath, handler.Calls);
-        Assert.Equal(5, handler.Calls.Count);
+        Assert.Equal(9, handler.Calls.Count);
+        Assert.Equal(new[] { "analyzing", "compiling", "testing", "tests", "tests", "finished" },
+            handler.LiveProgress.Select(x => x.GetProperty("kind").GetString()).ToArray());
+        Assert.Equal(new[] { 1, 2 }, handler.LiveProgress
+            .Where(x => x.GetProperty("kind").GetString() == "tests")
+            .Select(x => x.GetProperty("testIndex").GetInt32()).ToArray());
+        Assert.All(handler.LiveProgress.Where(x => x.GetProperty("kind").GetString() == "tests"),
+            x => Assert.True(x.GetProperty("passed").GetBoolean()));
         Assert.Equal("print(2)", handler.RunnerRequest.GetProperty("code").GetString());
         Assert.Equal(2, handler.RunnerRequest.GetProperty("tests").GetArrayLength());
         Assert.Equal("test-attestation", handler.RunnerRequest.GetProperty("attestation").GetProperty("signature").GetString());
@@ -80,7 +99,7 @@ public sealed class CodeCompletionHotPathTests
         await worker.ProcessJobAsync(job, CancellationToken.None);
         var liveProgressPath = $"/api/internal/solutions/submissions/{job.SubmissionId:D}/live-progress";
         var completionPath = $"/api/internal/execution/jobs/{job.Id}/complete";
-        Assert.Equal(new[] { "/analyze", liveProgressPath }, handler.Calls.Take(2).ToArray());
+        Assert.Equal(new[] { liveProgressPath, "/analyze" }, handler.Calls.Take(2).ToArray());
         Assert.Equal(2, handler.Calls.Count(path => path == liveProgressPath));
         Assert.Contains(completionPath, handler.Calls);
         Assert.DoesNotContain("/run-tests", handler.Calls);

@@ -58,7 +58,7 @@ internal static partial class SolutionsApiEndpoints
             var code = request.NodeCode?.Trim().ToUpperInvariant();
             if (submissionId == Guid.Empty || code is null || code.Length != 2 || !code.All(char.IsAsciiLetter))
                 return HttpResults.BadRequest(new { code = "INVALID_LIVE_PROGRESS" });
-            if (request.Kind is not ("claimed" or "testing" or "tests" or "finished"))
+            if (request.Kind is not ("claimed" or "analyzing" or "compiling" or "testing" or "tests" or "finished"))
                 return HttpResults.BadRequest(new { code = "INVALID_LIVE_PROGRESS_KIND" });
             if (request.Kind == "finished" && string.IsNullOrWhiteSpace(request.Status))
                 return HttpResults.BadRequest(new { code = "LIVE_VERDICT_REQUIRED" });
@@ -67,6 +67,10 @@ internal static partial class SolutionsApiEndpoints
                 return HttpResults.BadRequest(new { code = "INVALID_LIVE_VERDICT" });
             if (request.Tests is { Length: > 512 })
                 return HttpResults.BadRequest(new { code = "LIVE_TEST_BATCH_TOO_LARGE" });
+            if (request.Kind == "tests" && request.TestIndex is < 1 or > 512)
+                return HttpResults.BadRequest(new { code = "INVALID_LIVE_TEST_INDEX" });
+            if (request.Kind == "tests" && !request.Passed.HasValue && request.Tests is not { Length: > 0 })
+                return HttpResults.BadRequest(new { code = "LIVE_TEST_RESULT_REQUIRED" });
 
             progress.Publish(submissionId, request with { NodeCode = code });
             logs.CreateLogger("TaskForge.CodeQueue").LogDebug(

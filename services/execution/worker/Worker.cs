@@ -158,6 +158,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             else
             {
                 stage = "analyze";
+                await PublishLiveProgressAsync(job, "analyzing", ct);
                 var analyzerStarted = Stopwatch.GetTimestamp();
                 logger.LogInformation("[TFQUEUE] ANALYZER_START worker={Worker} job={JobId} attempt={Attempt} language={Language}",
                     _workerInstance, job.Id, job.AttemptCount, job.Language);
@@ -166,7 +167,6 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                     _workerInstance, job.Id, job.AttemptCount, Stopwatch.GetElapsedTime(analyzerStarted).TotalMilliseconds,
                     policy.Attestation.HasValue, policy.Block?.Verdict ?? "none");
                 stage = "runner";
-                await PublishLiveProgressAsync(job, "testing", ct);
                 runnerResult = policy.Block
                     ?? (policy.Attestation.HasValue
                         ? await RunTestsAsync(job, tests, policy.Attestation.Value, work.Token)
@@ -429,12 +429,17 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                     job.Id, language, baseUrl, tests.Length, attempt, attempts);
 
                 var runnerStarted = Stopwatch.GetTimestamp();
-                using var runnerRequest = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/run-tests")
+                using var runnerRequest = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/run-tests?stream=1")
                 {
                     Content = JsonContent.Create(payload, options: JsonOptions)
                 };
                 using var response = await client.SendAsync(runnerRequest, HttpCompletionOption.ResponseHeadersRead, ct);
-                var text = await ReadBoundedRunnerResponseAsync(response.Content, ct);
+                var streamingProgress = string.Equals(response.Content.Headers.ContentType?.MediaType,
+                    "application/x-ndjson", StringComparison.OrdinalIgnoreCase);
+                if (!streamingProgress) await PublishLiveProgressAsync(job, "testing", ct);
+                var text = streamingProgress
+                    ? await ReadRunnerResponseWithProgressAsync(job, response.Content, ct)
+                    : await ReadBoundedRunnerResponseAsync(response.Content, ct);
                 logger.LogInformation("[TFQUEUE] RUNNER_HTTP worker={Worker} job={JobId} submission={SubmissionId} attempt={Attempt} runnerAttempt={RunnerAttempt} language={Language} httpStatus={HttpStatus} elapsedMs={ElapsedMs:F1} responseBytes={ResponseBytes}",
                     _workerInstance, job.Id, job.SubmissionId, job.AttemptCount, attempt, language,
                     (int)response.StatusCode, Stopwatch.GetElapsedTime(runnerStarted).TotalMilliseconds, Encoding.UTF8.GetByteCount(text));
@@ -504,7 +509,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             {
                 throw;
             }
-            catch (InvalidDataException ex)
+            catch (InvalidDataException)
             {
                 logger.LogError("[TFJUDGE OVERSIZED RESPONSE] job={JobId} language={Language} limit_bytes={LimitBytes}; no retry because the response violates the runner contract.",
                     job.Id, language, MaxRunnerResponseBytes);
@@ -533,6 +538,48 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
     }
 
     internal const int MaxRunnerResponseBytes = 2 * 1024 * 1024;
+
+    private async Task<string> ReadRunnerResponseWithProgressAsync(ExecutionJobDto job, HttpContent content, CancellationToken ct)
+    {
+        await using var source = await content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(source, Encoding.UTF8, detectEncodingFromByteOrderMarks: false,
+            bufferSize: 32 * 1024, leaveOpen: true);
+        var totalBytes = 0;
+        string? finalResponse = null;
+        while (await reader.ReadLineAsync(ct) is { } line)
+        {
+            totalBytes += Encoding.UTF8.GetByteCount(line) + 1;
+            if (totalBytes > MaxRunnerResponseBytes)
+                throw new InvalidDataException("Runner response exceeds configured size limit.");
+            if (string.IsNullOrWhiteSpace(line)) continue;
+
+            using var document = JsonDocument.Parse(line);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) continue;
+            var kind = root.TryGetProperty("kind", out var kindValue) ? kindValue.GetString() : null;
+            if (string.Equals(kind, "stage", StringComparison.Ordinal)
+                && root.TryGetProperty("stage", out var stageValue)
+                && stageValue.GetString() is "compiling" or "testing")
+            {
+                await PublishLiveProgressAsync(job, stageValue.GetString()!, ct);
+                continue;
+            }
+            if (string.Equals(kind, "test", StringComparison.Ordinal)
+                && root.TryGetProperty("testIndex", out var indexValue)
+                && indexValue.TryGetInt32(out var testIndex)
+                && testIndex is >= 1 and <= 512
+                && root.TryGetProperty("passed", out var passedValue)
+                && (passedValue.ValueKind is JsonValueKind.True or JsonValueKind.False))
+            {
+                await PublishLiveProgressAsync(job, "tests", ct, testIndex: testIndex,
+                    passed: passedValue.GetBoolean());
+                continue;
+            }
+            if (root.TryGetProperty("results", out _) || root.TryGetProperty("cases", out _))
+                finalResponse = line;
+        }
+        return finalResponse ?? "{}";
+    }
 
     internal static async Task<string> ReadBoundedRunnerResponseAsync(HttpContent content, CancellationToken ct)
     {
@@ -637,14 +684,16 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
     }
 
     private async Task PublishLiveProgressAsync(ExecutionJobDto job, string kind, CancellationToken ct,
-        bool[]? tests = null, string? status = null, int? score = null, bool? passedAllTests = null)
+        bool[]? tests = null, string? status = null, int? score = null, bool? passedAllTests = null,
+        int? testIndex = null, bool? passed = null)
     {
         var client = httpClientFactory.CreateClient();
-        client.Timeout = TimeSpan.FromSeconds(2);
+        client.Timeout = kind == "tests" ? TimeSpan.FromMilliseconds(250) : TimeSpan.FromSeconds(2);
         using var request = new HttpRequestMessage(HttpMethod.Post,
             $"{ServiceUrl("SolutionsApi", "http://solutions-api:8080")}/api/internal/solutions/submissions/{job.SubmissionId:D}/live-progress")
         {
-            Content = JsonContent.Create(new LiveProgressRequest(kind, ShortNodeCode(), tests, status, score, passedAllTests), options: JsonOptions)
+            Content = JsonContent.Create(new LiveProgressRequest(kind, ShortNodeCode(), tests, status, score,
+                passedAllTests, testIndex, passed), options: JsonOptions)
         };
         AddInternalKey(request);
         AddWorkerHeaders(request, job);
@@ -689,7 +738,7 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
     }
 
     private sealed record LiveProgressRequest(string Kind, string NodeCode, bool[]? Tests,
-        string? Status, int? Score, bool? PassedAllTests);
+        string? Status, int? Score, bool? PassedAllTests, int? TestIndex, bool? Passed);
 
     private string ServiceUrl(string name, string fallback)
         => (configuration[$"Services:{name}"] ?? configuration[$"ServiceUrls:{name}"] ?? fallback).TrimEnd('/');

@@ -1036,6 +1036,30 @@ func programTermination(res commandResult, cpuSeconds int, batchExpired bool) (s
 	}
 }
 
+func beginRunnerProgress(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+}
+
+func writeRunnerProgress(w http.ResponseWriter, value any) {
+	_ = json.NewEncoder(w).Encode(value)
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func writeRunnerTestProgress(w http.ResponseWriter, testIndex int, passed bool) {
+	writeRunnerProgress(w, map[string]any{"kind": "test", "testIndex": testIndex, "passed": passed})
+}
+
+func writeRunnerTestBatchResponse(w http.ResponseWriter, streaming bool, results []testResult) {
+	if streaming {
+		writeRunnerProgress(w, map[string]any{"results": results})
+		return
+	}
+	sendJSON(w, http.StatusOK, map[string]any{"results": results})
+}
+
 func sendJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -1211,6 +1235,7 @@ func main() {
 			sendJSON(w, http.StatusForbidden, map[string]any{"status": "policy_error", "message": "Решение не прошло обязательную проверку безопасности."})
 			return
 		}
+		streamProgress := r.URL.Query().Get("stream") == "1"
 		withJobSlot(w, r, func() {
 			executionKind := kind
 			if kind == "pascal" {
@@ -1218,6 +1243,10 @@ func main() {
 			}
 			timeMs := boundedIntValue(req.TimeLimitMs, defaultTimeMs(kind), minTimeLimitMs, maxTimeLimitMs)
 			memMb := boundedIntValue(req.MemoryLimitMb, defaultMemoryMb(kind), minMemoryLimitMb, maxMemoryLimitMb)
+			if streamProgress {
+				beginRunnerProgress(w)
+				writeRunnerProgress(w, map[string]any{"kind": "stage", "stage": "compiling"})
+			}
 			log.Printf("[TFJUDGE BATCH START] runner=%s tests=%d time_limit_ms=%d memory_limit_mb=%d", kind, len(req.Tests), timeMs, memMb)
 			batchStarted := time.Now()
 			dir, err := os.MkdirTemp("", "taskforge-"+kind+"-tests-")
@@ -1238,8 +1267,14 @@ func main() {
 					hidden = req.Tests[0].IsHidden
 				}
 				results = append(results, scrubHiddenResult(testResult{Input: previewCaseTextWithLimit(given, previewLimit), ExpectedOutput: previewCaseTextWithLimit(expected, previewLimit), ActualOutput: previewCaseTextWithLimit(compileErr.Stdout, previewLimit), Passed: false, Status: compileErr.Status, ExitCode: compileErr.ExitCode, Stderr: previewCaseTextWithLimit(compileErr.Stderr, previewLimit), CompileStderr: previewCompilerDiagnostic(compileErr.CompileStderr, previewLimit), Hidden: hidden}))
-				sendJSON(w, http.StatusOK, map[string]any{"results": results})
+				if streamProgress {
+					writeRunnerTestProgress(w, 1, false)
+				}
+				writeRunnerTestBatchResponse(w, streamProgress, results)
 				return
+			}
+			if streamProgress {
+				writeRunnerProgress(w, map[string]any{"kind": "stage", "stage": "testing"})
 			}
 			batchContext, cancelBatch := context.WithTimeout(r.Context(), maxBatchDuration)
 			defer cancelBatch()
@@ -1248,19 +1283,25 @@ func main() {
 				expected := strValue(t.ExpectedOutput)
 				if batchContext.Err() != nil {
 					results = append(results, scrubHiddenResult(testResult{Input: previewCaseTextWithLimit(given, previewLimit), ExpectedOutput: previewCaseTextWithLimit(expected, previewLimit), ActualOutput: "", Passed: false, Status: "batch_time_limit", ExitCode: 124, Stderr: "Batch time limit exceeded", CompileStderr: nil, Hidden: t.IsHidden}))
+					if streamProgress {
+						writeRunnerTestProgress(w, testIndex+1, false)
+					}
 					break
 				}
 				caseStarted := time.Now()
 				run := executeProgramContext(batchContext, executionKind, program, given, timeMs)
 				passed := run.Status == "ok" && run.ExitCode == 0 && normalizeOutputForComparison(run.Stdout) == normalizeOutputForComparison(expected)
 				results = append(results, scrubHiddenResult(testResult{Input: previewCaseTextWithLimit(given, previewLimit), ExpectedOutput: previewCaseTextWithLimit(expected, previewLimit), ActualOutput: previewCaseTextWithLimit(run.Stdout, previewLimit), Passed: passed, Status: run.Status, ExitCode: run.ExitCode, Stderr: previewCaseTextWithLimit(run.Stderr, previewLimit), CompileStderr: run.CompileStderr, Hidden: t.IsHidden}))
+				if streamProgress {
+					writeRunnerTestProgress(w, testIndex+1, passed)
+				}
 				log.Printf("[TFJUDGE CASE END] runner=%s test_index=%d status=%s exit_code=%d duration_ms=%d stdout_bytes=%d stderr_bytes=%d passed=%t", kind, testIndex, run.Status, run.ExitCode, time.Since(caseStarted).Milliseconds(), len(run.Stdout), len(run.Stderr), passed)
 				if batchContext.Err() != nil {
 					break
 				}
 			}
 			log.Printf("[TFJUDGE BATCH END] runner=%s completed_tests=%d requested_tests=%d duration_ms=%d cancelled=%t", kind, len(results), len(req.Tests), time.Since(batchStarted).Milliseconds(), batchContext.Err() != nil)
-			sendJSON(w, http.StatusOK, map[string]any{"results": results})
+			writeRunnerTestBatchResponse(w, streamProgress, results)
 		})
 	}
 	mux.HandleFunc("/run/tests", testHandler)

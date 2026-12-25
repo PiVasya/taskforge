@@ -803,12 +803,15 @@ function AssignmentSolveScreen() {
 
           <div id="solution-tests-result" className="space-y-3 scroll-mt-24">
             <div className="font-semibold">Результаты тестов</div>
-            {liveEvents.filter(event => ['received', 'claimed', 'testing', 'finished'].includes(event.kind)).map(event => (
+            {liveEvents.filter(event => ['received', 'claimed', 'analyzing', 'compiling', 'testing', 'test', 'finished'].includes(event.kind)).map(event => (
               <div key={`${event.sequence}-${event.kind}`} className="text-xs text-neutral-500">
                 {event.kind === 'received' ? 'Решение принято сервером'
-                  : event.kind === 'claimed' ? (event.nodeCode ? `Раннер ${event.nodeCode} принял работу` : 'Исполнитель принял работу')
-                    : event.kind === 'testing' ? (event.nodeCode ? `Раннер ${event.nodeCode} начал проверку` : 'Началась проверка тестов')
-                      : event.nodeCode ? `Раннер ${event.nodeCode} передал вердикт` : 'Вердикт готов'}
+                  : event.kind === 'claimed' ? (event.nodeCode ? `Раннер ${event.nodeCode} забрал работу` : 'Исполнитель забрал работу')
+                    : event.kind === 'analyzing' ? 'Проверка безопасности решения'
+                      : event.kind === 'compiling' ? (event.nodeCode ? `Раннер ${event.nodeCode} компилирует решение` : 'Компиляция решения')
+                        : event.kind === 'testing' ? (event.nodeCode ? `Раннер ${event.nodeCode} запустил тесты` : 'Запущены тесты')
+                          : event.kind === 'test' ? `Тест #${event.testIndex}: ${event.passed ? 'пройден' : 'не пройден'}`
+                            : event.nodeCode ? `Раннер ${event.nodeCode} передал вердикт` : 'Вердикт готов'}
               </div>
             ))}
             {cases.length > 0 ? cases.map((c, i) => {

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Runner.Models;
 using Runner.Services;
@@ -11,6 +12,7 @@ public sealed class RunController : ControllerBase
 {
     private static readonly TimeSpan CompilationTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan MaxBatchDuration = TimeSpan.FromSeconds(40);
+    private static readonly JsonSerializerOptions ProgressJsonOptions = new(JsonSerializerDefaults.Web);
 
     private readonly IRoslynCompilationService _compiler;
     private readonly IExecutionService _execution;
@@ -167,10 +169,18 @@ public sealed class RunController : ControllerBase
         }
 
         var entered = false;
+        var streamProgress = string.Equals(Request.Query["stream"], "1", StringComparison.Ordinal);
         try
         {
             await _jobGate.EnterAsync(HttpContext.RequestAborted);
             entered = true;
+
+            if (streamProgress)
+            {
+                Response.ContentType = "application/x-ndjson; charset=utf-8";
+                Response.Headers["Cache-Control"] = "no-store";
+                await WriteRunnerProgressAsync(new { kind = "stage", stage = "compiling" }, HttpContext.RequestAborted);
+            }
 
             var tests = request.Tests ?? [];
             var previewLimit = RunnerLimits.BatchTestResultPreviewChars(tests.Count);
@@ -185,7 +195,7 @@ public sealed class RunController : ControllerBase
                 catch (OperationCanceledException) when (!HttpContext.RequestAborted.IsCancellationRequested)
                 {
                     var first = tests.FirstOrDefault();
-                    return Ok(new TestResultsResponse
+                    var timedOut = new TestResultsResponse
                     {
                         Results =
                         [
@@ -202,7 +212,14 @@ public sealed class RunController : ControllerBase
                                 Hidden = first?.IsHidden ?? false
                             }
                         ]
-                    });
+                    };
+                    if (streamProgress)
+                    {
+                        await WriteRunnerProgressAsync(new { kind = "test", testIndex = 1, passed = false }, HttpContext.RequestAborted);
+                        await WriteRunnerProgressAsync(new { results = timedOut.Results }, HttpContext.RequestAborted);
+                        return new EmptyResult();
+                    }
+                    return Ok(timedOut);
                 }
             }
 
@@ -211,7 +228,7 @@ public sealed class RunController : ControllerBase
                 var first = tests.FirstOrDefault();
                 var policyFailure = compileResult.FailureKind == CompilationFailureKind.PolicyError;
                 var infrastructureFailure = compileResult.FailureKind == CompilationFailureKind.InfrastructureError;
-                return Ok(new TestResultsResponse
+                var failed = new TestResultsResponse
                 {
                     Results =
                     [
@@ -230,8 +247,18 @@ public sealed class RunController : ControllerBase
                             Hidden = first?.IsHidden ?? false
                         }
                     ]
-                });
+                };
+                if (streamProgress)
+                {
+                    await WriteRunnerProgressAsync(new { kind = "test", testIndex = 1, passed = false }, HttpContext.RequestAborted);
+                    await WriteRunnerProgressAsync(new { results = failed.Results }, HttpContext.RequestAborted);
+                    return new EmptyResult();
+                }
+                return Ok(failed);
             }
+
+            if (streamProgress)
+                await WriteRunnerProgressAsync(new { kind = "stage", stage = "testing" }, HttpContext.RequestAborted);
 
             var results = new List<TestResult>(tests.Count);
             var timeLimitMs = RunnerLimits.TimeLimitMs(request.TimeLimitMs);
@@ -246,6 +273,8 @@ public sealed class RunController : ControllerBase
                 if (batchCts.IsCancellationRequested)
                 {
                     results.Add(BatchTimeoutResult(test, previewLimit));
+                    if (streamProgress)
+                        await WriteRunnerProgressAsync(new { kind = "test", testIndex = results.Count, passed = false }, HttpContext.RequestAborted);
                     break;
                 }
 
@@ -264,6 +293,8 @@ public sealed class RunController : ControllerBase
                 catch (OperationCanceledException) when (!HttpContext.RequestAborted.IsCancellationRequested)
                 {
                     results.Add(BatchTimeoutResult(test, previewLimit));
+                    if (streamProgress)
+                        await WriteRunnerProgressAsync(new { kind = "test", testIndex = results.Count, passed = false }, HttpContext.RequestAborted);
                     break;
                 }
 
@@ -291,6 +322,8 @@ public sealed class RunController : ControllerBase
                     CompileStderr = null,
                     Hidden = test.IsHidden
                 });
+                if (streamProgress)
+                    await WriteRunnerProgressAsync(new { kind = "test", testIndex = results.Count, passed }, HttpContext.RequestAborted);
 
                 if (string.Equals(status, "policy_error", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(status, "judge_unavailable", StringComparison.OrdinalIgnoreCase)
@@ -300,7 +333,13 @@ public sealed class RunController : ControllerBase
                 }
             }
 
-            return Ok(new TestResultsResponse { Results = results });
+            var response = new TestResultsResponse { Results = results };
+            if (streamProgress)
+            {
+                await WriteRunnerProgressAsync(new { results = response.Results }, HttpContext.RequestAborted);
+                return new EmptyResult();
+            }
+            return Ok(response);
         }
         finally
         {
@@ -371,5 +410,11 @@ public sealed class RunController : ControllerBase
         text = System.Text.RegularExpressions.Regex.Replace(text, @"/tmp/go-build[^\s:]+", "[временный файл]");
         text = System.Text.RegularExpressions.Regex.Replace(text, @"/app/[^\s:]+", "[внутренний файл]");
         return text.Length <= 64 * 1024 ? text : text[..(64 * 1024)];
+    }
+
+    private async Task WriteRunnerProgressAsync(object value, CancellationToken ct)
+    {
+        await Response.WriteAsync(JsonSerializer.Serialize(value, ProgressJsonOptions) + "\n", ct);
+        await Response.Body.FlushAsync(ct);
     }
 }
