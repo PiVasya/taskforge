@@ -108,6 +108,31 @@ html.dark .tf-cluster {
 .tf-cluster .react-flow__node { border-radius: 13px; outline-offset: 4px; }
 .tf-cluster .react-flow__node:focus-visible { outline: 2px solid var(--cl-accent); }
 .tf-cluster .react-flow__handle { opacity: 0; width: 6px; height: 6px; pointer-events: none; }
+.tf-cluster-db-flow-legend { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tf-cluster-db-flow-canvas { position: relative; height: clamp(410px, 54vh, 590px); min-height: 410px; background: var(--cl-alt); }
+.tf-cluster-db-flow-empty { padding: 18px; }
+.tf-cluster-db-flow-warning { padding: 10px 18px; border-bottom: 1px solid var(--cl-line); background: var(--cl-warn-soft); color: var(--cl-warn); font-size: 11px; }
+.tf-cluster-db-flow-caption { padding: 10px 18px; border-top: 1px solid var(--cl-line); color: var(--cl-muted); font-size: 11px; }
+.tf-cluster .tf-cluster-db-edge.is-animated { stroke-dasharray: 6 6; animation: tf-cluster-db-dash .7s linear infinite; }
+.tf-cluster-db-edge-label { position: absolute; z-index: 4; pointer-events: none; padding: 3px 6px; border: 1px solid var(--cl-line); border-radius: 5px; background: var(--cl-surface); color: var(--cl-text); font-size: 9px; font-weight: 600; white-space: nowrap; box-shadow: 0 2px 6px #00000012; }
+@keyframes tf-cluster-db-dash { to { stroke-dashoffset: -12; } }
+.tf-cluster-db-node { width: 250px; min-height: 150px; padding: 13px; display: flex; flex-direction: column; gap: 8px; border: 1px solid var(--cl-line); border-radius: 12px; background: var(--cl-surface); color: var(--cl-text); box-shadow: 0 5px 16px #00000012; }
+.tf-cluster-db-node.is-good { border-color: color-mix(in srgb, var(--cl-good) 60%, var(--cl-line)); }
+.tf-cluster-db-node.is-bad { border-color: var(--cl-bad); }
+.tf-cluster-db-node-head { display: flex; align-items: center; min-width: 0; gap: 8px; }
+.tf-cluster-db-node-icon { width: 31px; height: 31px; display: grid; place-items: center; flex-shrink: 0; border-radius: 8px; background: var(--cl-accent-soft); color: var(--cl-accent); }
+.tf-cluster-db-node-head > span:nth-child(2) { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.tf-cluster-db-node-head strong { overflow: hidden; color: var(--cl-text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.tf-cluster-db-node-head small, .tf-cluster-db-node-meta, .tf-cluster-db-node-time { color: var(--cl-muted); font-size: 10px; }
+.tf-cluster-db-node-head .tf-cluster-tag { margin-left: auto; flex-shrink: 0; }
+.tf-cluster-db-node-meta { min-height: 34px; display: flex; flex-direction: column; justify-content: center; gap: 3px; border-top: 1px solid var(--cl-line); border-bottom: 1px solid var(--cl-line); overflow: hidden; }
+.tf-cluster-db-node-foot { display: flex; justify-content: space-between; align-items: center; color: var(--cl-muted); font-size: 10px; }
+.tf-cluster-db-node-foot strong { color: var(--cl-text); font-size: 12px; }
+.tf-cluster-db-node-time { margin-top: auto; }
+.tf-cluster-db-node-error { overflow: hidden; color: var(--cl-bad); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.tf-cluster .react-flow__controls { overflow: hidden; border: 1px solid var(--cl-line); border-radius: 8px; background: var(--cl-surface); box-shadow: 0 3px 12px #0000000a; }
+.tf-cluster .react-flow__controls-button { width: 30px; height: 30px; border-bottom-color: var(--cl-line); background: var(--cl-surface); fill: var(--cl-text); }
+.tf-cluster .react-flow__controls-button:hover { background: var(--cl-elevated); }
 .tf-cluster-node { width: 266px; height: 262px; background: var(--cl-surface); color: var(--cl-text); border: 1px solid var(--cl-line); border-radius: 13px; padding: 15px; box-shadow: 0 6px 18px #0000000c; }
 .tf-cluster-node.is-selected { border: 2px solid var(--cl-accent); padding: 14px; box-shadow: 0 0 0 4px var(--cl-accent-soft), 0 8px 20px #00000010; }
 .tf-cluster-node.is-bad:not(.is-selected) { border-color: var(--cl-bad); }

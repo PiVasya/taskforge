@@ -7,6 +7,7 @@ import { Empty, Tag } from './ClusterShared';
 import ClusterResourceCharts from './ClusterResourceCharts';
 import KubernetesNodeDetails from './KubernetesNodeDetails';
 import ClusterTopologyPanel from './ClusterTopologyPanel';
+import DatabaseReplicationFlow from './DatabaseReplicationFlow';
 import { bytes, cpuStealPercent, dateTime, nodeShortCode } from './clusterModel';
 
 const hasNumber = value => value !== null && value !== undefined && Number.isFinite(Number(value));
@@ -23,20 +24,14 @@ function Overview({ icon: Icon, label, value, hint, good }) {
   </div>;
 }
 
-function PodState({ pod }) {
-  const good = pod.phase === 'Succeeded' || (pod.ready && !pod.deletionTimestamp);
-  return <Tag dot tone={good ? 'good' : pod.phase === 'Failed' ? 'bad' : 'warn'}>{pod.deletionTimestamp ? 'Terminating' : pod.phase === 'Running' && !pod.ready ? 'Not ready' : pod.phase}</Tag>;
-}
-
 // A real Kubernetes snapshot, not an imitation of the retired HA/Patroni panel.
 // A completed migration Job is not a broken Pod; scaled-down deployments are
 // shown explicitly even when no Pod exists for them.
 export default function KubernetesClusterPanel({ data, loading, updating = false, rolloutProgress, rolloutNotice, error, auto, canUpdate = false, onAuto, onRefresh, onUpdate }) {
   const notify = useNotify();
-  const [scope, setScope] = useState('all');
-  const [issuesOnly, setIssuesOnly] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
   const [selectedAgentNode, setSelectedAgentNode] = useState(null);
+  const [topologyState, setTopologyState] = useState(null);
   const [exporting, setExporting] = useState(false);
   const [downloaded, setDownloaded] = useState(0);
   const exportRequest = useRef(null);
@@ -46,9 +41,6 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const pods = data?.pods || [];
   const workloads = data?.workloads || [];
   const events = data?.events || [];
-  const namespaces = [...new Set([data?.appNamespace, data?.databaseNamespace,
-    ...pods.map(p => p.namespace), ...workloads.map(w => w.namespace)].filter(Boolean))].sort();
-  const databaseNamespace = data?.databaseNamespace;
   const selectedNode = nodes.find(node => node.id === selectedNodeId) || null;
   useEffect(() => setSelectedAgentNode(null), [selectedNodeId]);
   const readyNodes = nodes.filter(n => n.ready).length;
@@ -59,8 +51,6 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const dbReady = data?.databaseClusters?.length > 0 && data.databaseClusters.every(c => c.ready);
   const healthy = !!data && !error && nodes.length > 0 && readyNodes === nodes.length && nodes.every(n => !n.warnings?.length)
     && readyPods === activePods.length && workloadProblems.length === 0 && dbReady;
-  const visiblePods = pods.filter(p => (scope === 'all' || p.namespace === scope) && (!issuesOnly || (!p.ready && p.phase !== 'Succeeded') || p.deletionTimestamp));
-  const visibleWorkloads = workloads.filter(w => (scope === 'all' || w.namespace === scope) && (!issuesOnly || workloadProblems.includes(w)));
   useEffect(() => {
     if (selectedNodeId && detailsRef.current) detailsRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [selectedNodeId]);
@@ -138,22 +128,8 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
         </div>
       </section>
       {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} topologyNode={selectedAgentNode} pods={pods} onClose={() => setSelectedNodeId(null)} /></div>}
-      <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} />
-      <section className="tf-cluster-panel">
-        <div className="tf-cluster-panel-head"><h2>Микросервисы и базы данных</h2><div className="flex flex-wrap gap-3 items-center">
-          <select className="tf-cluster-button" aria-label="Namespace" value={scope} onChange={e => setScope(e.target.value)}><option value="all">Все namespaces</option>{namespaces.map(ns => <option key={ns} value={ns}>{ns === data?.appNamespace ? 'TaskForge' : ns === databaseNamespace ? 'pgEdge / PostgreSQL' : ns}</option>)}</select>
-          <label className="flex items-center gap-2"><input type="checkbox" checked={issuesOnly} onChange={e => setIssuesOnly(e.target.checked)} /> Только проблемы</label>
-        </div></div>
-        <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Workload</th><th>Тип</th><th>Ready / желаемое</th><th>Состояние</th></tr></thead><tbody>
-          {visibleWorkloads.map(w => <tr key={`${w.namespace}/${w.kind}/${w.name}`}><th>{w.name}<small>{w.namespace}</small></th><td>{w.kind}</td><td>{w.ready} / {w.desired}</td><td><Tag tone={w.desired > 0 && w.ready >= w.desired && w.available >= w.desired ? 'good' : 'warn'}>{w.desired === 0 ? 'Остановлен' : w.ready >= w.desired && w.available >= w.desired ? 'Готов' : 'Не готов'}</Tag></td></tr>)}
-        </tbody></table>{!visibleWorkloads.length && <Empty>Нет подходящих workload.</Empty>}</div>
-      </section>
-      <section className="tf-cluster-panel">
-        <div className="tf-cluster-panel-head"><h2>Pod и контейнеры</h2><Tag>{visiblePods.length} / {pods.length}</Tag></div>
-        <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Pod</th><th>Узел</th><th>Состояние</th><th>Контейнеры</th><th>Рестарты</th></tr></thead><tbody>
-          {visiblePods.map(p => <tr key={`${p.namespace}/${p.name}`}><th>{p.name}<small>{p.namespace}</small></th><td>{p.nodeName || '—'}</td><td><PodState pod={p} /></td><td>{p.containers.map(c => <div key={c.name} className="mb-1"><Tag tone={c.ready || (c.state === 'terminated' && c.reason === 'Completed') ? 'good' : 'muted'}>{c.init ? 'init · ' : ''}{c.name} · {c.reason || c.state}</Tag><small>{c.image}</small></div>)}</td><td>{p.containers.reduce((n, c) => n + c.restarts, 0)}</td></tr>)}
-        </tbody></table>{!visiblePods.length && <Empty>Нет подходящих Pod.</Empty>}</div>
-      </section>
+      <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} onTopologySnapshot={setTopologyState} />
+      <DatabaseReplicationFlow topology={topologyState} />
       <section className="tf-cluster-panel">
         <div className="tf-cluster-panel-head"><h2>Последние события Kubernetes</h2><Tag>{events.length}</Tag></div>
         <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Время</th><th>Объект</th><th>Причина</th><th>Сообщение</th></tr></thead><tbody>

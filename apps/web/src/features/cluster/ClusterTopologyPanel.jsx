@@ -5,6 +5,7 @@ import { Empty, Metric, ResourceBar, Row, Tag } from './ClusterShared';
 import { bytes, dateTime, duration, nodeShortCode } from './clusterModel';
 
 const path = '/api/admin/cluster/topology';
+const emptyNodes = [];
 const emptyNode = { id: '', fullApi: true, compute: true, database: true, enabled: true, draining: false, priority: 100, originIp: '', rotateToken: false };
 const errorText = value => value ? <pre role="alert" className="tf-cluster-callout is-warn tf-cluster-error-text">{value}</pre> : null;
 const describeError = e => {
@@ -105,7 +106,7 @@ function NodeCard(props) {
   </article>;
 }
 
-export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, onSelectedNodeReport }) {
+export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, onSelectedNodeReport, onTopologySnapshot }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [form, setForm] = useState(null);
@@ -146,9 +147,13 @@ export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, o
     } catch (e) { const message = describeError(e); await load(); setError(message); }
     finally { setBusy(false); }
   };
-  const nodes = data?.nodes || [];
+  const nodes = data?.nodes || emptyNodes;
   const selectedNode = nodes.find(node => node.id === selectedNodeId) || null;
   useEffect(() => { onSelectedNodeReport?.(selectedNode); }, [selectedNode, onSelectedNodeReport]);
+  useEffect(() => {
+    if (data) onTopologySnapshot?.({ nodes, error });
+    else if (error) onTopologySnapshot?.({ nodes: emptyNodes, error });
+  }, [data, error, nodes, onTopologySnapshot]);
   if (!data && !error) return null;
   return <>
     <section className="tf-cluster-panel">
