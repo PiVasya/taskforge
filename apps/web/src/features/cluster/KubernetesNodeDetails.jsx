@@ -84,7 +84,7 @@ export default function KubernetesNodeDetails({ node, topologyNode, pods, onClos
         const podStatus = pod.deletionTimestamp ? 'Удаляется' : pod.phase === 'Running' && !pod.ready ? 'Pod не готов' : pod.ready ? 'Готов' : pod.phase;
         const containerStatus = state === 'running' && container.ready ? 'Работает' : stateLabels[state] || state;
         const completedSuccessfully = state === 'terminated' && container.reason === 'Completed';
-        const tone = pod.phase === 'Failed' || state === 'waiting' ? 'bad' : completedSuccessfully || pod.ready && state === 'running' && container.ready ? 'good' : 'warn';
+        const tone = pod.phase === 'Failed' || state === 'waiting' ? 'bad' : (completedSuccessfully || (pod.ready && state === 'running' && container.ready)) ? 'good' : 'warn';
         return <article className="tf-cluster-container-row" key={`${pod.namespace}/${pod.name}/${container.name}`}>
           <span className="tf-cluster-pod-identity"><strong title={pod.name}>{pod.name}</strong><small>{pod.namespace}</small></span>
           <span className="tf-cluster-container-identity"><strong>{container.init ? 'init · ' : container.ephemeral ? 'debug · ' : ''}{container.name}</strong><small title={container.image}>{container.image}</small></span>
