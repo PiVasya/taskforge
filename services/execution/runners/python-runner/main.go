@@ -746,12 +746,12 @@ func writeRunnerTestProgress(w http.ResponseWriter, testIndex int, passed bool) 
 	writeRunnerProgress(w, map[string]any{"kind": "test", "testIndex": testIndex, "passed": passed})
 }
 
-func writeRunnerTestBatchResponse(w http.ResponseWriter, streaming bool, results []testResult) {
+func writeRunnerTestBatchResponse(w http.ResponseWriter, streaming bool, results []testResult, stoppedAfterFirstFailure bool) {
 	if streaming {
-		writeRunnerProgress(w, map[string]any{"results": results})
+		writeRunnerProgress(w, map[string]any{"results": results, "stoppedAfterFirstFailure": stoppedAfterFirstFailure})
 		return
 	}
-	sendJSON(w, http.StatusOK, map[string]any{"results": results})
+	sendJSON(w, http.StatusOK, map[string]any{"results": results, "stoppedAfterFirstFailure": stoppedAfterFirstFailure})
 }
 
 func sendJSON(w http.ResponseWriter, status int, v any) {
@@ -956,7 +956,7 @@ func main() {
 				if streamProgress {
 					writeRunnerTestProgress(w, 1, false)
 				}
-				writeRunnerTestBatchResponse(w, streamProgress, results)
+				writeRunnerTestBatchResponse(w, streamProgress, results, false)
 				return
 			}
 			if streamProgress {
@@ -964,6 +964,7 @@ func main() {
 			}
 			batchContext, cancelBatch := context.WithTimeout(r.Context(), maxBatchDuration)
 			defer cancelBatch()
+			stoppedAfterFirstFailure := false
 			for testIndex, t := range req.Tests {
 				given := strValue(t.Input)
 				expected := strValue(t.ExpectedOutput)
@@ -982,12 +983,16 @@ func main() {
 					writeRunnerTestProgress(w, testIndex+1, passed)
 				}
 				log.Printf("[TFJUDGE CASE END] runner=%s test_index=%d status=%s exit_code=%d duration_ms=%d stdout_bytes=%d stderr_bytes=%d passed=%t", kind, testIndex, run.Status, run.ExitCode, time.Since(caseStarted).Milliseconds(), len(run.Stdout), len(run.Stderr), passed)
+				if !passed {
+					stoppedAfterFirstFailure = testIndex < len(req.Tests)-1
+					break
+				}
 				if batchContext.Err() != nil {
 					break
 				}
 			}
 			log.Printf("[TFJUDGE BATCH END] runner=%s completed_tests=%d requested_tests=%d duration_ms=%d cancelled=%t", kind, len(results), len(req.Tests), time.Since(batchStarted).Milliseconds(), batchContext.Err() != nil)
-			writeRunnerTestBatchResponse(w, streamProgress, results)
+			writeRunnerTestBatchResponse(w, streamProgress, results, stoppedAfterFirstFailure)
 		})
 	}
 	mux.HandleFunc("/run/tests", testHandler)

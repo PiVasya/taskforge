@@ -303,6 +303,7 @@ internal static class SolutionsApiMappingService
             kind = x.SqlSpecVersionId.HasValue ? "sql" : "code",
             x.Code,
             submittedCode = x.Code,
+            hiddenTestFailed = HasHiddenTestFailure(x.ResultJson),
             verdict = accepted ? "Accepted" : x.Status,
             status = accepted ? "Accepted" : x.Status,
             x.Score,

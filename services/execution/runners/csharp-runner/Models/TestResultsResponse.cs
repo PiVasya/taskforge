@@ -2,6 +2,7 @@
 public sealed class TestResultsResponse
 {
     public required IReadOnlyList<TestResult> Results { get; set; }
+    public bool StoppedAfterFirstFailure { get; set; }
 }
 public sealed class TestResult
 {

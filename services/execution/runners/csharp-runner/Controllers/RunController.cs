@@ -261,6 +261,7 @@ public sealed class RunController : ControllerBase
                 await WriteRunnerProgressAsync(new { kind = "stage", stage = "testing" }, HttpContext.RequestAborted);
 
             var results = new List<TestResult>(tests.Count);
+            var stoppedAfterFirstFailure = false;
             var timeLimitMs = RunnerLimits.TimeLimitMs(request.TimeLimitMs);
             var memoryLimitMb = RunnerLimits.MemoryLimitMb(request.MemoryLimitMb);
 
@@ -325,6 +326,12 @@ public sealed class RunController : ControllerBase
                 if (streamProgress)
                     await WriteRunnerProgressAsync(new { kind = "test", testIndex = results.Count, passed }, HttpContext.RequestAborted);
 
+                if (!passed)
+                {
+                    stoppedAfterFirstFailure = results.Count < tests.Count;
+                    break;
+                }
+
                 if (string.Equals(status, "policy_error", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(status, "judge_unavailable", StringComparison.OrdinalIgnoreCase)
                     || batchCts.IsCancellationRequested)
@@ -333,10 +340,10 @@ public sealed class RunController : ControllerBase
                 }
             }
 
-            var response = new TestResultsResponse { Results = results };
+            var response = new TestResultsResponse { Results = results, StoppedAfterFirstFailure = stoppedAfterFirstFailure };
             if (streamProgress)
             {
-                await WriteRunnerProgressAsync(new { results = response.Results }, HttpContext.RequestAborted);
+                await WriteRunnerProgressAsync(new { results = response.Results, stoppedAfterFirstFailure = response.StoppedAfterFirstFailure }, HttpContext.RequestAborted);
                 return new EmptyResult();
             }
             return Ok(response);

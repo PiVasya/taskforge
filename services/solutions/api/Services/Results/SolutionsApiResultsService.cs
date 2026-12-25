@@ -282,6 +282,76 @@ internal static class SolutionsApiResultsService
         }
     }
 
+    internal static bool HasHiddenTestFailure(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return ContainsHiddenFailure(document.RootElement);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool ContainsHiddenFailure(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var hidden = TryGetBoolean(element, "hidden") || TryGetBoolean(element, "isHidden");
+            var hasPassed = TryGetBoolean(element, "passed", out var passed);
+            var failed = hasPassed && !passed;
+            if (!failed && hidden && TryGetString(element, "status", out var status))
+                failed = !string.Equals(status, "ok", StringComparison.OrdinalIgnoreCase);
+            if (hidden && failed) return true;
+            foreach (var property in element.EnumerateObject())
+                if (ContainsHiddenFailure(property.Value)) return true;
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in element.EnumerateArray())
+                if (ContainsHiddenFailure(item)) return true;
+        }
+        return false;
+    }
+
+    private static bool TryGetBoolean(JsonElement element, string propertyName)
+        => TryGetBoolean(element, propertyName, out var value) && value;
+
+    private static bool TryGetBoolean(JsonElement element, string propertyName, out bool value)
+    {
+        value = false;
+        if (element.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)
+                && property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                value = property.Value.GetBoolean();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryGetString(JsonElement element, string propertyName, out string value)
+    {
+        value = string.Empty;
+        if (element.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)
+                && property.Value.ValueKind == JsonValueKind.String)
+            {
+                value = property.Value.GetString() ?? string.Empty;
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal static object ToSubmitDto(SolutionSubmission x, bool includeSensitiveResult = false) => ToDto(x, includeSensitiveResult);
 
     internal static object BadgeDto(Badge x) => new { x.Id, x.Name, x.Description, x.ImageUrl, x.CreatedAt };

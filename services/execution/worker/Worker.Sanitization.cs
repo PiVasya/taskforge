@@ -108,8 +108,9 @@ public sealed partial class Worker
             System.Math.Clamp(passed, 0, requested) * 100.0 / requested,
             MidpointRounding.AwayFromZero);
 
-    // A runner that stops after an ordinary wrong answer has not completed
-    // the requested batch. The result must not be published as a final grade.
+    // A legacy runner that stops after an ordinary wrong answer has not
+    // completed the requested batch. New runners may return a validated
+    // stoppedAfterFirstFailure prefix as a final grade.
     // Compilation, policy, time and output limit failures are terminal: the
     // remaining cases are intentionally not executed in those situations.
     internal static bool IsIncompleteRunnerBatch(JsonElement root, JsonElement? results, int requestedTests)
@@ -121,12 +122,34 @@ public sealed partial class Worker
         var cases = results.Value;
         if (cases.GetArrayLength() == requestedTests) return false;
         if (cases.GetArrayLength() > requestedTests) return true;
+        if (IsValidStoppedAfterFirstFailure(root, cases, requestedTests)) return false;
         if (IsTimeLimitRoot(root) || IsCompileErrorRoot(root) || IsPolicyErrorRoot(root)) return false;
         foreach (var item in cases.EnumerateArray())
         {
             if (IsTimeLimitResult(item) || IsCompileErrorResult(item) || IsPolicyErrorResult(item)
                 || IsOutputLimitResult(item)) return false;
         }
+        return true;
+    }
+
+    private static bool IsValidStoppedAfterFirstFailure(JsonElement root, JsonElement cases, int requestedTests)
+    {
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("stoppedAfterFirstFailure", out var stopped)
+            || stopped.ValueKind != JsonValueKind.True)
+            return false;
+
+        var count = cases.GetArrayLength();
+        if (count <= 0 || count >= requestedTests) return false;
+
+        var index = 0;
+        foreach (var item in cases.EnumerateArray())
+        {
+            var isLast = index == count - 1;
+            if (isLast ? IsPassedResult(item) : !IsPassedResult(item)) return false;
+            index++;
+        }
+
         return true;
     }
 
