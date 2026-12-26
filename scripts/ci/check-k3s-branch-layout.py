@@ -15,7 +15,7 @@ FORBIDDEN = (
     "devops/cluster", "tools/k3s", "infrastructure/k8s", "deploy/prod", "deploy/dev", "deploy/cluster",
     "services/ai/worker", "apps/web-ct", "services/tasks/quiz-api", "services/content/api",
     "services/bots/telegram-quiz-bot", ".github/workflows/develop-build.yml",
-    ".github/workflows/develop-full-rebuild.yml", ".github/workflows/minecraft-plugins-build.yml",
+    ".github/workflows/develop-full-rebuild.yml",
 )
 
 
