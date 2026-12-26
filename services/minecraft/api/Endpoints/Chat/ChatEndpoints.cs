@@ -113,7 +113,7 @@ internal static partial class MinecraftApiEndpoints
                     : query.Where(x => x.CreatedAtUtc > cursor);
             }
             var rows = await query.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id).Take(limit).ToListAsync(ct);
-            return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(ToMinecraftChatDto));
+            return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(row => ToMinecraftChatDto(row)));
         });
 
         app.MapHub<MinecraftChatHub>("/hubs/minecraft-chat");
