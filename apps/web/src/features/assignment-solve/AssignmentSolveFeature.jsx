@@ -1,4 +1,3 @@
-import { executionCaseLabel, solutionExecutionFailure } from '../../utils/executionOutcome';
 import { ShortcutAnchor } from '../shortcuts/ShortcutControls';
 import React, { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
@@ -14,8 +13,9 @@ import { runImageCode } from '../../api/imageAssignments';
 import { submitImageSolution } from '../../api/imageSolutions';
 import { recordAssignmentActivityBatch, sendAssignmentActivityBeacon } from '../../api/assignmentActivity';
 import { getApiErrorMessage } from '../../api/http';
-import { Play, CheckCircle2, XCircle } from 'lucide-react';
+import { Play } from 'lucide-react';
 import { useEditorUiSettings } from '../../contexts/UiSettingsContext';
+import SubmissionCheck, { useTestReveal } from './components/SubmissionCheck';
 import SolveDraftEditor from './components/SolveDraftEditor';
 import SolveDraftLanguageSelect from './components/SolveDraftLanguageSelect';
 import { useAssignmentNextNavigation } from './useAssignmentNextNavigation';
@@ -39,13 +39,8 @@ import {
   getSolutionCases,
   isCasePassed,
   getSolutionStatusKey,
-  getSolutionOutput,
-  getResultSummary,
-  parsePolicyText,
-  getSolutionPolicyUi,
 } from './assignmentSolveSupport';
 import {
-  displayText,
   InputTextPreview,
   SolveSkeletonLines,
   SolvePart,
@@ -55,7 +50,6 @@ import {
   AssignmentFirstLoadSkeleton,
 } from './components/AssignmentSolvePresentation';
 import {
-  displayRunnerText,
   isHiddenTestCase,
   buildImageTaskErrorText,
   imageReferenceUrlFromAssignment,
@@ -86,22 +80,6 @@ async function recoverRecentCodeSubmission(assignmentId, language, code, submitS
   return null;
 }
 
-function hasResolvedTestVerdict(testCase) {
-  if (typeof testCase?.passed === 'boolean' || typeof testCase?.Passed === 'boolean') return true;
-  const status = String(testCase?.status ?? testCase?.Status ?? '').trim().toLowerCase();
-  return status !== '' && !['preparing', 'queued', 'running', 'pending', 'checking', 'inprogress', 'in_progress'].includes(status);
-}
-
-const HIDDEN_FAILURE_REVEAL_KEY = 'hidden-test-failure';
-const TARGET_CHECK_PRESENTATION_MS = 2500;
-const SUBMISSION_PROGRESS_STAGES = [
-  { kind: 'received', label: 'Решение принято сервером' },
-  { kind: 'claimed', label: 'Исполнитель забрал работу' },
-  { kind: 'analyzing', label: 'Проверка безопасности решения' },
-  { kind: 'compiling', label: 'Компиляция решения' },
-  { kind: 'testing', label: 'Запущены тесты' },
-];
-
 export default function AssignmentSolvePage() {
   const { assignmentId } = useParams();
   return <AssignmentSolveScreen key={assignmentId} />;
@@ -131,146 +109,8 @@ function AssignmentSolveScreen() {
   const [error, setError] = useState('');
   const [result, setResult] = useState(null);
   const [checkedDraftKey, setCheckedDraftKey] = useState('');
-  const [testVerdictReveal, setTestVerdictReveal] = useState({ key: '', revealed: new Set() });
-  const submissionStartedAtRef = React.useRef(0);
-  const terminalResultReceivedAtRef = React.useRef(0);
-  const hiddenTestFailed = result?.hiddenTestFailed === true || result?.result?.hiddenTestFailed === true;
   const canViewHiddenTests = a?.canEdit === true;
-  const resultRevealKey = result
-    ? [assignmentId, result?.id || result?.Id || result?.solutionId || result?.SolutionId || result?.createdAtUtc || result?.submittedAt || checkedDraftKey || 'current'].join(':')
-    : '';
-  const testVerdictQueueRef = React.useRef({
-    key: '', queued: new Set(), waiting: [], cases: new Map(), revealed: new Set(),
-    stopped: false, stepDelayMs: null, active: false, timerId: null,
-  });
-
-  useEffect(() => {
-    if (!result) {
-      const current = testVerdictQueueRef.current;
-      if (current.timerId) window.clearTimeout(current.timerId);
-      testVerdictQueueRef.current = {
-        key: '', queued: new Set(), waiting: [], cases: new Map(), revealed: new Set(),
-        stopped: false, stepDelayMs: null, active: false, timerId: null,
-      };
-      setTestVerdictReveal({ key: '', revealed: new Set() });
-      return undefined;
-    }
-
-    const submissionPending = isPendingSolution(result);
-    const finalCases = getSolutionCases(result);
-    const fallbackCases = finalCases.length === 0 && !submissionPending && canViewHiddenTests
-      ? (Array.isArray(result?.__liveTests) ? result.__liveTests : liveEvents.filter(event => event.kind === 'test')).map(event => ({
-        testIndex: event.testIndex,
-        passed: event.passed === true,
-        status: event.passed === true ? 'Accepted' : 'Rejected',
-      }))
-      : [];
-    const visibleCases = (finalCases.length > 0 ? finalCases : fallbackCases)
-      .map((testCase, index) => ({ testCase, index }))
-      .filter(({ testCase }) => canViewHiddenTests || !isHiddenTestCase(testCase))
-      .filter(({ testCase }) => !submissionPending || hasResolvedTestVerdict(testCase));
-
-    let queueState = testVerdictQueueRef.current;
-    if (queueState.key !== resultRevealKey) {
-      if (queueState.timerId) window.clearTimeout(queueState.timerId);
-      queueState = {
-        key: resultRevealKey, queued: new Set(), waiting: [], cases: new Map(), revealed: new Set(),
-        stopped: false, stepDelayMs: null, active: false, timerId: null,
-      };
-      testVerdictQueueRef.current = queueState;
-      setTestVerdictReveal({ key: resultRevealKey, revealed: new Set() });
-    }
-
-    const queuedCountBeforeUpdate = queueState.queued.size;
-    if (!queueState.stopped) {
-      visibleCases.forEach(({ testCase, index }) => {
-        const testIndex = Number(testCase?.testIndex ?? testCase?.TestIndex ?? index + 1);
-        queueState.cases.set(testIndex, testCase);
-        if (queueState.queued.has(testIndex)) return;
-        queueState.queued.add(testIndex);
-        queueState.waiting.push(testIndex);
-      });
-      if (hiddenTestFailed && !canViewHiddenTests && !submissionPending && !queueState.queued.has(HIDDEN_FAILURE_REVEAL_KEY)) {
-        queueState.queued.add(HIDDEN_FAILURE_REVEAL_KEY);
-        queueState.waiting.push(HIDDEN_FAILURE_REVEAL_KEY);
-      }
-    }
-
-    if (queueState.queued.size > queuedCountBeforeUpdate) {
-      setTestVerdictReveal({ key: resultRevealKey, revealed: new Set(queueState.revealed) });
-    }
-
-    if (queueState.stepDelayMs === null && queueState.queued.size > 0) {
-      const start = submissionStartedAtRef.current;
-      const receivedAt = terminalResultReceivedAtRef.current || Date.now();
-      const elapsedMs = start > 0 ? Math.max(0, receivedAt - start) : 0;
-      queueState.stepDelayMs = Math.max(0, TARGET_CHECK_PRESENTATION_MS - elapsedMs) / queueState.queued.size;
-    }
-
-    const revealNext = () => {
-      const current = testVerdictQueueRef.current;
-      if (current.key !== resultRevealKey) return;
-      const testIndex = current.waiting.shift();
-      if (testIndex === undefined) {
-        current.active = false;
-        current.timerId = null;
-        return;
-      }
-      current.revealed.add(testIndex);
-      setTestVerdictReveal({ key: resultRevealKey, revealed: new Set(current.revealed) });
-      const revealedCase = current.cases.get(testIndex);
-      if (revealedCase && hasResolvedTestVerdict(revealedCase) && !isCasePassed(revealedCase)) {
-        current.stopped = true;
-        current.waiting = [];
-      }
-      if (current.waiting.length > 0) current.timerId = window.setTimeout(revealNext, current.stepDelayMs || 0);
-      else {
-        current.active = false;
-        current.timerId = null;
-      }
-    };
-
-    if (!queueState.active && queueState.waiting.length > 0) {
-      queueState.active = true;
-      queueState.timerId = window.setTimeout(revealNext, queueState.stepDelayMs || 0);
-    }
-    return undefined;
-  }, [canViewHiddenTests, hiddenTestFailed, liveEvents, result, resultRevealKey]);
-
-  useEffect(() => () => {
-    const timerId = testVerdictQueueRef.current.timerId;
-    if (timerId) window.clearTimeout(timerId);
-  }, []);
-
-  const revealedTestVerdicts = testVerdictReveal.key === resultRevealKey
-    ? testVerdictReveal.revealed : new Set();
-  const pendingResultCases = result ? isPendingSolution(result) : false;
-  const rawResultCases = result ? getSolutionCases(result) : [];
-  const liveFallbackResultCases = result && rawResultCases.length === 0 && !pendingResultCases && canViewHiddenTests
-    ? (Array.isArray(result?.__liveTests) ? result.__liveTests : liveEvents.filter(event => event.kind === 'test')).map(event => ({
-      testIndex: event.testIndex,
-      passed: event.passed === true,
-      status: event.passed === true ? 'Accepted' : 'Rejected',
-    }))
-    : [];
-  const allResultCases = rawResultCases.length > 0 ? rawResultCases : liveFallbackResultCases;
-  const resolvedVisibleResultCases = result
-    ? allResultCases
-      .map((testCase, index) => ({ testCase, index }))
-      .filter(({ testCase }) => canViewHiddenTests || !isHiddenTestCase(testCase))
-      .filter(({ testCase }) => !pendingResultCases || hasResolvedTestVerdict(testCase))
-    : [];
-  const hiddenFailureIsRevealable = !!result && hiddenTestFailed && !canViewHiddenTests && !pendingResultCases;
-  const revealedResultCaseCount = resolvedVisibleResultCases.filter(({ testCase, index }) =>
-    revealedTestVerdicts.has(Number(testCase?.testIndex ?? testCase?.TestIndex ?? index + 1))).length
-    + (hiddenFailureIsRevealable && revealedTestVerdicts.has(HIDDEN_FAILURE_REVEAL_KEY) ? 1 : 0);
-  const totalResultCaseCount = resolvedVisibleResultCases.length + (hiddenFailureIsRevealable ? 1 : 0);
-  const testVerdictsAreRevealing = !!result && !pendingResultCases && totalResultCaseCount > 0
-    && !testVerdictQueueRef.current.stopped && revealedResultCaseCount < totalResultCaseCount;
-  const currentRevealKey = testVerdictQueueRef.current.key === resultRevealKey
-    ? testVerdictQueueRef.current.waiting[0]
-    : undefined;
-  const currentRevealIsHiddenFailure = hiddenFailureIsRevealable && currentRevealKey === HIDDEN_FAILURE_REVEAL_KEY;
+  const check = useTestReveal(submitPhase === 'final' ? result : null, canViewHiddenTests);
 
   const activitySessionIdRef = React.useRef('');
   const activityQueueRef = React.useRef([]);
@@ -669,18 +509,20 @@ function AssignmentSolveScreen() {
   }, [allowedLangs, draftStore]);
 
   const onSubmit = async () => {
+    if (submitting || check.revealing) return;
     const { code, language } = readDraft();
     if (!code.trim()) {
       notify.warn('Введите код перед отправкой');
       return;
     }
+    const submitStartedAt = Date.now();
+    check.begin(submitStartedAt);
     setSubmitting(true);
     setSubmitPhase('submitting');
     setError('');
     setResult({ status: 'Preparing', isPending: true });
     setLiveEvents([]);
     setCheckedDraftKey('');
-    requestAnimationFrame(() => document.getElementById('solution-check-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
     queueActivity('submit_started', {
       codeLength: code.length,
       codeHash: hashActivityText(code),
@@ -692,9 +534,6 @@ function AssignmentSolveScreen() {
     });
 
     try {
-      const submitStartedAt = Date.now();
-      submissionStartedAtRef.current = submitStartedAt;
-      terminalResultReceivedAtRef.current = 0;
       let r;
       try {
         r = await submitCodeSolutionRequest(assignmentId, { language, code });
@@ -707,12 +546,14 @@ function AssignmentSolveScreen() {
       }
       let solutionId = r?.id || r?.Id || r?.solutionId || r?.SolutionId || null;
       let timedOut = false;
-      setResult(r);
-      setSubmitPhase(isPendingSolution(r) ? 'queued' : 'final');
+      if (isPendingSolution(r)) {
+        setResult(r);
+        setSubmitPhase('queued');
+      }
 
       let liveFinal = null;
       let observedLiveEvents = [];
-      if (solutionId) {
+      if (solutionId && isPendingSolution(r)) {
         try {
           liveFinal = await watchCodeSubmission(solutionId, event => {
             if (!observedLiveEvents.some(item => item.sequence === event.sequence && item.kind === event.kind)) {
@@ -733,7 +574,6 @@ function AssignmentSolveScreen() {
               isPending: false,
               passedAllTests: passed,
               passedAll: passed,
-              __liveTests: true,
             };
           }
         } catch {
@@ -744,7 +584,6 @@ function AssignmentSolveScreen() {
               onUpdate: (latest) => {
                 const status = String(latest?.status || latest?.verdict || '').trim().toLowerCase();
                 if (status === 'running') setSubmitPhase('running');
-                else if (isPendingSolution(latest)) setSubmitPhase('queued');
               },
             });
             if (pollResult?.solution) {
@@ -755,8 +594,7 @@ function AssignmentSolveScreen() {
           }
         }
       }
-      setSubmitPhase(timedOut ? 'timeout' : 'final');
-      if (!isPendingSolution(r) && !terminalResultReceivedAtRef.current) terminalResultReceivedAtRef.current = Date.now();
+      setSubmitPhase(timedOut || isPendingSolution(r) ? 'timeout' : 'final');
 
       const cases = getSolutionCases(r);
       const liveTests = observedLiveEvents.filter(event => event.kind === 'test');
@@ -767,7 +605,7 @@ function AssignmentSolveScreen() {
         ? false
         : explicitPassedAll || statusKey === 'accepted' || (cases.length > 0 && cases.every(isCasePassed));
 
-      const nextResult = { ...r, __liveTests: liveFinal ? liveTests : r?.__liveTests, __allPassed: allOk };
+      const nextResult = { ...r, __liveTests: liveTests.length ? liveTests : r?.__liveTests, __allPassed: allOk };
       queueActivity('submit_finished', {
         codeLength: code.length,
         codeHash: hashActivityText(code),
@@ -781,30 +619,7 @@ function AssignmentSolveScreen() {
       setCheckedDraftKey(`${language}\n${code}`);
       setResult(nextResult);
       try { localStorage.setItem(`results:${assignmentId}`, JSON.stringify({ result: nextResult })); } catch {}
-      if (timedOut || isPendingSolution(r)) {
-        notify.info('Проверка ещё выполняется. Код остался на странице, результат обновится здесь и в «Моих решениях».');
-      } else if (allOk) {
-        refreshProgression();
-        notify.success('Все тесты пройдены!');
-      } else {
-        const policyInfo = getSolutionPolicyUi(nextResult);
-        if (policyInfo?.kind === 'platform') {
-          notify.error('Решение отклонено системой безопасности. Уберите запрещённые системные возможности.');
-        } else if (policyInfo) {
-          const short = policyInfo.bullets?.[0] ? `: ${policyInfo.bullets[0]}` : '';
-          notify.error(`Отклонено по правилам задания${short}`);
-        } else if (r?.compileError || statusKey === 'compileerror') {
-          notify.error('Ошибка компиляции');
-        } else if (solutionExecutionFailure(statusKey)) {
-          notify.error(solutionExecutionFailure(statusKey).title);
-        } else if (statusKey === 'notestsconfigured') {
-          notify.error('Для задания не настроены тесты');
-        } else if (statusKey === 'judgeunavailable') {
-          notify.error('Система проверки временно недоступна');
-        } else {
-          notify.error('Не все тесты пройдены');
-        }
-      }
+      if (!timedOut && !isPendingSolution(r) && allOk) refreshProgression();
     } catch (e) {
       const msg = getApiErrorMessage(e, 'Не удалось отправить решение');
       queueActivity('submit_failed', {
@@ -819,294 +634,12 @@ function AssignmentSolveScreen() {
       setSubmitPhase('error');
       setResult(null);
       setError(msg);
-      notify.error(msg);
     } finally {
       flushActivity(false);
       setSubmitting(false);
     }
   };
   const submitCodeSolution = useStableEvent(onSubmit);
-
-  const policyUi = getSolutionPolicyUi(result);
-
-  const submitMessage = ({
-    submitting: 'Отправляю решение…',
-    queued: 'Решение поставлено в очередь проверки',
-    running: 'Исполнитель проверяет решение…',
-    timeout: 'Проверка ещё выполняется. Результат появится в «Моих решениях».',
-    final: result?.__allPassed ? 'Проверка завершена: все тесты пройдены' : 'Проверка завершена',
-    error: 'Ошибка отправки решения',
-  })[submitPhase] || '';
-
-  const renderSubmitState = () => {
-    const text = ({
-      submitting: 'Отправляю решение…',
-      queued: 'Решение поставлено в очередь проверки…',
-      running: 'Исполнитель проверяет решение…',
-      timeout: 'Проверка ещё выполняется. Страница результатов обновится автоматически.',
-      final: result?.__allPassed ? 'Готово: решение принято.' : 'Проверка завершена.',
-      error: error || 'Ошибка отправки',
-    })[submitPhase] || '';
-    if (!text || submitPhase === 'idle') return null;
-    const danger = submitPhase === 'error';
-    const success = submitPhase === 'final' && result?.__allPassed;
-    const tone = danger ? 'danger' : success ? 'success' : 'info';
-    return (
-      <div
-        className={`solve-tone-panel is-${tone} rounded-xl px-3 py-2 text-sm`}
-        data-taskforge-automation-id="solution-submit-state"
-        data-taskforge-agent-role="solution-status"
-        data-taskforge-agent-state={submitPhase === 'final' ? (result?.__allPassed ? 'accepted' : 'rejected') : submitPhase}
-      >
-        {text}
-      </div>
-    );
-  };
-
-  const renderSolutionResultCard = () => {
-    if (!result) return null;
-
-    const cases = allResultCases
-      .map((testCase, index) => ({ testCase, index }))
-      .filter(({ testCase }) => canViewHiddenTests || !isHiddenTestCase(testCase));
-    const visibleCases = cases.filter(({ testCase, index }) => {
-      const testIndex = Number(testCase.testIndex ?? testCase.TestIndex ?? index + 1);
-      return revealedTestVerdicts.has(testIndex) || currentRevealKey === testIndex;
-    });
-    const hiddenFailureRevealed = hiddenFailureIsRevealable && revealedTestVerdicts.has(HIDDEN_FAILURE_REVEAL_KEY);
-    const summary = getResultSummary(result);
-    const output = getSolutionOutput(result);
-    const pending = isPendingSolution(result);
-    const progressEvents = liveEvents.filter(event => ['received', 'claimed', 'analyzing', 'compiling', 'testing'].includes(event.kind));
-    const observedStageIndex = progressEvents.reduce((latest, event) => Math.max(
-      latest,
-      SUBMISSION_PROGRESS_STAGES.findIndex(stage => stage.kind === event.kind),
-    ), -1);
-    const fallbackStageIndex = submitPhase === 'submitting' ? -1 : submitPhase === 'queued' ? 0 : submitPhase === 'running' ? 1 : -1;
-    const activeProgressIndex = !pending && !testVerdictsAreRevealing
-      ? SUBMISSION_PROGRESS_STAGES.length
-      : Math.max(observedStageIndex, fallbackStageIndex, testVerdictsAreRevealing ? SUBMISSION_PROGRESS_STAGES.length - 1 : -1);
-    const claimedProgressEvent = progressEvents.find(event => event.kind === 'claimed');
-    const runnerCode = claimedProgressEvent?.nodeCode && !['XX', 'EX'].includes(claimedProgressEvent.nodeCode)
-      ? String(claimedProgressEvent.nodeCode).toUpperCase()
-      : '';
-    const solutionId = result?.id || result?.Id || result?.solutionId || result?.SolutionId || null;
-    const resultUrl = `/assignment/${assignmentId}/results${solutionId ? `?solutionId=${encodeURIComponent(solutionId)}` : ''}`;
-
-    const displaySummary = testVerdictsAreRevealing
-      ? { title: 'Результат получен', description: 'Показываю тесты по одному.', tone: 'info' }
-      : summary;
-    const tone = ['success', 'danger', 'info'].includes(displaySummary.tone) ? displaySummary.tone : 'info';
-
-    return (
-      <Card
-        id="solution-check-result"
-        className={`solve-result-card is-${tone} scroll-mt-24`}
-        data-taskforge-automation-id="solution-status"
-        data-taskforge-agent-role="solution-status"
-        data-taskforge-agent-state={pending ? "running" : result?.__allPassed ? "accepted" : "rejected"}
-      >
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-            <div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className={`solve-result-badge is-${tone} rounded-full px-3 py-1 text-xs font-semibold`}>
-                  {pending && submitPhase === 'submitting' ? 'Отправляем решение' : pending && submitPhase === 'running' ? 'Решение проверяется' : displaySummary.title}
-                </span>
-              </div>
-              <div className="solve-muted-copy solve-result-summary-copy mt-2 text-sm">{pending && submitPhase === 'submitting' ? 'Ожидаем ответа сервера.' : pending && submitPhase === 'running' ? 'Исполнитель проверяет решение.' : displaySummary.description}</div>
-            </div>
-            {solutionId ? (
-              <ShortcutAnchor shortcut="results" href={resultUrl} target="_blank" rel="noreferrer" className="btn-outline shrink-0">
-                Открыть подробно
-              </ShortcutAnchor>
-            ) : null}
-          </div>
-
-          {policyUi ? (
-            <div className="solve-policy-panel rounded-2xl p-4 text-sm">
-              <div className="solve-policy-title font-semibold mb-2">{policyUi.title}</div>
-              <ul className="solve-policy-list list-disc pl-5 space-y-1">
-                {(policyUi.bullets || []).slice(0, 8).map((item, idx) => (
-                  <li key={idx}>{item}</li>
-                ))}
-              </ul>
-              {policyUi.hitLines?.length ? (
-                <div className="solve-policy-hit-lines mt-3 rounded-xl p-3 text-xs whitespace-pre-wrap">
-                  {policyUi.hitLines.map((x) => `• ${x}`).join('\n')}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {(output.message || output.stdout || output.stderr) ? (
-            <div className="grid gap-3">
-              {output.message && !policyUi && !(pending && submitPhase === 'running') ? (
-                <div className="solve-output-panel rounded-2xl p-3 text-sm">
-                  {displayRunnerText(output.message)}
-                </div>
-              ) : null}
-              {output.stdout ? (
-                <div>
-                  <div className="text-xs text-neutral-500 mb-1">stdout</div>
-                  <pre className="solve-output-panel rounded-2xl p-3 text-xs whitespace-pre-wrap overflow-x-auto">
-                    {displayText(output.stdout)}
-                  </pre>
-                </div>
-              ) : null}
-              {output.stderr && !policyUi ? (
-                <div>
-                  <div className="text-xs text-neutral-500 mb-1">stderr / compile error</div>
-                  <pre className="solve-output-panel is-error rounded-2xl p-3 text-xs whitespace-pre-wrap overflow-x-auto">
-                    {displayRunnerText(output.stderr)}
-                  </pre>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          <div id="solution-tests-result" className="space-y-3 scroll-mt-24">
-            <div className="font-semibold">Результаты тестов</div>
-            <div className="solve-progress" aria-label="Этапы проверки" aria-live="off" role="list">
-              {SUBMISSION_PROGRESS_STAGES.map((stage, index) => {
-                const state = index < activeProgressIndex ? 'complete' : index === activeProgressIndex ? 'active' : 'upcoming';
-                const label = stage.kind === 'claimed' && runnerCode ? `${stage.label}: ${runnerCode}` : stage.label;
-                return (
-                  <div
-                    key={stage.kind}
-                    className={`solve-progress-step is-${state}`}
-                    role="listitem"
-                    aria-current={state === 'active' ? 'step' : undefined}
-                  >
-                    <CheckCircle2 size={16} aria-hidden="true" />
-                    <span className="solve-progress-label">{stage.label}</span>
-                    <span className="solve-progress-node" aria-hidden={!runnerCode || stage.kind !== 'claimed'}>
-                      {stage.kind === 'claimed' ? runnerCode : '\u00a0'}
-                    </span>
-                    {state === 'active' && <span className="sr-only" role="status" aria-live="polite">{label}</span>}
-                  </div>
-                );
-              })}
-            </div>
-            {visibleCases.length > 0 || currentRevealIsHiddenFailure || hiddenFailureRevealed ? <>{visibleCases.map(({ testCase: c, index: i }) => {
-              const passed = isCasePassed(c);
-              const testIndex = Number(c.testIndex ?? c.TestIndex ?? i + 1);
-              const verdictRevealed = revealedTestVerdicts.has(testIndex);
-              const expectedText = c.expected ?? c.expectedOutput ?? c.ExpectedOutput ?? '';
-              const actualText = c.actual ?? c.actualOutput ?? c.ActualOutput ?? '';
-              const hasExpectedText = c.expected != null || c.expectedOutput != null || c.ExpectedOutput != null;
-              const hasActualText = c.actual != null || c.actualOutput != null || c.ActualOutput != null;
-              const hasInputText = c.input != null || c.Input != null;
-              const inputText = hasInputText ? (c.input ?? c.Input) : '';
-              const errorText = c.compileStderr || c.stderr || c.error || '';
-              const casePolicy = parsePolicyText(errorText);
-              const hasTestDetails = hasInputText || hasExpectedText || hasActualText || errorText
-                || c.referenceUrl || c.ReferenceUrl || c.expectedUrl || c.submittedUrl || c.SubmittedUrl || c.actualUrl
-                || typeof (c.similarityPercent ?? c.SimilarityPercent ?? c.similarity) === 'number';
-              return (
-                <div key={`${result?.id || result?.solutionId || checkedDraftKey || 'solution'}-case-${c.testIndex ?? i}`} className={`solve-test-case-reveal solve-test-case-panel rounded-2xl p-3${isHiddenTestCase(c) ? ' is-hidden-test' : ''}`}>
-                  <div className="flex min-h-7 items-center justify-between gap-3">
-                    <div className="flex items-center gap-2">
-                      <div className="text-sm font-medium">Тест #{c.testIndex ?? i + 1}</div>
-                      {isHiddenTestCase(c) && <Badge intent="warning">Скрытый тест</Badge>}
-                    </div>
-                    <span className={"solve-test-verdict " + (verdictRevealed ? (passed ? 'is-passed' : 'is-failed') : 'is-waiting') + " rounded-full px-2 py-0.5 text-xs"}>
-                      {verdictRevealed ? executionCaseLabel(c, passed) : 'Проверяется'}
-                    </span>
-                  </div>
-
-                  {hasTestDetails ? (
-                    <details className="solve-test-case-details" open={verdictRevealed && !passed}>
-                      <summary>{verdictRevealed && !passed ? 'Данные проваленного теста' : 'Показать данные теста'}</summary>
-                      <div className="solve-test-case-details-body">
-                        {hasInputText ? (
-                          <div>
-                            <div className="text-xs text-neutral-500 mb-1">Ввод</div>
-                            <InputTextPreview value={inputText} />
-                          </div>
-                        ) : null}
-
-                        {hasExpectedText ? (
-                          <div>
-                            <div className="text-xs text-neutral-500 mb-1">Ожидаемый вывод</div>
-                            <pre className="whitespace-pre-wrap text-sm">{expectedText === '' ? '(пусто)' : displayText(expectedText)}</pre>
-                          </div>
-                        ) : null}
-
-                        {hasActualText ? (
-                          <div>
-                            <div className="text-xs text-neutral-500 mb-1">Фактически</div>
-                            <pre className="whitespace-pre-wrap text-sm">{actualText === '' ? '(пусто)' : displayText(actualText)}</pre>
-                          </div>
-                        ) : null}
-
-                        {(c.referenceUrl || c.ReferenceUrl || c.expectedUrl || c.submittedUrl || c.SubmittedUrl || c.actualUrl) ? (
-                          <div className="grid sm:grid-cols-2 gap-3">
-                            {(c.referenceUrl || c.ReferenceUrl || c.expectedUrl) ? (
-                              <div>
-                                <div className="text-xs text-neutral-500 mb-1">Ожидаемая картинка</div>
-                                <img className="max-h-56 rounded-xl border border-white/10 bg-white object-contain" src={c.referenceUrl || c.ReferenceUrl || c.expectedUrl} alt={`expected-${i + 1}`} />
-                              </div>
-                            ) : null}
-                            {(c.submittedUrl || c.SubmittedUrl || c.actualUrl) ? (
-                              <div>
-                                <div className="text-xs text-neutral-500 mb-1">Полученная картинка</div>
-                                <img className="max-h-56 rounded-xl border border-white/10 bg-white object-contain" src={c.submittedUrl || c.SubmittedUrl || c.actualUrl} alt={`actual-${i + 1}`} />
-                              </div>
-                            ) : null}
-                          </div>
-                        ) : null}
-
-                        {typeof (c.similarityPercent ?? c.SimilarityPercent ?? c.similarity) === 'number' ? (
-                          <div className="text-xs text-neutral-400">
-                            Схожесть: {Math.round(c.similarityPercent ?? c.SimilarityPercent ?? c.similarity)}% · порог: {Math.round(c.thresholdPercent ?? c.ThresholdPercent ?? c.threshold ?? 0)}%
-                          </div>
-                        ) : null}
-
-                        {errorText && !casePolicy ? (
-                          <div>
-                            <div className="text-xs text-neutral-500 mb-1">Ошибки</div>
-                            <pre className="solve-error-output whitespace-pre-wrap text-xs">{displayRunnerText(errorText)}</pre>
-                          </div>
-                        ) : null}
-                      </div>
-                    </details>
-                  ) : null}
-
-                  {verdictRevealed && !passed ? (
-                    <div className="solve-test-failure-note solve-error-output mt-2 rounded-xl p-3 text-sm">
-                      Что-то не так: тест не пройден. Сравните ожидаемый и фактический вывод.
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-            {currentRevealIsHiddenFailure || hiddenFailureRevealed ? (
-              <div className="solve-test-case-panel is-hidden-test rounded-2xl p-3" role="status">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="text-sm font-medium">Скрытый тест</div>
-                  <span className={`solve-test-verdict rounded-full px-2 py-0.5 text-xs ${hiddenFailureRevealed ? 'is-failed' : 'is-waiting'}`}>
-                    {hiddenFailureRevealed ? 'Не пройден' : 'Проверяется'}
-                  </span>
-                </div>
-                <div className={`solve-hidden-failure-copy solve-error-output${hiddenFailureRevealed ? ' is-revealed' : ''}`} aria-hidden={!hiddenFailureRevealed}>
-                  Что-то не так: решение не прошло один из скрытых тестов. Его входные данные и ожидаемый вывод скрыты.
-                </div>
-              </div>
-            ) : null}</> : testVerdictsAreRevealing ? (
-              <div className="rounded-2xl border border-white/10 p-4 text-sm text-neutral-400">
-                Тесты проверяются по очереди…
-              </div>
-            ) : pending ? (
-              <div className="rounded-2xl border border-white/10 p-4 text-sm text-neutral-400">
-                {submitPhase === 'submitting' ? 'Отправляем решение…' : liveEvents.some(event => event.kind === 'testing') ? 'Раннер выполняет тесты…' : 'Ждём, пока исполнитель заберёт работу…'}
-              </div>
-            ) : <div className="text-sm text-neutral-500">Для этого вердикта отдельные результаты тестов не доступны.</div>}
-          </div>
-        </div>
-      </Card>
-    );
-  };
 
   const testsContentLoading = partLoading.tests;
   const renderAssignmentStatement = (minLines = 3) => (
@@ -1380,7 +913,6 @@ function AssignmentSolveScreen() {
               </Card>
             ) : null}
 
-            {renderSolutionResultCard()}
           </div>
 
           
@@ -1563,7 +1095,17 @@ function AssignmentSolveScreen() {
     </Card>
   );
 
-  const submitStatusText = submitPhase === 'final' ? '' : submitMessage;
+  const solutionCheck = (result || submitPhase === 'error') ? (
+    <SubmissionCheck
+      key={check.startedAt}
+      assignmentId={assignmentId}
+      phase={submitPhase}
+      events={liveEvents}
+      result={result}
+      error={error}
+      check={check}
+    />
+  ) : null;
   return (
     <>
       
@@ -1597,7 +1139,7 @@ function AssignmentSolveScreen() {
             </Card>
             {renderTestsCard()}
 
-            {renderSolutionResultCard()}
+            {solutionCheck}
           </div>
 
           
@@ -1613,33 +1155,6 @@ function AssignmentSolveScreen() {
                   onReset={resetSolveUi}
                 />
 
-                {result && !isPendingSolution(result) && (
-                  <div className="flex items-center gap-2 text-sm">
-                    {result.__allPassed ? (
-                      <>
-                        <CheckCircle2 className="solve-state-icon" size={16} /> Все тесты пройдены
-                      </>
-                    ) : (
-                      <>
-                        <XCircle className="solve-error-text" size={16} /> Не все тесты пройдены
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {policyUi && (
-                  <div className="solve-policy-panel rounded p-3 text-sm">
-                    <div className="solve-policy-title font-medium mb-2">{policyUi.title}</div>
-                    <ul className="solve-policy-list list-disc pl-5 space-y-1">
-                      {(policyUi.bullets || []).slice(0, 4).map((x, i) => (
-                        <li key={i}>{x}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {error && <div className="solve-error-text text-sm">{error}</div>}
-                {renderSubmitState()}
               </div>
             </Card>
           </div>
@@ -1650,34 +1165,7 @@ function AssignmentSolveScreen() {
           <Card>
             <div className="grid gap-3">
               <div>
-                <div className="flex items-center justify-between gap-3 mb-2">
-                  <div className="font-semibold text-lg">{a.title}</div>
-                  {result && !isPendingSolution(result) && (
-                    <div className="flex items-center gap-2 text-sm">
-                      {result.__allPassed ? (
-                        <>
-                          <CheckCircle2 className="solve-state-icon" size={16} /> Все тесты пройдены
-                        </>
-                      ) : (
-                        <>
-                          <XCircle className="solve-error-text" size={16} /> Не все тесты пройдены
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {policyUi && (
-                  <div className="solve-policy-panel rounded p-3 text-sm mb-3">
-                    <div className="solve-policy-title font-medium mb-2">{policyUi.title}</div>
-                    <ul className="solve-policy-list list-disc pl-5 space-y-1">
-                      {(policyUi.bullets || []).slice(0, 4).map((x, i) => (
-                        <li key={i}>{x}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
+                <div className="font-semibold text-lg mb-2">{a.title}</div>
                 {a.tags && (
                   <div className="flex flex-wrap gap-2 mb-3">
                     {a.tags
@@ -1698,9 +1186,6 @@ function AssignmentSolveScreen() {
                   onReset={resetSolveUi}
                 />
               </div>
-
-              {error && <div className="solve-error-text text-sm">{error}</div>}
-              {renderSubmitState()}
             </div>
           </Card>
 
@@ -1712,7 +1197,7 @@ function AssignmentSolveScreen() {
           </Card>
             {renderTestsCard()}
 
-          {renderSolutionResultCard()}
+          {solutionCheck}
         </div>
       )}
 
@@ -1720,13 +1205,12 @@ function AssignmentSolveScreen() {
       <SolveDraftActionDock
         assignmentId={a.id}
         nextOptions={nextOptions}
-        nextLoading={nextNavigationLoading}
-        nextDisabled={assignmentSwitching}
+        nextDisabled={assignmentSwitching || nextNavigationLoading}
         onNext={goNextAssignment}
-        statusText={assignmentSwitching ? 'Загружаю следующее задание' : submitStatusText}
+        statusText={assignmentSwitching ? 'Загружаю следующее задание' : ''}
         primaryLabel="Отправить решение"
         primaryIcon={Play}
-        primaryDisabled={assignmentSwitching || submitting}
+        primaryDisabled={assignmentSwitching || submitting || check.revealing}
         onPrimary={submitCodeSolution}
       />
     </>

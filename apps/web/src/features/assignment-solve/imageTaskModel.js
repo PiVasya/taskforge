@@ -13,7 +13,7 @@ function displayRunnerText(value) {
 }
 
 function isHiddenTestCase(t) {
-  return t?.isHidden === true || t?.hidden === true || t?.Hidden === true;
+  return t?.isHidden === true || t?.IsHidden === true || t?.hidden === true || t?.Hidden === true;
 }
 
 function buildImageTaskErrorText(err, fallbackMessage) {
