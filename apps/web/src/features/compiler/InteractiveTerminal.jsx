@@ -18,7 +18,7 @@ function clamp(value, min, max) {
 }
 
 const InteractiveTerminal = forwardRef(function InteractiveTerminal(
-  { onInput, onInterrupt, onResize, acceptingInput = false, className = '' },
+  { onInput, onInterrupt, onResize, acceptingInput = false, className = '', fontScale = 1 },
   forwardedRef,
 ) {
   const modelRef = useRef(new TerminalScreenModel());
@@ -77,8 +77,8 @@ const InteractiveTerminal = forwardRef(function InteractiveTerminal(
       const width = Math.max(1, element.clientWidth - 30);
       const height = Math.max(1, element.clientHeight - 28);
       const next = {
-        columns: clamp(Math.floor(width / 8.35), MIN_COLUMNS, MAX_COLUMNS),
-        rows: clamp(Math.floor(height / 19.5), MIN_ROWS, MAX_ROWS),
+        columns: clamp(Math.floor(width / (8.35 * fontScale)), MIN_COLUMNS, MAX_COLUMNS),
+        rows: clamp(Math.floor(height / (19.5 * fontScale)), MIN_ROWS, MAX_ROWS),
       };
       setDimensions((current) => {
         if (current.columns === next.columns && current.rows === next.rows) return current;
@@ -91,7 +91,7 @@ const InteractiveTerminal = forwardRef(function InteractiveTerminal(
     observer.observe(element);
     update();
     return () => observer.disconnect();
-  }, [onResize]);
+  }, [fontScale, onResize]);
 
   useEffect(() => {
     if (!followOutputRef.current) return;

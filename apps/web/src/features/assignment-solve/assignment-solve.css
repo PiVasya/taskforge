@@ -516,6 +516,18 @@ html.neo-brutal .solve-constraint-chip.is-forbidden {
   text-overflow: ellipsis;
 }
 
+.solve-action-button--primary:disabled,
+.solve-action-button--primary:disabled:hover {
+  background-color: rgb(var(--muted));
+  border-color: rgba(var(--border) / 0.64);
+  box-shadow: none;
+  color: rgb(var(--text-muted));
+  cursor: not-allowed;
+  filter: saturate(0.35);
+  opacity: 0.72;
+  transform: none;
+}
+
 .solve-action-button > span {
   overflow: hidden;
   text-overflow: ellipsis;

@@ -5,6 +5,7 @@
   --compiler-terminal-border: rgb(var(--border) / 0.52);
   display: flex;
   min-width: 0;
+  height: calc(100vh - 9rem);
   min-height: calc(100vh - 9rem);
   flex-direction: column;
   gap: 0.85rem;
@@ -344,8 +345,9 @@
   z-index: 1;
   display: grid;
   min-width: 0;
-  min-height: 34rem;
-  flex: 1 1 auto;
+  min-height: 0;
+  flex: 1 1 0;
+  grid-template-rows: minmax(0, 1fr);
   grid-template-columns: minmax(0, var(--compiler-editor-percent)) 0.55rem minmax(0, calc(100% - var(--compiler-editor-percent) - 0.55rem));
   overflow: hidden;
   border-radius: 1.2rem;
@@ -431,7 +433,42 @@
 }
 
 .compiler-pane--terminal {
+  height: var(--compiler-terminal-height, 100%);
+  max-height: 100%;
+  align-self: end;
   background: var(--compiler-terminal-bg);
+}
+
+.compiler-terminal-resizer {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  min-height: 0.65rem;
+  flex: 0 0 0.65rem;
+  align-items: center;
+  justify-content: center;
+  cursor: row-resize;
+  background: rgb(var(--page-bg) / 0.35);
+  touch-action: none;
+}
+
+.compiler-terminal-resizer span {
+  width: 2.5rem;
+  height: 2px;
+  border-radius: 999px;
+  background: rgb(var(--text-muted) / 0.42);
+}
+
+.compiler-terminal-resizer:hover span,
+.compiler-terminal-resizer:focus-visible span,
+.compiler-terminal-resizer:active span {
+  background: rgb(var(--accent));
+  box-shadow: 0 0 0 2px rgb(var(--accent) / 0.18);
+}
+
+.compiler-terminal-resizer:focus-visible {
+  outline: 2px solid rgb(var(--accent) / 0.72);
+  outline-offset: -2px;
 }
 
 .compiler-pane__header--terminal {
@@ -462,6 +499,14 @@
   border-color: rgb(var(--accent) / 0.55);
 }
 
+.compiler-console-actions .compiler-console-zoom-value {
+  width: auto;
+  min-width: 2.45rem;
+  padding: 0 0.35rem;
+  font-size: 0.62rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .tf-terminal {
   position: relative;
   min-height: 0;
@@ -481,9 +526,9 @@
   padding: 0.85rem 0.95rem 1.2rem;
   color: rgb(var(--text));
   font-family: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  font-size: 13px;
+  font-size: var(--compiler-terminal-font-size, 13px);
   font-variant-ligatures: none;
-  line-height: 19.5px;
+  line-height: var(--compiler-terminal-line-height, 19.5px);
   tab-size: 8;
   white-space: pre;
 }
@@ -574,6 +619,7 @@
 
 @media (max-width: 899px) {
   .compiler-page {
+    height: auto;
     min-height: calc(100vh - 7rem);
     gap: 0.7rem;
   }
@@ -643,12 +689,17 @@
 
   .compiler-workspace {
     display: block;
-    min-height: 31rem;
+    min-height: 0;
   }
 
   .compiler-pane {
     display: none;
     height: min(68vh, 42rem);
+  }
+
+  .compiler-pane--terminal {
+    height: var(--compiler-terminal-height, min(68vh, 42rem));
+    max-height: none;
   }
 
   .compiler-pane.is-mobile-active {

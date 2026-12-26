@@ -15,6 +15,8 @@ import {
   RotateCcw,
   Shrink,
   Terminal,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import CodeEditor from '../../components/CodeEditor';
 import { createInteractiveCompilerSession } from '../../api/compiler';
@@ -135,6 +137,8 @@ function CompilerFeature() {
   const [exitInfo, setExitInfo] = useState(null);
   const [dimensions, setDimensions] = useState({ columns: 110, rows: 30 });
   const [editorPercent, setEditorPercent] = useState(55);
+  const [terminalHeightPx, setTerminalHeightPx] = useState(null);
+  const [terminalZoom, setTerminalZoom] = useState(1);
   const [mobileTab, setMobileTab] = useState('code');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
@@ -142,6 +146,7 @@ function CompilerFeature() {
   const pageRef = useRef(null);
   const languageSelectRef = useRef(null);
   const workspaceRef = useRef(null);
+  const terminalPaneRef = useRef(null);
   const terminalRef = useRef(null);
   const socketRef = useRef(null);
   const runSequenceRef = useRef(0);
@@ -438,11 +443,52 @@ function CompilerFeature() {
     window.addEventListener('pointercancel', finish, { once: true });
   }, []);
 
+  const resizeTerminalBy = useCallback((delta) => {
+    const workspaceHeight = workspaceRef.current?.clientHeight || 0;
+    const maxHeight = window.matchMedia('(max-width: 899px)').matches
+      ? Math.max(workspaceHeight, window.innerHeight * 0.9)
+      : workspaceHeight;
+    const currentHeight = terminalPaneRef.current?.getBoundingClientRect().height || workspaceHeight;
+    const minimumHeight = Math.min(220, maxHeight);
+    setTerminalHeightPx(Math.max(minimumHeight, Math.min(maxHeight, currentHeight + delta)));
+  }, []);
+
+  const changeTerminalZoom = useCallback((delta) => {
+    setTerminalZoom((current) => Math.round(Math.max(0.7, Math.min(1.8, current + delta)) * 100) / 100);
+  }, []);
+
+  const beginTerminalResize = useCallback((event) => {
+    if (!workspaceRef.current || !terminalPaneRef.current) return;
+    event.preventDefault();
+    const workspaceHeight = workspaceRef.current.clientHeight;
+    const startHeight = terminalPaneRef.current.getBoundingClientRect().height;
+    const startY = event.clientY;
+    const move = (moveEvent) => {
+      const maxHeight = window.matchMedia('(max-width: 899px)').matches
+        ? Math.max(workspaceHeight, window.innerHeight * 0.9)
+        : workspaceRef.current?.clientHeight || workspaceHeight;
+      const minimumHeight = Math.min(220, maxHeight);
+      const nextHeight = startHeight + startY - moveEvent.clientY;
+      setTerminalHeightPx(Math.max(minimumHeight, Math.min(maxHeight, nextHeight)));
+    };
+    const finish = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', finish, { once: true });
+    window.addEventListener('pointercancel', finish, { once: true });
+  }, []);
+
   const statusLabel = useMemo(() => statusText(status, exitInfo), [exitInfo, status]);
   const statusTone = useMemo(() => {
     if (status !== 'finished' || !exitInfo) return status;
     return compilerExitTone(exitInfo);
   }, [exitInfo, status]);
+  const terminalResizeMax = window.matchMedia('(max-width: 899px)').matches
+    ? Math.max(workspaceRef.current?.clientHeight || 0, window.innerHeight * 0.9)
+    : workspaceRef.current?.clientHeight || 0;
 
   return (
     <div ref={pageRef} className={`compiler-page ${isFullscreen ? 'is-fullscreen' : ''}`}>
@@ -542,7 +588,10 @@ function CompilerFeature() {
       <div
         ref={workspaceRef}
         className="compiler-workspace card"
-        style={{ '--compiler-editor-percent': `${editorPercent}%` }}
+        style={{
+          '--compiler-editor-percent': `${editorPercent}%`,
+          ...(terminalHeightPx ? { '--compiler-terminal-height': `${terminalHeightPx}px` } : {}),
+        }}
       >
         <section className={`compiler-pane compiler-pane--editor ${mobileTab === 'code' ? 'is-mobile-active' : ''}`}>
           <header className="compiler-pane__header">
@@ -567,10 +616,37 @@ function CompilerFeature() {
           title="Потяните, чтобы изменить размер панелей"
         ><span /></ShortcutButton>
 
-        <section className={`compiler-pane compiler-pane--terminal ${mobileTab === 'console' ? 'is-mobile-active' : ''}`}>
+        <section
+          ref={terminalPaneRef}
+          className={`compiler-pane compiler-pane--terminal ${mobileTab === 'console' ? 'is-mobile-active' : ''}`}
+          style={{
+            '--compiler-terminal-font-size': `${13 * terminalZoom}px`,
+            '--compiler-terminal-line-height': `${19.5 * terminalZoom}px`,
+          }}
+        >
+          <div
+            className="compiler-terminal-resizer"
+            role="separator"
+            aria-orientation="horizontal"
+            aria-label="Изменить высоту консоли"
+            aria-valuemin={terminalResizeMax ? Math.min(220, terminalResizeMax) : undefined}
+            aria-valuemax={terminalResizeMax || undefined}
+            aria-valuenow={terminalHeightPx || undefined}
+            tabIndex={0}
+            onPointerDown={beginTerminalResize}
+            onKeyDown={(event) => {
+              if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+              event.preventDefault();
+              resizeTerminalBy((event.key === 'ArrowUp' ? 1 : -1) * (event.shiftKey ? 96 : 32));
+            }}
+            title="Потяните, чтобы изменить высоту консоли; стрелки вверх и вниз меняют её с клавиатуры"
+          ><span /></div>
           <header className="compiler-pane__header compiler-pane__header--terminal">
             <div><Terminal size={16} /><span>Консоль</span></div>
             <div className="compiler-console-actions">
+              <ShortcutButton type="button" onClick={() => changeTerminalZoom(-0.1)} disabled={terminalZoom <= 0.7} aria-label="Уменьшить масштаб консоли" title="Уменьшить масштаб консоли"><ZoomOut size={15} /></ShortcutButton>
+              <ShortcutButton type="button" className="compiler-console-zoom-value" onClick={() => setTerminalZoom(1)} aria-label={`Сбросить масштаб консоли, сейчас ${Math.round(terminalZoom * 100)} процентов`} title="Сбросить масштаб консоли">{Math.round(terminalZoom * 100)}%</ShortcutButton>
+              <ShortcutButton type="button" onClick={() => changeTerminalZoom(0.1)} disabled={terminalZoom >= 1.8} aria-label="Увеличить масштаб консоли" title="Увеличить масштаб консоли"><ZoomIn size={15} /></ShortcutButton>
               <ShortcutButton type="button" onClick={copyConsole} title="Скопировать вывод"><Clipboard size={15} /></ShortcutButton>
               <ShortcutButton type="button" onClick={() => terminalRef.current?.clear()} title="Очистить консоль"><Eraser size={15} /></ShortcutButton>
             </div>
@@ -581,6 +657,7 @@ function CompilerFeature() {
             onInput={handleTerminalInput}
             onInterrupt={handleInterrupt}
             onResize={handleTerminalResize}
+            fontScale={terminalZoom}
           />
           <footer className="compiler-terminal-footer">
             <span>{acceptingInput ? 'Ввод активен' : 'Ввод появится после запуска'}</span>

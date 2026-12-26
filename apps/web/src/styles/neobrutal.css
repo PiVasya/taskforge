@@ -164,6 +164,18 @@ html.neo-brutal .btn-primary:hover {
   box-shadow: 5px 5px 0 0 rgb(var(--neo-ink));
 }
 
+html.neo-brutal .solve-action-button--primary:disabled,
+html.neo-brutal .solve-action-button--primary:disabled:hover {
+  background: rgb(var(--muted)) !important;
+  border-color: rgb(var(--neo-ink)) !important;
+  box-shadow: none !important;
+  color: rgb(var(--text-muted)) !important;
+  cursor: not-allowed;
+  filter: none;
+  opacity: 0.72;
+  transform: none !important;
+}
+
 html.neo-brutal .btn-outline {
   background: rgb(var(--card)) !important;
   color: rgb(var(--text)) !important;
