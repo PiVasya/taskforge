@@ -3,12 +3,44 @@ import { BROWSER_REQUEST_HEADERS } from '../auth/cookieSession';
 import { registerAuthenticatedConnection, unregisterAuthenticatedConnection } from './connectionRegistry';
 import { instrumentSignalRConnection } from '../devtools/frontendDiagnostics';
 
-export function subscribeMinecraftChat({ onMessage, onStatus, onSync }) {
-  const hub = instrumentSignalRConnection(new signalR.HubConnectionBuilder()
+// Keep the previous singleton entry points for consumers that still use them.
+let singleton = null;
+let singletonStart = null;
+
+function build() {
+  return instrumentSignalRConnection(new signalR.HubConnectionBuilder()
     .withUrl('/hubs/minecraft-chat', { withCredentials: true, headers: BROWSER_REQUEST_HEADERS })
     .withAutomaticReconnect([0, 2000, 5000, 10000, 30000])
     .configureLogging(signalR.LogLevel.Warning)
     .build(), 'minecraft-chat');
+}
+
+export function getMinecraftChatHub() {
+  if (singleton) return singleton;
+  const current = build();
+  singleton = current;
+  current.onclose(() => { if (singleton === current) singletonStart = null; });
+  registerAuthenticatedConnection(current, () => {
+    if (singleton === current) { singleton = null; singletonStart = null; }
+  });
+  return current;
+}
+
+export async function ensureMinecraftChatHubStarted() {
+  const connection = getMinecraftChatHub();
+  if (connection.state === signalR.HubConnectionState.Connected) return connection;
+  if (!singletonStart) {
+    singletonStart = connection.start().catch(error => {
+      if (singleton === connection) singletonStart = null;
+      throw error;
+    });
+  }
+  await singletonStart;
+  return connection;
+}
+
+export function subscribeMinecraftChat({ onMessage, onStatus, onSync }) {
+  const hub = build();
   let disposed = false;
   let retry = null;
   let delay = 2000;
