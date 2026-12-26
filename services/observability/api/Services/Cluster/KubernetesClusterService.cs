@@ -1273,26 +1273,15 @@ internal sealed class KubernetesClusterService
     internal static (double? CpuPercent, double? CpuStealPercent) CalculateHostCpuPercent(
         double totalDelta, double idleDelta, double stealDelta, double elapsedSeconds, double? cpuCount)
     {
-        if (!double.IsFinite(stealDelta) || stealDelta < 0 || !double.IsFinite(elapsedSeconds) || elapsedSeconds <= 0)
-            return (null, null);
-
-        var capacitySeconds = cpuCount is > 0 && double.IsFinite(elapsedSeconds) && elapsedSeconds > 0
-            ? elapsedSeconds * cpuCount.Value
-            : double.IsFinite(totalDelta) && totalDelta > 0 ? totalDelta : 0;
-        if (!double.IsFinite(capacitySeconds) || capacitySeconds <= 0) return (null, null);
-        var stealPercent = Math.Clamp(stealDelta / capacitySeconds * 100d, 0d, 100d);
-
-        // Steal comes from its own cumulative counter, so keep its rate even
-        // when aggregate CPU accounting cannot produce a trustworthy CPU rate.
         if (!double.IsFinite(totalDelta) || !double.IsFinite(idleDelta) || !double.IsFinite(stealDelta) ||
             !double.IsFinite(elapsedSeconds) || totalDelta <= 0 || elapsedSeconds <= 0 || idleDelta < 0 ||
-            idleDelta > totalDelta || stealDelta < 0 || stealDelta > totalDelta - idleDelta || capacitySeconds <= 0)
-            return (null, stealPercent);
+            idleDelta > totalDelta || stealDelta < 0 || stealDelta > totalDelta - idleDelta)
+            return (null, null);
 
-        if (totalDelta > capacitySeconds * 1.25) return (null, stealPercent);
-        var cpuPercent = Math.Clamp((totalDelta - idleDelta - stealDelta) / capacitySeconds * 100d, 0d, 100d);
-
-        return (cpuPercent, stealPercent);
+        var capacitySeconds = cpuCount is > 0 ? elapsedSeconds * cpuCount.Value : totalDelta;
+        if (capacitySeconds <= 0 || totalDelta > capacitySeconds * 1.25) return (null, null);
+        return (Math.Clamp((totalDelta - idleDelta - stealDelta) / capacitySeconds * 100d, 0d, 100d),
+            Math.Clamp(stealDelta / capacitySeconds * 100d, 0d, 100d));
     }
 
     private async Task<NodeExporterMetricSample?> ReadNodeExporterMetricsAsync(string? podIp, CancellationToken ct)
