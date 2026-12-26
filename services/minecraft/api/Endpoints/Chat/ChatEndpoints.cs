@@ -21,7 +21,7 @@ internal static partial class MinecraftApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(new { onlinePlayers = online, available = online.HasValue });
         });
 
-        app.MapGet("/api/integrations/minecraft/chat/messages", async (HttpContext http, MinecraftDbContext db, int take, CancellationToken ct) =>
+        app.MapGet("/api/integrations/minecraft/chat/messages", async (HttpContext http, IConfiguration cfg, MinecraftDbContext db, IHttpClientFactory httpFactory, int take, CancellationToken ct) =>
         {
             if (!HasMinecraftAccess(http)) return Forbidden();
             var limit = Math.Clamp(take <= 0 ? 60 : take, 1, 200);
@@ -32,7 +32,10 @@ internal static partial class MinecraftApiEndpoints
                 .OrderBy(x => x.CreatedAtUtc)
                 .ThenBy(x => x.Id)
                 .ToListAsync(ct);
-            return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(ToMinecraftChatDto));
+            var users = await TaskForge.Minecraft.Api.Services.Mapping.MinecraftApiMappingService.LoadUserSummariesAsync(
+                rows.Where(x => x.UserId.HasValue).Select(x => x.UserId!.Value), cfg, httpFactory, ct);
+            return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(row =>
+                ToMinecraftChatDto(row, row.UserId is { } userId ? users.GetValueOrDefault(userId) : null)));
         });
 
         app.MapPost("/api/integrations/minecraft/chat/messages", async (MinecraftChatRequest req, HttpContext http, IConfiguration cfg, MinecraftDbContext db, IHttpClientFactory httpFactory, IHubContext<MinecraftChatHub> hub, CancellationToken ct) =>
@@ -56,8 +59,8 @@ internal static partial class MinecraftApiEndpoints
             };
             db.ChatMessages.Add(msg);
             await db.SaveChangesAsync(ct);
-            await BroadcastAsync(hub, msg, ct);
-            return Microsoft.AspNetCore.Http.Results.Ok(ToMinecraftChatDto(msg));
+            await BroadcastAsync(hub, msg, ct, user);
+            return Microsoft.AspNetCore.Http.Results.Ok(ToMinecraftChatDto(msg, user));
         });
 
         app.MapPost("/api/integrations/minecraft/chat/bridge/incoming", async (IncomingMinecraftChatRequest req, HttpContext http, IConfiguration cfg, MinecraftDbContext db, IHubContext<MinecraftChatHub> hub, ILogger<Program> logger, CancellationToken ct) =>

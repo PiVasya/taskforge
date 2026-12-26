@@ -106,7 +106,9 @@ function Message({ event }) {
   const initials = Array.from(event.author).slice(0, 2).join('').toUpperCase();
   return (
     <div className={'mc-message ' + (site ? 'mc-site' : 'mc-game')}>
-      <span className="mc-avatar" aria-hidden="true">{initials}</span>
+      <span className="mc-avatar" aria-hidden="true">
+        {site && event.avatarUrl ? <img src={event.avatarUrl} alt="" loading="lazy" referrerPolicy="no-referrer" /> : initials}
+      </span>
       <div className="mc-bubble">
         <div className="mc-byline">
           <b>{event.author}</b><span>{site ? 'TaskForge' : 'Minecraft'}</span>

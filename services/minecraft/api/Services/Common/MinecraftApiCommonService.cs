@@ -518,12 +518,12 @@ internal static class MinecraftApiCommonService
         }
     }
 
-    internal static async Task BroadcastAsync(IHubContext<MinecraftChatHub> hub, MinecraftChatMessage message, CancellationToken ct)
+    internal static async Task BroadcastAsync(IHubContext<MinecraftChatHub> hub, MinecraftChatMessage message, CancellationToken ct, UserSummaryDto? user = null)
     {
-        await hub.Clients.Group("minecraft-chat").SendAsync("ReceiveMessage", ToMinecraftChatDto(message), ct);
+        await hub.Clients.Group("minecraft-chat").SendAsync("ReceiveMessage", ToMinecraftChatDto(message, user), ct);
     }
 
-    internal static object ToMinecraftChatDto(MinecraftChatMessage x)
+    internal static object ToMinecraftChatDto(MinecraftChatMessage x, UserSummaryDto? user = null)
     {
         var message = x.Message;
         object? advancement = null;
@@ -532,6 +532,7 @@ internal static class MinecraftApiCommonService
         return new
         {
             id = x.Id, userId = x.UserId, source = x.Source, authorName = x.AuthorName,
+            avatarUrl = x.UserId.HasValue ? user?.AvatarUrl ?? user?.ProfilePictureUrl : null,
             minecraftNick = x.MinecraftNick, minecraftUuid = x.MinecraftUuid,
             message, advancement, createdAtUtc = x.CreatedAtUtc
         };

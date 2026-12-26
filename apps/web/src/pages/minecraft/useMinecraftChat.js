@@ -27,7 +27,8 @@ function normalize(row) {
   if (kind === 'awards' && /recipes\/|\/root\b/i.test(body)) return null;
   const award = row.advancement ?? row.Advancement;
   const search = searchable([author, body, award?.title, award?.description].join(' '));
-  return { id, utc, at, day: new Date(at).toDateString(), source, body, author, kind, award, search };
+  const avatarUrl = row.avatarUrl ?? row.AvatarUrl ?? row.profilePictureUrl ?? row.ProfilePictureUrl ?? null;
+  return { id, utc, at, day: new Date(at).toDateString(), source, body, author, kind, award, avatarUrl, search };
 }
 
 function merge(existing, incoming) {
