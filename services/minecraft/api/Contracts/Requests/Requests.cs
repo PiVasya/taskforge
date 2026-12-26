@@ -6,7 +6,8 @@ public sealed record MinecraftConfirmRequest(string? Code, string? PlayerName = 
 
 public sealed record MinecraftChatRequest(string? Author, string? Text, string? Message = null);
 
-public sealed record IncomingMinecraftChatRequest(string? Nick, string? Uuid, string? Message, string? Kind = null);
+public sealed record IncomingMinecraftChatRequest(string? Nick, string? Uuid, string? Message, string? Kind = null,
+    string? AdvancementKey = null);
 
 public sealed record MinecraftJoinEventRequest(string? Nick, string? Uuid);
 

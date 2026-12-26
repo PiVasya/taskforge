@@ -3,7 +3,15 @@ plugins {
 }
 
 group = 'com.taskforge'
-version = '1.10.0'
+version = '1.11.0'
+
+tasks.named('processResources') {
+    from('../../../../services/minecraft/api/Services/Chat/advancements.json')
+}
+
+tasks.named('jar') {
+    archiveFileName = 'TaskForgeLink.jar'
+}
 
 def targetJava = 25
 java {

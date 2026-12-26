@@ -13,7 +13,8 @@
   "podCIDR": "10.52.0.0/16",
   "serviceCIDR": "10.53.0.0/16",
   "clusterDNS": "10.53.0.10",
-  "minecraftEnabled": false,
+  "minecraftEnabled": true,
+  "minecraftServerNode": "taskforge-176",
   "storageNode": "taskforge-91",
   "nodes": [
     {

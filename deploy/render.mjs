@@ -401,6 +401,23 @@ export function buildClusterManifests(config,imageMap){
   // Rating projects one durable stream; its existing singleton semantics stay.
   const item=clone(obj);pin(podOf(item),config.storageNode);return [item];
  });
+ if(minecraftEnabled){
+  const minecraftNode=config.nodes.find(item=>item.name===config.minecraftServerNode);
+  assert(minecraftNode,'Minecraft is enabled but minecraftServerNode is missing');
+  assert(isIP(minecraftNode.vpnAddress)===4 && privateIpv4Cidr(minecraftNode.vpnAddress+'/32'),
+   'Minecraft needs a private IPv4 address on minecraftServerNode');
+  const minecraftApi=files.apps.find(item=>item.kind==='DaemonSet'&&item.metadata.name==='minecraft-api');
+  assert(minecraftApi,'Minecraft API DaemonSet is missing');
+  const container=podOf(minecraftApi).containers[0];
+  container.envFrom.push({secretRef:{name:'taskforge-minecraft-secrets'}});
+  const webhookBase=`http://${minecraftNode.vpnAddress}:25566`;
+  container.env.push({name:'MINECRAFT_WEBHOOK_BASE_URL',value:webhookBase},
+   {name:'MINECRAFT_HEALTH_URL',value:`${webhookBase}/health`});
+  files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',
+   metadata:{name:'minecraft-api-to-server',namespace:config.namespace},
+   spec:{podSelector:{matchLabels:{app:'minecraft-api'}},policyTypes:['Egress'],egress:[{
+    to:[{ipBlock:{cidr:`${minecraftNode.vpnAddress}/32`}}],ports:[{protocol:'TCP',port:25566}]}]}});
+ }
  const nodeExporter=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
  if(nodeExporter)nodeExporter.spec.template.spec.nodeSelector={...(nodeExporter.spec.template.spec.nodeSelector||{}),[member]:'true','taskforge.io/cluster-id':config.clusterId};
  const appConfigHash=createHash('sha256').update(JSON.stringify(appConfig.data)).digest('hex');

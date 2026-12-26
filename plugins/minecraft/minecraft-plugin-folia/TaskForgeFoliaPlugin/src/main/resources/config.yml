@@ -48,10 +48,12 @@ exemptions:
 chat:
   enabled: true
   pollOnlyWhenPlayersOnline: true
-  pollIntervalSeconds: 12
+  pollIntervalSeconds: 3
   forwardJoinQuit: true
   forwardPlayerMessages: true
   forwardAdvancements: true
+  forwardDeaths: true
+  styleAdvancements: true
   includeRecipeAdvancements: false
   includeRootAdvancements: false
   sitePrefix: "§d[TaskForge]§r "

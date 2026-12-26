@@ -10,6 +10,7 @@ using TaskForge.Minecraft.Api.Contracts;
 using TaskForge.Minecraft.Api.Data;
 using TaskForge.Minecraft.Api.Domain;
 using TaskForge.Minecraft.Api.Hubs;
+using TaskForge.Minecraft.Api.Services.Chat;
 using static TaskForge.Minecraft.Api.Services.Serialization.MinecraftApiSerializationService;
 
 namespace TaskForge.Minecraft.Api.Services.Common;
@@ -522,17 +523,19 @@ internal static class MinecraftApiCommonService
         await hub.Clients.Group("minecraft-chat").SendAsync("ReceiveMessage", ToMinecraftChatDto(message), ct);
     }
 
-    internal static object ToMinecraftChatDto(MinecraftChatMessage x) => new
+    internal static object ToMinecraftChatDto(MinecraftChatMessage x)
     {
-        id = x.Id,
-        userId = x.UserId,
-        source = x.Source,
-        authorName = x.AuthorName,
-        minecraftNick = x.MinecraftNick,
-        minecraftUuid = x.MinecraftUuid,
-        message = x.Message,
-        createdAtUtc = x.CreatedAtUtc
-    };
+        var message = x.Message;
+        object? advancement = null;
+        if (x.Source == "MinecraftAdvancement")
+            (message, advancement) = AdvancementCatalog.Describe(x.MinecraftNick ?? x.AuthorName, message);
+        return new
+        {
+            id = x.Id, userId = x.UserId, source = x.Source, authorName = x.AuthorName,
+            minecraftNick = x.MinecraftNick, minecraftUuid = x.MinecraftUuid,
+            message, advancement, createdAtUtc = x.CreatedAtUtc
+        };
+    }
 
     internal static string NormalizeSource(string? kind)
     {
@@ -541,6 +544,7 @@ internal static class MinecraftApiCommonService
         {
             "join" => "MinecraftJoin",
             "quit" => "MinecraftQuit",
+            "death" => "MinecraftDeath",
             "advancement" => "MinecraftAdvancement",
             _ => "Minecraft"
         };
@@ -549,7 +553,7 @@ internal static class MinecraftApiCommonService
     internal static string NormalizeMessage(string? message)
     {
         var text = (message ?? string.Empty).Trim();
-        if (text.Length > 2000) text = text[..2000];
+        if (text.Length > 2000) text = text[..(char.IsHighSurrogate(text[1999]) ? 1999 : 2000)];
         return text;
     }
 

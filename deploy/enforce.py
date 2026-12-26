@@ -13,6 +13,7 @@ CHILD_DELETE = {"ReplicaSet", "Pod", "ControllerRevision"}
 PROTECTED = {"Secret", "PersistentVolumeClaim", "PersistentVolume", "StatefulSet"}
 EXTERNAL = {("ConfigMap", "kube-root-ca.crt"), ("ServiceAccount", "default"),
             ("Secret", "taskforge-app-secrets"), ("Secret", "taskforge-s3-secrets"),
+            ("Secret", "taskforge-minecraft-secrets"),
             ("Secret", "taskforge-sql-secrets"), ("Secret", "taskforge-energy-redis"),
             ("Secret", "taskforge-node-cache-redis"), ("Secret", "taskforge-code-analyzer-private"),
             ("Secret", "taskforge-code-analyzer-public")}

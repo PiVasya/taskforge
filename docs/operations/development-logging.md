@@ -4,7 +4,7 @@ Keep `TASKFORGE_DEBUG_LOGS=1` by default in image builds, the local lab and the 
 
 The gateway uses metadata access logging even in quiet mode. HTTP clients and middleware must not use the framework's default raw URL logging. Runners/analyzers retain result counts and timings without source/output. Do not turn off useful metadata logs to hide failures.
 
-Minecraft is temporarily disabled by default in the unified cluster (`minecraftEnabled: false`); its database and integration code are retained. The local lab and an explicitly re-enabled Minecraft deployment keep its legacy payload-based debug logger off until it is safely replaced. Keep framework raw HTTP/SQL logging filters, source-map policy and student sandbox isolation intact. Historical logs are not automatically deleted or rewritten. Treat any older exported logs as sensitive.
+Minecraft integration is enabled by default in the unified cluster (`minecraftEnabled: true`); set it to `false` only when intentionally pausing the integration. Its legacy payload-based debug logger stays off until it is safely replaced. Keep framework raw HTTP/SQL logging filters, source-map policy and student sandbox isolation intact. Historical logs are not automatically deleted or rewritten. Treat any older exported logs as sensitive.
 
 For investigations use `TFDBG IN START`, `TFDBG OUT START`, `TFDBG IN END`, `TFDBG GATEWAY` and the runtime/queue event categories. Inspect authorized user data via the authenticated application, not by dumping HTTP payloads into logs.
 

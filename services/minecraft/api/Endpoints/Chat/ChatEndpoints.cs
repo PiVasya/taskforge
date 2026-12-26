@@ -4,6 +4,7 @@ using TaskForge.Minecraft.Api.Contracts;
 using TaskForge.Minecraft.Api.Data;
 using TaskForge.Minecraft.Api.Domain;
 using TaskForge.Minecraft.Api.Hubs;
+using TaskForge.Minecraft.Api.Services.Chat;
 using static TaskForge.Minecraft.Api.Services.Common.MinecraftApiCommonService;
 
 namespace TaskForge.Minecraft.Api.Endpoints;
@@ -26,8 +27,10 @@ internal static partial class MinecraftApiEndpoints
             var limit = Math.Clamp(take <= 0 ? 60 : take, 1, 200);
             var rows = await db.ChatMessages.AsNoTracking()
                 .OrderByDescending(x => x.CreatedAtUtc)
+                .ThenByDescending(x => x.Id)
                 .Take(limit)
                 .OrderBy(x => x.CreatedAtUtc)
+                .ThenBy(x => x.Id)
                 .ToListAsync(ct);
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(ToMinecraftChatDto));
         });
@@ -63,6 +66,8 @@ internal static partial class MinecraftApiEndpoints
             var nick = NormalizeNick(req.Nick);
             var text = NormalizeMessage(req.Message);
             var source = NormalizeSource(req.Kind);
+            if (source == "MinecraftAdvancement" && AdvancementCatalog.Contains(req.AdvancementKey))
+                text = req.AdvancementKey!;
             var uuid = (req.Uuid ?? string.Empty).Trim();
             logger.LogInformation("Minecraft chat incoming: nick={Nick} uuid={Uuid} source={Source} messageLength={Length}", nick, uuid, source, text.Length);
             if (string.IsNullOrWhiteSpace(nick) || string.IsNullOrWhiteSpace(text) || IsSuppressedMinecraftMessage(source, text))
@@ -92,13 +97,19 @@ internal static partial class MinecraftApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(ToMinecraftChatDto(msg));
         });
 
-        app.MapGet("/api/integrations/minecraft/chat/bridge/pull", async (DateTimeOffset? afterUtc, int take, HttpContext http, IConfiguration cfg, MinecraftDbContext db, CancellationToken ct) =>
+        app.MapGet("/api/integrations/minecraft/chat/bridge/pull", async (DateTimeOffset? afterUtc, Guid? afterId, int take, HttpContext http, IConfiguration cfg, MinecraftDbContext db, CancellationToken ct) =>
         {
             if (!IsPluginAuthorized(http, cfg)) return Microsoft.AspNetCore.Http.Results.Unauthorized();
             var limit = Math.Clamp(take <= 0 ? 50 : take, 1, 200);
             var query = db.ChatMessages.AsNoTracking().Where(x => x.Source == "SiteUser" || x.Source == "SiteAdmin");
-            if (afterUtc.HasValue) query = query.Where(x => x.CreatedAtUtc > afterUtc.Value);
-            var rows = await query.OrderBy(x => x.CreatedAtUtc).Take(limit).ToListAsync(ct);
+            if (afterUtc is { } time)
+            {
+                var cursor = time.ToUniversalTime();
+                query = afterId is Guid id
+                    ? query.Where(x => x.CreatedAtUtc > cursor || (x.CreatedAtUtc == cursor && x.Id.CompareTo(id) > 0))
+                    : query.Where(x => x.CreatedAtUtc > cursor);
+            }
+            var rows = await query.OrderBy(x => x.CreatedAtUtc).ThenBy(x => x.Id).Take(limit).ToListAsync(ct);
             return Microsoft.AspNetCore.Http.Results.Ok(rows.Select(ToMinecraftChatDto));
         });
 

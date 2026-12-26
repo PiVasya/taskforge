@@ -14,7 +14,11 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
-import org.bukkit.event.player.AsyncPlayerChatEvent;
+import io.papermc.paper.event.player.AsyncChatEvent;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.TranslatableComponent;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerAdvancementDoneEvent;
@@ -85,10 +89,14 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
     private boolean chatForwardJoinQuit;
     private boolean chatForwardPlayerMessages;
     private boolean chatForwardAdvancements;
+    private boolean chatForwardDeaths;
+    private boolean chatStyleAdvancements;
+    private ChatPresentation chatPresentation;
     private boolean chatIncludeRecipeAdvancements;
     private boolean chatIncludeRootAdvancements;
     private String chatSitePrefix;
-    private volatile Instant chatCursorUtc = Instant.EPOCH;
+    private record ChatCursor(Instant at, UUID id) {}
+    private volatile ChatCursor chatCursor;
     private int deathCoordinatesCost;
     private int deathChestCost;
     private int deathTeleportCost;
@@ -282,6 +290,7 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        chatPresentation = new ChatPresentation(this);
 
         for (Player online : Bukkit.getOnlinePlayers()) {
             trackOnline(online);
@@ -333,15 +342,17 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
         );
         taskForgeTimeoutSeconds = Math.max(1, getConfig().getInt("taskforge.timeoutSeconds", 5));
         chatEnabled = getConfig().getBoolean("chat.enabled", true);
-        chatPollIntervalSeconds = Math.max(5, getConfig().getInt("chat.pollIntervalSeconds", 12));
+        chatPollIntervalSeconds = Math.max(2, getConfig().getInt("chat.pollIntervalSeconds", 3));
         chatPollOnlyWhenPlayersOnline = getConfig().getBoolean("chat.pollOnlyWhenPlayersOnline", true);
         chatForwardJoinQuit = getConfig().getBoolean("chat.forwardJoinQuit", true);
         chatForwardPlayerMessages = getConfig().getBoolean("chat.forwardPlayerMessages", true);
         chatForwardAdvancements = getConfig().getBoolean("chat.forwardAdvancements", true);
+        chatForwardDeaths = getConfig().getBoolean("chat.forwardDeaths", true);
+        chatStyleAdvancements = getConfig().getBoolean("chat.styleAdvancements", true);
         chatIncludeRecipeAdvancements = getConfig().getBoolean("chat.includeRecipeAdvancements", false);
         chatIncludeRootAdvancements = getConfig().getBoolean("chat.includeRootAdvancements", false);
         chatSitePrefix = getConfig().getString("chat.sitePrefix", "§d[TaskForge]§r ");
-        if (Instant.EPOCH.equals(chatCursorUtc)) chatCursorUtc = Instant.now();
+        if (chatCursor == null) chatCursor = new ChatCursor(Instant.now(), null);
         deathCoordinatesCost = Math.max(1, getConfig().getInt("deathRecovery.coordinatesCost", 10));
         deathChestCost = Math.max(1, getConfig().getInt("deathRecovery.chestCost", 50));
         deathTeleportCost = Math.max(1, getConfig().getInt("deathRecovery.teleportCost", 100));
@@ -466,7 +477,7 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
                         debugConnectivityProbeSeconds, debugConnectivityProbeSeconds, TimeUnit.SECONDS);
             }
             if (chatEnabled && canCallTaskForge()) {
-                janitor.scheduleAtFixedRate(this::pollSiteChatSafe, chatPollIntervalSeconds, chatPollIntervalSeconds, TimeUnit.SECONDS);
+                janitor.scheduleWithFixedDelay(this::pollSiteChatSafe, chatPollIntervalSeconds, chatPollIntervalSeconds, TimeUnit.SECONDS);
             }
 
             runtimeStarted = true;
@@ -995,6 +1006,10 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
     }
 
     void forwardMinecraftEventAsync(Player p, String message, String kind) {
+        forwardMinecraftEventAsync(p, message, kind, null);
+    }
+
+    void forwardMinecraftEventAsync(Player p, String message, String kind, String advancementKey) {
         if (!chatEnabled || !canCallTaskForge() || p == null || message == null || message.trim().isEmpty()) return;
 
         String url = normalizeBase(taskForgeBaseUrl) + "/api/integrations/minecraft/chat/bridge/incoming";
@@ -1002,7 +1017,7 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
                 p.getName(),
                 p.getUniqueId().toString(),
                 message.trim(),
-                kind == null ? "chat" : kind.trim()
+                kind == null ? "chat" : kind.trim(), advancementKey
         ));
 
         HttpRequest req = newTaskForgeRequest(url)
@@ -1061,8 +1076,10 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
     private void pollSiteChat() throws Exception {
         if (!shouldPollSiteChatNow()) return;
 
-        String after = java.net.URLEncoder.encode(chatCursorUtc.toString(), StandardCharsets.UTF_8);
-        String url = normalizeBase(taskForgeBaseUrl) + "/api/integrations/minecraft/chat/bridge/pull?afterUtc=" + after + "&take=25";
+        ChatCursor cursor = chatCursor;
+        String after = java.net.URLEncoder.encode(cursor.at().toString(), StandardCharsets.UTF_8);
+        String url = normalizeBase(taskForgeBaseUrl) + "/api/integrations/minecraft/chat/bridge/pull?afterUtc=" + after
+                + (cursor.id() == null ? "" : "&afterId=" + cursor.id()) + "&take=25";
 
         HttpRequest req = newTaskForgeRequest(url)
                 .GET()
@@ -1087,25 +1104,24 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
         ChatMessageResponse[] items = GSON.fromJson(resp.body(), ChatMessageResponse[].class);
         if (items == null || items.length == 0) return;
 
-        Instant maxSeen = chatCursorUtc;
+        var players = onlinePlayersSnapshot();
+        if (chatPollOnlyWhenPlayersOnline && players.isEmpty()) return;
         for (ChatMessageResponse item : items) {
-            if (item == null || item.message == null || item.message.trim().isEmpty()) continue;
-            if ("Minecraft".equalsIgnoreCase(item.source)) continue;
-
+            if (!runtimeStarted || Thread.currentThread().isInterrupted() || chatCursor != cursor) return;
+            if (item == null || item.id == null || item.createdAtUtc == null) continue;
+            Instant at = Instant.parse(item.createdAtUtc);
+            if (at.isBefore(cursor.at()) || item.id.equals(cursor.id())) continue;
+            if (!"SiteUser".equals(item.source) && !"SiteAdmin".equals(item.source)) continue;
+            if (item.message == null || item.message.isBlank()) continue;
             String author = firstNonBlank(item.authorName, item.minecraftNick, "TaskForge");
-            String line = firstNonBlank(chatSitePrefix, "§d[TaskForge]§r ") + author + ": " + item.message;
-            for (Player pl : onlinePlayersSnapshot()) {
-                sendChat(pl, line);
+            Component line = ChatPresentation.fromSite(chatSitePrefix, author, item.message);
+            for (Player pl : players) {
+                pl.getScheduler().run(this, task -> {
+                    if (pl.isOnline()) pl.sendMessage(line);
+                }, null);
             }
-
-            if (item.createdAtUtc != null && !item.createdAtUtc.isBlank()) {
-                try {
-                    Instant ts = Instant.parse(item.createdAtUtc);
-                    if (ts.isAfter(maxSeen)) maxSeen = ts;
-                } catch (Exception ignored) {}
-            }
+            chatCursor = cursor = new ChatCursor(at, item.id);
         }
-        chatCursorUtc = maxSeen;
     }
 
     static final class ChatBridgeRequest {
@@ -1113,15 +1129,18 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
         final String uuid;
         final String message;
         final String kind;
-        ChatBridgeRequest(String nick, String uuid, String message, String kind) {
+        final String advancementKey;
+        ChatBridgeRequest(String nick, String uuid, String message, String kind, String advancementKey) {
             this.nick = nick;
             this.uuid = uuid;
             this.message = message;
             this.kind = kind;
+            this.advancementKey = advancementKey;
         }
     }
 
     static final class ChatMessageResponse {
+        UUID id;
         String source;
         String authorName;
         String minecraftNick;
@@ -1149,11 +1168,11 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
         private final TaskForgeLinkPlugin plugin;
         TfListener(TaskForgeLinkPlugin plugin) { this.plugin = plugin; }
 
-        @EventHandler
+        @EventHandler(priority = EventPriority.MONITOR)
         public void onJoin(PlayerJoinEvent e) {
             Player p = e.getPlayer();
             if (p != null) plugin.trackOnline(p);
-            if (p != null && !plugin.isExempt(p) && plugin.chatForwardJoinQuit) {
+            if (p != null && !plugin.isExempt(p) && plugin.chatForwardJoinQuit && visible(e.joinMessage())) {
                 plugin.forwardMinecraftEventAsync(p, p.getName() + " зашёл на сервер", "join");
             }
 
@@ -1178,33 +1197,66 @@ public final class TaskForgeLinkPlugin extends JavaPlugin {
             }, plugin.callbackExecutor());
         }
 
-        @EventHandler
+        @EventHandler(priority = EventPriority.MONITOR)
         public void onQuit(PlayerQuitEvent e) {
             Player p = e.getPlayer();
             if (p == null) return;
-            if (!plugin.isExempt(p) && plugin.chatForwardJoinQuit) {
+            if (!plugin.isExempt(p) && plugin.chatForwardJoinQuit && visible(e.quitMessage())) {
                 plugin.forwardMinecraftEventAsync(p, p.getName() + " вышел с сервера", "quit");
             }
             plugin.trackOffline(p);
         }
 
-        @EventHandler
-        public void onAdvancement(PlayerAdvancementDoneEvent e) {
-            Player p = e.getPlayer();
-            if (p == null || plugin.isExempt(p)) return;
-            String key = e.getAdvancement() != null && e.getAdvancement().getKey() != null
-                    ? e.getAdvancement().getKey().getKey()
-                    : "advancement";
-            if (!plugin.shouldForwardAdvancementKey(key)) return;
-            plugin.forwardMinecraftEventAsync(p, p.getName() + " получил достижение: " + key, "advancement");
+        private static boolean visible(Component message) {
+            return message != null && !message.equals(Component.empty()) && !ChatPresentation.plain(message).isBlank();
         }
 
-        @EventHandler
-        public void onChat(AsyncPlayerChatEvent e) {
+        private boolean publicAdvancement(PlayerAdvancementDoneEvent e) {
+            var display = e.getAdvancement().getDisplay();
+            return plugin.chatEnabled && display != null && display.doesAnnounceToChat()
+                    && visible(e.message()) && !plugin.isExempt(e.getPlayer())
+                    && plugin.shouldForwardAdvancementKey(e.getAdvancement().getKey().getKey());
+        }
+
+        @EventHandler(priority = EventPriority.HIGHEST)
+        public void styleAdvancement(PlayerAdvancementDoneEvent e) {
+            if (!plugin.chatStyleAdvancements || !(e.message() instanceof TranslatableComponent original)
+                    || !original.key().startsWith("chat.type.advancement.") || !publicAdvancement(e)) return;
+            var key = e.getAdvancement().getKey();
+            if (!key.getNamespace().equals("minecraft")) return;
+            var award = plugin.chatPresentation.award(key.getKey());
+            if (award != null) e.message(award.announcement(e.getPlayer().getName()));
+        }
+
+        @EventHandler(priority = EventPriority.MONITOR)
+        public void onAdvancement(PlayerAdvancementDoneEvent e) {
+            if (!publicAdvancement(e)) return;
             Player p = e.getPlayer();
-            if (p == null) return;
-            if (plugin.isExempt(p) || !plugin.chatForwardPlayerMessages) return;
-            plugin.forwardMinecraftChatAsync(p, e.getMessage());
+            var key = e.getAdvancement().getKey();
+            var award = key.getNamespace().equals("minecraft") ? plugin.chatPresentation.award(key.getKey()) : null;
+            if (award != null) {
+                plugin.forwardMinecraftEventAsync(p, award.sentence(p.getName()), "advancement", key.getKey());
+                return;
+            }
+            var title = e.getAdvancement().getDisplay().title();
+            String label = title instanceof TranslatableComponent ? "" : ChatPresentation.plain(title);
+            plugin.forwardMinecraftEventAsync(p, p.getName() + " получилъ достиженіе"
+                    + (label.isBlank() ? "" : " «" + label + "»"), "advancement");
+        }
+
+        @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+        public void onDeath(PlayerDeathEvent e) {
+            if (!plugin.chatEnabled || !plugin.chatForwardDeaths || !e.getShowDeathMessages()
+                    || !visible(e.deathMessage()) || plugin.isExempt(e.getEntity())) return;
+            plugin.forwardMinecraftEventAsync(e.getEntity(), ChatPresentation.death(e), "death");
+        }
+
+        @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+        public void onChat(AsyncChatEvent e) {
+            Player p = e.getPlayer();
+            if (!plugin.chatEnabled || plugin.isExempt(p) || !plugin.chatForwardPlayerMessages) return;
+            if (!e.viewers().containsAll(plugin.onlinePlayersSnapshot())) return;
+            plugin.forwardMinecraftChatAsync(p, ChatPresentation.plain(e.message()));
         }
 
     }

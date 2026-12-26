@@ -9,9 +9,9 @@ import {localImageNames,EXECUTION_IMAGES,LOCAL_IMAGE_PREFIX,kubernetesTelemetryR
 
 const images=Object.fromEntries(localImageNames('all-api').map(name=>[name,`${LOCAL_IMAGE_PREFIX}/${name}:${'a'.repeat(40)}`]));
 function config(){return {schemaVersion:2,clusterId:'11111111-2222-3333-4444-555555555555',clusterName:'taskforge',namespace:'taskforge-v2',dbNamespace:'taskforge-v2-db',releaseId:'r-test',clusterDomain:'cluster.local',k3sVersion:'v1.37.2+k3s1',
- publicUrl:'https://stage.taskforge.example',minecraftEnabled:true,storageNode:'node-a',database:{engine:'pgedge',appName:'taskforge-pg'},apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
+ publicUrl:'https://stage.taskforge.example',minecraftEnabled:true,minecraftServerNode:'node-a',storageNode:'node-a',database:{engine:'pgedge',appName:'taskforge-pg'},apiAccess:[{ip:'10.43.0.1',port:443},{ip:'10.80.0.1',port:6443}],
  sqlImages:{postgres:`postgres@sha256:${'b'.repeat(64)}`,mysql:`mysql@sha256:${'c'.repeat(64)}`},
- nodes:[{name:'node-a',roles:{fullApi:true,compute:true,database:true}},
+ nodes:[{name:'node-a',vpnAddress:'10.80.0.1',roles:{fullApi:true,compute:true,database:true}},
  {name:'node-b',roles:{fullApi:true,compute:true,database:true},computeReplicas:{'cpp-runner':4}},
  {name:'node-c',roles:{fullApi:false,compute:true,database:true}}]};}
 const all=f=>[...f.infra,...f.jobs,...f.apps,...f.web];

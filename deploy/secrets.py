@@ -75,6 +75,20 @@ class Secrets:
                 "Invalid credential: " + file_name)
         return value["password"]
 
+    def minecraft_credentials(self):
+        path = self.state / "minecraft-credentials.json"
+        secret_name = "taskforge-minecraft-secrets"
+        if not path.exists():
+            require(self.get(secret_name) is None,
+                    "Restore the original private credentials for " + secret_name)
+            write_private(path, {"plugin": token_hex(32), "webhook": token_hex(32)})
+        private(path)
+        value = json.loads(path.read_text())
+        require(set(value) == {"plugin", "webhook"} and
+                all(re.fullmatch(r"[a-f0-9]{64}", value[key]) for key in value),
+                "Invalid Minecraft credential inventory")
+        return value
+
     def ensure_all(self):
         path = self.state / "application-credentials.json"
         fields = ("jwt", "internal", "rabbit", "s3Access", "s3Secret", "s3Admin",
@@ -92,6 +106,12 @@ class Secrets:
             "TaskForgeInternalApi__ApiKey": raw["internal"], "TaskForge__InternalKey": raw["internal"],
             "RabbitMq__Password": raw["rabbit"], "RABBITMQ_PASSWORD": raw["rabbit"],
             "S3__AccessKey": raw["s3Access"], "S3__SecretKey": raw["s3Secret"]})
+        if self.c.get("minecraftEnabled"):
+            minecraft = self.minecraft_credentials()
+            self.ensure("taskforge-minecraft-secrets", {
+                "MINECRAFT_PLUGIN_KEY": minecraft["plugin"],
+                "MINECRAFT_WEBHOOK_KEY": minecraft["webhook"],
+            })
         self.ensure("taskforge-s3-secrets", {"S3_ACCESS_KEY": raw["s3Access"], "S3_SECRET_KEY": raw["s3Secret"],
                                                "S3_ADMIN_PASSWORD": raw["s3Admin"]})
         self.ensure("taskforge-sql-secrets", {

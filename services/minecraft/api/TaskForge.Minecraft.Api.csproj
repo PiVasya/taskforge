@@ -9,6 +9,7 @@
     <AssemblyName>TaskForge.Minecraft.Api</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="Services/Chat/advancements.json" LogicalName="TaskForge.Advancements" />
     <PackageReference Include="RabbitMQ.Client" Version="7.2.1" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.8">
       <PrivateAssets>all</PrivateAssets>

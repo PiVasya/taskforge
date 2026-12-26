@@ -83,6 +83,11 @@ def load(path):
     for node in nodes:
         if node["roles"]["fullApi"]:
             require(node["roles"]["database"], "Every full-API node must own its local PostgreSQL primary")
+    minecraft_enabled = c.get("minecraftEnabled", False)
+    require(type(minecraft_enabled) is bool, "minecraftEnabled must be boolean")
+    if minecraft_enabled:
+        require(c.get("minecraftServerNode") in names,
+                "minecraftServerNode must name an existing node when Minecraft is enabled")
     storage = next(n for n in nodes if n["name"] == c["storageNode"])
     require(storage["roles"]["database"], "storageNode must own a PostgreSQL primary")
     endpoint = urlsplit(c.get("apiEndpoint", ""))
