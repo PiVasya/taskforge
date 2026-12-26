@@ -88,7 +88,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
       </div>
       <div className="tf-cluster-header-actions">
         <span className="tf-cluster-updated">Снимок · {dateTime(data?.generatedAt)}</span>
-        <button type="button" className="tf-cluster-button tf-cluster-diagnostics-control" disabled={!data || exporting} onClick={exportLogs}><FileArchive size={15} />{exporting ? `Сбор / загрузка${downloaded ? ` · ${bytes(downloaded)}` : '…'}` : 'Скачать логи ZIP'}</button>
+        {canUpdate && <button type="button" className="tf-cluster-button tf-cluster-diagnostics-control" disabled={!data || exporting} onClick={exportLogs}><FileArchive size={15} />{exporting ? `Сбор / загрузка${downloaded ? ` · ${bytes(downloaded)}` : '…'}` : 'Скачать логи ZIP'}</button>}
         <button type="button" className="tf-cluster-button" onClick={onAuto} aria-pressed={auto}>{auto ? <Pause size={14} /> : <Play size={14} />}{auto ? 'Авто · 10 с' : 'Авто выключено'}</button>
         <button type="button" className="tf-cluster-button" disabled={loading || updating} onClick={onRefresh}><RefreshCw size={15} className={loading ? 'tf-cluster-spin' : ''} />Обновить состояние</button>
         <button type="button" className="tf-cluster-button is-primary" disabled={!canUpdate || updating} onClick={onUpdate}
@@ -127,7 +127,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
           {!nodes.length && <Empty>Узлы не найдены.</Empty>}
         </div>
       </section>
-      {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} topologyNode={selectedAgentNode} pods={pods} onClose={() => setSelectedNodeId(null)} /></div>}
+      {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} topologyNode={selectedAgentNode} pods={pods} canViewLogs={canUpdate} onClose={() => setSelectedNodeId(null)} /></div>}
       <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} onTopologySnapshot={setTopologyState} />
       <DatabaseReplicationFlow topology={topologyState} />
       <section className="tf-cluster-panel">
@@ -136,7 +136,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
           {events.map((event, i) => <tr key={`${event.namespace}/${event.object}/${event.at}/${i}`}><td>{dateTime(event.at)}</td><td>{event.object}<small>{event.namespace}</small></td><td><Tag tone={event.type === 'Warning' ? 'warn' : 'muted'}>{event.reason}</Tag><small>×{event.count}</small></td><td>{event.message}</td></tr>)}
         </tbody></table>{!events.length && <Empty>Событий нет.</Empty>}</div>
       </section>
-      <p className="tf-cluster-muted">ZIP содержит доступные текущие и предыдущие stdout/stderr контейнеров приложения и БД на всех узлах, init-контейнеры, снимок и manifest.json. До 2 МиБ на лог и 256 МиБ суммарно до сжатия. Удалённые Pod, старые ротации и системные журналы хоста недоступны через этот API. Архив может содержать приватные данные — не публикуйте его.</p>
+      {canUpdate && <p className="tf-cluster-muted">ZIP содержит доступные текущие и предыдущие stdout/stderr контейнеров приложения и БД на всех узлах, init-контейнеры, снимок и manifest.json. До 2 МиБ на лог и 256 МиБ суммарно до сжатия. Удалённые Pod, старые ротации и системные журналы хоста недоступны через этот API. Архив может содержать приватные данные — не публикуйте его.</p>}
     </>}
   </div>;
 }

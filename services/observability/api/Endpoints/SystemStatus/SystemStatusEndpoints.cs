@@ -96,9 +96,10 @@ internal static partial class ObservabilityApiEndpoints
                     }, statusCode: StatusCodes.Status503ServiceUnavailable);
                 }
             });
-            app.MapGet("/api/admin/cluster/kubernetes/logs/download", async (KubernetesClusterService service, HttpResponse response, ILoggerFactory logs, CancellationToken ct) =>
+            app.MapGet("/api/admin/cluster/kubernetes/logs/download", async (KubernetesClusterService service, HttpContext http, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
             {
-                response.Headers.CacheControl = "no-store";
+                http.Response.Headers.CacheControl = "no-store";
+                if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
                 try { return await service.DownloadLogsAsync(ct); }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
@@ -108,9 +109,10 @@ internal static partial class ObservabilityApiEndpoints
             });
             app.MapGet("/api/admin/cluster/kubernetes/namespaces/{ns}/pods/{pod}/containers/{container}/logs", async (
                 string ns, string pod, string container, bool? previous, int? tailLines,
-                KubernetesClusterService service, HttpResponse response, ILoggerFactory logs, CancellationToken ct) =>
+                KubernetesClusterService service, HttpContext http, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
             {
-                response.Headers.CacheControl = "no-store";
+                http.Response.Headers.CacheControl = "no-store";
+                if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
                 try { return await service.ReadContainerLogsAsync(ns, pod, container, previous ?? false, tailLines ?? 200, ct); }
                 catch (Exception ex) when (!ct.IsCancellationRequested &&
                     (ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or TimeoutException))

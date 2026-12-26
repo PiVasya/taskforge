@@ -1,4 +1,6 @@
 using System.Net;
+using System.Security.Claims;
+using System.Reflection;
 using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -13,6 +15,21 @@ namespace TaskForge.Observability.Api.Tests;
 
 public sealed class SystemStatusEndpointTests
 {
+    [Theory]
+    [InlineData(null, HttpStatusCode.Forbidden, HttpStatusCode.Forbidden)]
+    [InlineData("Admin", HttpStatusCode.Forbidden, HttpStatusCode.Forbidden)]
+    [InlineData("SuperAdmin", HttpStatusCode.ServiceUnavailable, HttpStatusCode.NotFound)]
+    public async Task Kubernetes_logs_require_super_admin(string? role, HttpStatusCode archiveStatus, HttpStatusCode containerStatus)
+    {
+        await using var fixture = await Fixture.StartAsync(true, role);
+        using var archive = await fixture.Client.GetAsync("/api/admin/cluster/kubernetes/logs/download");
+        using var container = await fixture.Client.GetAsync("/api/admin/cluster/kubernetes/namespaces/default/pods/BAD/containers/app/logs?previous=true");
+        Assert.Equal(archiveStatus, archive.StatusCode);
+        Assert.Equal(containerStatus, container.StatusCode);
+        Assert.True(archive.Headers.CacheControl?.NoStore);
+        Assert.True(container.Headers.CacheControl?.NoStore);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData(false)]
@@ -69,7 +86,7 @@ public sealed class SystemStatusEndpointTests
     {
         public HttpClient Client { get; } = client;
 
-        public static async Task<Fixture> StartAsync(bool? enabled)
+        public static async Task<Fixture> StartAsync(bool? enabled, string? role = null)
         {
             var builder = WebApplication.CreateSlimBuilder();
             builder.Logging.ClearProviders();
@@ -84,6 +101,17 @@ public sealed class SystemStatusEndpointTests
             builder.Services.AddHttpClient();
             if (enabled == true) builder.Services.AddSingleton<KubernetesClusterService>();
             var app = builder.Build();
+            if (role is not null)
+            {
+                // Stand in for the authenticated principal installed by the production middleware.
+                var setVerified = typeof(TaskForgeRequestSecurity).GetMethod("SetVerifiedUser", BindingFlags.NonPublic | BindingFlags.Static)!;
+                app.Use(async (context, next) =>
+                {
+                    var principal = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Role, role)], "test"));
+                    setVerified.Invoke(null, [context, principal]);
+                    await next();
+                });
+            }
             app.MapSystemStatusEndpoints();
             try
             {
