@@ -17,7 +17,7 @@ export const SHORTCUTS = Object.freeze({
   'nav.groups': command('KeyG', 'Группы', 'admin', { shift: true, href: '/admin/groups', role: 'admin' }),
   'nav.adminSolutions': command('KeyR', 'Решения всех участников', 'admin', { shift: true, href: '/admin/solutions', role: 'admin' }),
   'nav.badges': command('KeyB', 'Бейджи', 'admin', { shift: true, href: '/admin/badges', role: 'admin' }),
-  'nav.cluster': command('KeyL', 'Кластер', 'admin', { shift: true, href: '/admin/cluster', role: 'admin' }),
+  'nav.cluster': command('KeyL', 'Кластер', 'admin', { shift: true, href: '/admin/cluster', role: 'superadmin' }),
   'nav.links': command('KeyM', 'Связи Minecraft', 'admin', { shift: true, href: '/admin/minecraft-links', role: 'admin' }),
   'nav.roles': command('KeyF', 'Дополнительные роли', 'admin', { shift: true, href: '/admin/feature-roles', role: 'admin' }),
   'help': command('Slash', 'Справочник сочетаний', 'navigation', { public: true }),
@@ -71,6 +71,7 @@ export function shortcutAllowed(item, state) {
   if (!item) return false;
   if (!item.public && !state.authenticated) return false;
   if (item.role === 'admin' && !state.admin) return false;
+  if (item.role === 'superadmin' && !state.superAdmin) return false;
   if (item.role === 'editor' && !state.editor) return false;
   if (item.role === 'minecraft' && !state.minecraft) return false;
   return true;

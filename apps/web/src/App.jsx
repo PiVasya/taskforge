@@ -4,6 +4,7 @@ import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import ProtectedRoute from './auth/ProtectedRoute';
 import EditorRoute from './auth/EditorRoute';
 import AdminRoute from './auth/AdminRoute';
+import SuperAdminRoute from './auth/SuperAdminRoute';
 import FeatureRoute from './auth/FeatureRoute';
 import RootShell from './app/RootShell';
 import PageMeta from './app/PageMeta';
@@ -105,8 +106,6 @@ export default function App() {
               <Route path="/admin/support/:ticketId" element={<SupportChatPage />} />
               <Route path="/admin/groups" element={<AdminGroupsPage />} />
               <Route path="/admin/feature-roles" element={<AdminFeatureRolesPage />} />
-              <Route path="/admin/cluster" element={<AdminSystemStatusPage />} />
-              <Route path="/admin/system-status" element={<Navigate to="/admin/cluster" replace />} />
               <Route path="/admin/ai" element={<Navigate to="/admin/ai/account-manager" replace />} />
               <Route path="/admin/ai/account-manager" element={<AdminAiAccountManagerPage />} />
               <Route path="/admin/analytics" element={<AdminAnalyticsPage />} />
@@ -114,6 +113,11 @@ export default function App() {
               <Route path="/admin/users" element={<AdminUsersPage />} />
               <Route path="/admin/users/:userId" element={<AdminUserManagementPage />} />
               <Route path="/admin/minecraft-links" element={<AdminMinecraftLinksPage />} />
+            </Route>
+
+            <Route element={<SuperAdminRoute />}>
+              <Route path="/admin/cluster" element={<AdminSystemStatusPage />} />
+              <Route path="/admin/system-status" element={<Navigate to="/admin/cluster" replace />} />
             </Route>
           </Route>
 

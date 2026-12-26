@@ -46,6 +46,7 @@ export function useShellNavigation() {
   const { isAdmin, hasRole } = useEditorMode();
   const { pathname } = useLocation();
   const canUseMinecraft = isAdmin || hasRole('Minecraft');
+  const isSuperAdmin = hasRole('SuperAdmin');
   const supportHref = isAdmin ? '/admin/support' : '/support';
 
   return useMemo(() => {
@@ -166,13 +167,13 @@ export function useShellNavigation() {
             icon: Link2,
             active: active('/admin/minecraft-links'),
           },
-          {
+          ...(isSuperAdmin ? [{
             to: '/admin/cluster',
             label: 'Кластер',
             subtitle: 'Серверы и контейнеры',
             icon: Activity,
             active: active('/admin/cluster'),
-          },
+          }] : []),
           {
             to: '/admin/feature-roles',
             label: 'Доп. роли',
@@ -194,5 +195,5 @@ export function useShellNavigation() {
       adminNav: [...adminPrimaryNav, ...adminSecondaryNav],
       isActive: active,
     };
-  }, [isAuthenticated, canUseMinecraft, isAdmin, pathname, supportHref]);
+  }, [isAuthenticated, canUseMinecraft, isAdmin, isSuperAdmin, pathname, supportHref]);
 }

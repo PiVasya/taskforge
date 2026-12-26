@@ -9,9 +9,11 @@ internal static partial class ObservabilityApiEndpoints
     {
         if (app.Configuration.GetValue("KubernetesTelemetry:Enabled", false))
         {
-            static async Task<IResult> Snapshot(KubernetesClusterService service, HttpResponse response, ILoggerFactory logs, CancellationToken ct)
+            static async Task<IResult> Snapshot(KubernetesClusterService service, HttpContext http, HttpResponse response,
+                IConfiguration cfg, ILoggerFactory logs, CancellationToken ct)
             {
                 response.Headers.CacheControl = "no-store";
+                if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
                 try { return Results.Ok(await service.ReadSnapshotAsync(ct)); }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {

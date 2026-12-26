@@ -97,6 +97,7 @@ export default function ShortcutProvider({ children }) {
   const controller = useRef(null);
   const runtime = useRef(null);
   const permissions = useMemo(() => ({ authenticated: Boolean(isAuthenticated), admin: isAdmin,
+    superAdmin: hasRole('SuperAdmin'),
     editor: canEdit, minecraft: isAdmin || hasRole('Minecraft') }), [isAuthenticated, isAdmin, canEdit, hasRole]);
   runtime.current = { ...permissions, ...settings, pinned, actions: {
     notifications: openCenter, editorMode: toggle,

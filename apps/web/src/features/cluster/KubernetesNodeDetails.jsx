@@ -21,6 +21,7 @@ export default function KubernetesNodeDetails({ node, topologyNode, pods, canVie
   const diskUsedBytes = node.diskUsedBytes ?? host.diskUsed;
   const diskTotalBytes = node.diskTotalBytes ?? host.diskTotal;
   const temperatureC = node.temperatureC ?? host.temperatureC;
+  const cpuSteal = cpuStealPercent(node.cpuStealPercent);
   const running = nodePods.reduce((count, pod) => count + pod.containers.filter(container => container.state === 'running').length, 0);
 
   useEffect(() => () => request.current?.abort(), []);
@@ -70,7 +71,7 @@ export default function KubernetesNodeDetails({ node, topologyNode, pods, canVie
   return <section id="tf-cluster-node-details" className="tf-cluster-panel tf-cluster-node-details" aria-label={`Сервер ${node.id}: запущенные контейнеры`}>
     <div className="tf-cluster-panel-head"><div className="tf-cluster-heading"><Box size={18} /><h2>{node.id}</h2><Tag>{running} запущено</Tag><Tag tone="muted">{nodePods.length} Pod</Tag></div><button type="button" className="tf-cluster-icon" onClick={onClose} aria-label="Закрыть детали сервера"><X size={18} /></button></div>
     <div className="tf-cluster-node-metric-grid">
-      <Metric label="CPU" value={cpuPercent === null || cpuPercent === undefined ? '—' : `${Number(cpuPercent).toFixed(1)}%`} hint={`CPU steal ${cpuStealPercent(node.cpuStealPercent).toFixed(2)}% · ${node.cpuCapacity || host.cpuCount || '—'} vCPU`} />
+      <Metric label="CPU" value={cpuPercent === null || cpuPercent === undefined ? '—' : `${Number(cpuPercent).toFixed(1)}%`} hint={`CPU steal ${cpuSteal.toFixed(2)}% · ${node.cpuCapacity || host.cpuCount || '—'} vCPU`} />
       <Metric label="Оперативная память" value={`${bytes(memoryUsedBytes)} / ${bytes(memoryTotalBytes)}`} hint={`${node.memoryAllocatable || '—'} / ${node.memoryCapacity || '—'} для workload`} />
       <Metric label="Диск узла" value={`${bytes(diskUsedBytes)} / ${bytes(diskTotalBytes)}`} />
       <Metric label="Температура" value={temperatureC === null || temperatureC === undefined ? '—' : `${Number(temperatureC).toFixed(1)} °C`} hint={node.temperatureLabel || undefined} />

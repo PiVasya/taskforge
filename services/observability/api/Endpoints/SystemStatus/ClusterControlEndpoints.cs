@@ -26,6 +26,7 @@ internal static partial class ObservabilityApiEndpoints
     private static async Task<IResult> ReadTopologyAsync(HttpContext http, ObservabilityDbContext db, IConfiguration cfg, CancellationToken ct)
     {
         http.Response.Headers.CacheControl = "no-store";
+        if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
         var state = await db.ClusterControlStates.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1, ct);
         var nodes = ClusterControlModel.Nodes(state);
         var observations = await db.ClusterNodeObservations.AsNoTracking().ToDictionaryAsync(x => x.NodeId, ct);
