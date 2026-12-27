@@ -3,15 +3,34 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cluster import (await_system, k3s_wireguard_dropin, reconcile_core_dns, require_ready_control_planes,
+from cluster import (await_system, ensure_ufw_control_plane, k3s_wireguard_dropin, reconcile_core_dns, require_ready_control_planes,
                      wait_ready, write_k3s_config)
 from kube import Kube
 
 
 class ClusterTests(unittest.TestCase):
+    def test_control_plane_firewall_allows_only_configured_peers(self):
+        nodes = [{'name': name, 'vpnAddress': ip, 'roles': {'controlPlane': cp}}
+                 for name, ip, cp in [('a', '10.80.0.1', True), ('b', '10.80.0.2', True),
+                                      ('c', '10.80.0.4', True), ('d', '10.80.0.6', True),
+                                      ('worker', '10.80.0.7', False)]]
+        c = {'vpnInterface': 'wg-taskforge', 'nodes': nodes}
+        status = ('Status: active\n10.80.0.2 2379/tcp on wg-taskforge ALLOW 10.80.0.1\n'
+                  '10.80.0.2 2380/tcp on wg-taskforge ALLOW 10.80.0.1\n')
+        with patch('cluster.shutil.which', return_value='/usr/sbin/ufw'), \
+             patch('cluster.subprocess.run', return_value=Mock(returncode=0, stdout=status)), \
+             patch('cluster.run') as apply:
+            ensure_ufw_control_plane(c, nodes[1])
+        rules = [call.args[0] for call in apply.call_args_list]
+        self.assertEqual(len(rules), 8)
+        self.assertFalse(any('10.80.0.1' in rule and '2379' in rule for rule in rules))
+        self.assertTrue(any('10.80.0.4' in rule and '2380' in rule for rule in rules))
+        self.assertTrue(any('10.80.0.7' in rule and '6443' in rule for rule in rules))
+        self.assertFalse(any('10.80.0.7' in rule and '2379' in rule for rule in rules))
+
     def test_k3s_units_follow_wireguard_restart_and_start_after_interface(self):
         dropin = k3s_wireguard_dropin("wg-taskforge")
         self.assertIn("Requires=wg-quick@wg-taskforge.service", dropin)

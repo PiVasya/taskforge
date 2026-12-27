@@ -75,8 +75,8 @@ def load(path):
     require(c.get("controlPlaneNode") in names, "controlPlaneNode must name an existing node")
     bootstrap = next(n for n in nodes if n["name"] == c["controlPlaneNode"])
     require(bootstrap["roles"]["controlPlane"], "controlPlaneNode must be an embedded-etcd control-plane node")
-    require(sum(n["roles"]["controlPlane"] for n in nodes) == 3,
-            "Exactly three embedded-etcd control-plane nodes are required")
+    require(sum(n["roles"]["controlPlane"] for n in nodes) in (3, 4),
+            "Exactly three or four embedded-etcd control-plane nodes are required")
     require(c.get("storageNode") in names, "storageNode must name an existing node")
     require(sum(n["roles"]["database"] for n in nodes) == 3, "Exactly three PostgreSQL primary nodes are required")
     require(any(n["roles"]["fullApi"] for n in nodes), "At least one configured full-API node is required")

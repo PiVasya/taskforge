@@ -14,6 +14,9 @@ ROOT = Path(__file__).resolve().parents[2]
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         self.base = json.loads((ROOT / "deploy/cluster.example.json").read_text())
+        # Keep the shared baseline at three voters so both supported topologies
+        # are exercised independently below.
+        self.base["nodes"] = [node for node in self.base["nodes"] if node["name"] != "taskforge-244"]
 
     def write(self, value):
         directory = tempfile.TemporaryDirectory()
@@ -46,11 +49,25 @@ class ConfigTests(unittest.TestCase):
             self.write(value)
         value = copy.deepcopy(self.base)
         value["nodes"][1]["roles"]["controlPlane"] = False
-        with self.assertRaisesRegex(ValueError, "Exactly three embedded-etcd"):
+        with self.assertRaisesRegex(ValueError, "three or four embedded-etcd"):
             self.write(value)
         value = copy.deepcopy(self.base)
         value["namespace"] = "other"
         with self.assertRaisesRegex(ValueError, "taskforge-v2"):
+            self.write(value)
+
+    def test_four_embedded_etcd_control_planes(self):
+        value = copy.deepcopy(self.base)
+        value["nodes"].append({"name": "etcd-4", "vpnAddress": "10.80.0.6",
+                               "roles": {"controlPlane": True, "fullApi": False,
+                                         "compute": False, "database": False}})
+        c = self.write(value)
+        self.assertEqual(sum(n["roles"]["controlPlane"] for n in c["nodes"]), 4)
+        self.assertIn("10.80.0.6", {x["ip"] for x in c["apiAccess"] if x["port"] == 6443})
+        value["nodes"].append({"name": "etcd-5", "vpnAddress": "10.80.0.7",
+                               "roles": {"controlPlane": True, "fullApi": False,
+                                         "compute": False, "database": False}})
+        with self.assertRaisesRegex(ValueError, "three or four embedded-etcd"):
             self.write(value)
 
     def test_bootstrap_is_a_voter_and_additional_compute_node_is_an_agent(self):

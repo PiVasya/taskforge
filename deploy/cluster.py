@@ -226,6 +226,33 @@ def ensure_ufw_flannel(c, n):
         status.stdout += f'\n{expected} ALLOW {peer["vpnAddress"]}'
 
 
+def ensure_ufw_control_plane(c, n):
+    if not n['roles']['controlPlane']:
+        return
+    ufw = shutil.which('ufw')
+    if not ufw:
+        return
+    status = subprocess.run([ufw, 'status'], text=True, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, check=False, timeout=30)
+    if status.returncode or not status.stdout.startswith('Status: active'):
+        return
+    for peer in c['nodes']:
+        if peer['name'] == n['name'] or not peer.get('enabled', True):
+            continue
+        ports = [6443] + ([2379, 2380] if peer['roles']['controlPlane'] else [])
+        for port in ports:
+            expected = f'{port}/tcp on {c["vpnInterface"]}'
+            present = any(expected in line and 'ALLOW' in line and
+                          peer['vpnAddress'] in line.split() and n['vpnAddress'] in line.split()
+                          for line in status.stdout.splitlines())
+            if present:
+                continue
+            run([ufw, 'allow', 'in', 'on', c['vpnInterface'], 'proto', 'tcp',
+                 'from', peer['vpnAddress'], 'to', n['vpnAddress'], 'port', str(port),
+                 'comment', 'TaskForge K3s control plane'], timeout=30)
+            status.stdout += f'\n{n["vpnAddress"]} {expected} ALLOW {peer["vpnAddress"]}'
+
+
 def ensure_firewalld_pod_mesh(c):
     firewall = shutil.which("firewall-cmd")
     if not firewall:
@@ -329,6 +356,7 @@ def ensure_host_network(c, n):
     else:
         run(["systemctl", "enable", service], timeout=30)
     ensure_ufw_flannel(c, n)
+    ensure_ufw_control_plane(c, n)
     ensure_firewalld_pod_mesh(c)
 
 

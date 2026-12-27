@@ -37,7 +37,7 @@
       "roles": {
         "controlPlane": true,
         "fullApi": true,
-        "compute": true,
+        "compute": false,
         "database": true
       },
       "enabled": true,
@@ -52,6 +52,19 @@
         "fullApi": true,
         "compute": true,
         "database": true
+      },
+      "enabled": true,
+      "draining": false
+    },
+    {
+      "name": "taskforge-244",
+      "vpnAddress": "10.80.0.6",
+      "sshHost": "pivasya@10.80.0.6",
+      "roles": {
+        "controlPlane": true,
+        "fullApi": false,
+        "compute": false,
+        "database": false
       },
       "enabled": true,
       "draining": false

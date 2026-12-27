@@ -8,10 +8,11 @@
   pinned K3s server к embedded etcd, при `false` запускает обычный `k3s-agent`.
   В обоих случаях join не применяет TaskForge-ресурсы.
 
-Текущие `taskforge-91`, `taskforge-176` и `fedora` — три etcd voter-а. Кворум — два,
-допускается отказ одного control-plane узла. Дополнительные compute-only ноды не
-добавляются в etcd. `controlPlaneNode` обозначает только начальный bootstrap, а не
-единственный control plane.
+Поддерживаются три или четыре etcd voter-а: кворум составляет соответственно два
+или три. В обоих случаях допускается отказ одного voter-а. Для четырёх voter-ов
+спящая Fedora уже использует этот запас отказоустойчивости. Дополнительные
+compute-only ноды не добавляются в etcd. `controlPlaneNode` обозначает только
+начальный bootstrap; etcd выбирает лидера автоматически.
 
 ## Обновление из панели администратора
 
@@ -54,8 +55,8 @@ etcd-only узлах. Это сохраняет DNS доступным при о
 
 В `cluster.json` замените все адреса, SSH inventory, node names и placeholders.
 Namespace и `controlPlaneNode` должны соответствовать зафиксированной топологии.
-У всех трёх текущих нод установите `roles.controlPlane:true`; у будущих agents —
-`false`. Ровно три control-plane узла обязательны.
+У выбранных трёх или четырёх server-нод установите `roles.controlPlane:true`,
+у agents — `false`. Число PostgreSQL primary при этом остаётся равным трём.
 В `images.json` замените каждый placeholder на immutable GHCR reference из
 успешного CI release: точный 40-символьный commit tag или SHA-256 digest. Runtime
 требует полный согласованный набор образов, а не частичный release.
@@ -138,9 +139,9 @@ Render ничего не применяет. Output directory должна бы�
 
 `--host-only` включает `cluster-init:true` для первого embedded-etcd server, но не
 устанавливает pgEdge и не применяет TaskForge workloads; release images на этом
-этапе не требуются. Полный запуск выполняется после подключения всех трёх нод.
+этапе не требуются. Полный запуск выполняется после подключения всех server-нод.
 Перед apply скрипт требует Ready и Kubernetes-роли `control-plane` + `etcd` у всех
-трёх настроенных server; без этого он останавливается.
+настроенных server; без этого он останавливается.
 
 Скрипт отключает Traefik, ServiceLB и metrics-server, оставляет необходимые K3s
 компоненты и проверяет `kube-system` по `system/allowlist.json`. Он создаёт строго
@@ -164,7 +165,7 @@ PK входящие строки встретят уже существующи�
 импорт production-данных; для него нужен отдельный миграционный шаг с одним
 назначенным writer.
 
-Между тремя server по WireGuard должны быть доступны TCP `2379-2380` для etcd и
+Между всеми server по WireGuard должны быть доступны TCP `2379-2380` для etcd и
 TCP `6443` для Kubernetes API; для Flannel VXLAN между всеми нодами нужен UDP
 `8472`. Не открывайте эти порты в публичный интернет.
 
@@ -187,37 +188,65 @@ Flannel маршруты и VXLAN FDB из актуальных записей K
 отсутствии совпадающего `/var/lib/taskforge/cluster-identity.json` установка на
 таком хосте блокируется. Этот patch не является миграцией текущего live cluster.
 
-## 6. Подключение двух остальных K3s server
+## 6. Присоединение и повышение K3s server
 
-На `taskforge-176` и затем `fedora`, после готовности mesh и с одинаковой копией
-`cluster.json`:
+Для новой ноды, на которой ещё нет K3s agent/server, после готовности mesh и с
+одинаковой копией `cluster.json`:
 
 ```bash
 ( set -Eeuo pipefail; sudo bash deploy/join-node.sh --config deploy/cluster.json --coordinator root@10.80.0.1 --coordinator-port 22 )
 ```
 
-Каждая из этих нод имеет `roles.controlPlane:true`, поэтому получает K3s token по
-SSH без печати в log, записывает `server:https://10.80.0.1:6443`, устанавливает ту
-же pinned версию и запускает `k3s` как дополнительный embedded-etcd server. Она
-не создаёт новый кластер и не применяет TaskForge workloads. Для будущей ноды с
-`controlPlane:false` тот же entrypoint запускает только `k3s-agent`, без etcd.
+При `roles.controlPlane:true` entrypoint получает K3s token по SSH без печати в
+log, подключает pinned K3s server к существующему кластеру и не применяет
+TaskForge workloads. При `false` он запускает обычный `k3s-agent`.
 
-Не превращайте два server в постоянную топологию: etcd требует нечётное число
-voter-ов, а здесь разрешены ровно три. Не запускайте повторно `cluster-init` на
-присоединяемых нодах. После подключения всех нод выполните полный master run на
-bootstrap server:
+Для уже присоединённого TaskForge agent, который нужно сделать etcd voter-ом,
+не меняйте роль и не запускайте `join-node.sh` вслепую. Переход с трёх voter-ов
+на четыре требует трёх здоровых исходных участников, snapshot и освобождённых
+портов TCP `2379-2380` и `6443` на целевой ноде. Если эти порты занимает старый
+Docker etcd, сначала проверьте, что это его ожидаемый single-member кластер, и
+запустите `deploy/isolate-legacy-etcd.sh` на целевом сервере. Скрипт сохраняет
+Compose-конфиг, переносит только публикацию портов legacy etcd на loopback
+`127.0.0.2`, пересоздаёт только этот контейнер и проверяет, что Docker etcd и
+Patroni PostgreSQL снова здоровы. Он не трогает PostgreSQL, его volume, S3 или
+gateway.
+
+Затем включите `roles.controlPlane:true` в `cluster.json` и доставьте конфиг,
+`promote-agent.sh`, `cluster.py`, `config.py` и нужные модули deploy на целевую
+ноду. Сначала выполните безопасный preflight, затем повышение:
+
+```bash
+( set -Eeuo pipefail; sudo bash deploy/promote-agent.sh deploy/cluster.json --preflight )
+( set -Eeuo pipefail; sudo bash deploy/promote-agent.sh deploy/cluster.json )
+```
+
+Скрипт сверяет cluster identity, pinned K3s version, VPN address и свободные
+порты, создаёт root-only backup identity/config/systemd unit, останавливает
+только `k3s-agent`, создаёт `k3s` server unit и ждёт Ready + `control-plane` +
+`etcd`. Он не удаляет datastore и не запускает `cluster-init`. Если startup
+завершился без Ready, не запускайте `join-node.sh`; сначала проверьте quorum и
+membership, затем используйте `--finalize` только после того, как K3s server уже
+здоров. Не удаляйте backup до завершения проверки.
+
+Для четырёх voter-ов нужны три доступных участника. Это позволяет одному узлу
+быть недоступным; если Fedora спит, 91, 176 и 244 должны оставаться доступными
+все вместе. etcd сам выбирает и переизбирает лидера, поэтому 176 может стать
+текущим лидером, но не является постоянным master. `controlPlaneNode` остаётся
+меткой первоначального bootstrap. После проверки всех voter-ов полный
+`init-master.sh` сверяет host/network desired, обновляет labels, устанавливает
+three-primary pgEdge/Spock и применяет ресурсы:
 
 ```bash
 ( set -Eeuo pipefail; sudo bash deploy/init-master.sh --config deploy/cluster.json --images deploy/images.json )
 ```
 
-Он обновит labels, установит three-primary pgEdge/Spock и применит desired.
-
-Все server получают TLS SAN для трёх control-plane VPN addresses, а NetworkPolicy
-разрешает PostgreSQL Pods обращаться к каждому Kubernetes API. При этом настроенный
-`apiEndpoint` остаётся адресом bootstrap server. Это не прозрачный client failover:
-для единого адреса при отказе `taskforge-91` нужен отдельно reviewed VIP или load
-balancer. Не выдавайте один etcd за отказоустойчивость внешнего API endpoint.
+Все server получают TLS SAN для настроенных control-plane VPN addresses, а
+NetworkPolicy разрешает PostgreSQL Pods, updater и observability обращаться к
+каждому Kubernetes API. При этом настроенный `apiEndpoint` остаётся адресом
+bootstrap server. Это не прозрачный client failover: для единого адреса при
+отказе `taskforge-91` нужен отдельно reviewed VIP или load balancer. Не выдавайте
+один etcd за отказоустойчивость внешнего API endpoint.
 
 ## 7. Повторный reconcile и closed-world deletion
 
