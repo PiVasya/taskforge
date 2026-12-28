@@ -42,7 +42,7 @@ test('student runtimes remain isolated and receive neither API nor application c
 
 test('application image inventory is complete and contains no Node Agent',()=>{
  const names=localImageNames('all-api');
- assert.equal(names.length,23);
+ assert.equal(names.length,24);
  assert.ok(!names.includes('node-agent'));
  assert.ok(names.includes('front')&&names.includes('identity-api')&&names.includes('sql-worker'));
 });

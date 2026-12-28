@@ -50,7 +50,10 @@ test('draining removes effective workloads without rejecting preserved computeRe
  assert.ok(disabled);assert.equal(disabled.spec.replicas,0);
  assert.ok(m.apps.some(o=>o.metadata.name==='cpp-runner--node-a'));
  assert.equal(c.nodes[1].computeReplicas['cpp-runner'],4);
- assert.ok(!m.infra.some(o=>o.kind==='Deployment'&&o.metadata.name.startsWith('energy-redis-')&&onlyNode(o)[0]==='node-b'));
+ const preparedEnergyRedis=m.infra.find(o=>o.kind==='Deployment'&&o.metadata.name===energyRedisName('node-b'));
+ assert.ok(preparedEnergyRedis);
+ assert.deepEqual(onlyNode(preparedEnergyRedis),['node-b']);
+ assert.equal(pod(preparedEnergyRedis).nodeSelector['taskforge.io/full-api'],'true');
 });
 
 test('pgEdge release enables the local primary read policy',()=>{
@@ -147,7 +150,7 @@ test('ordinary Redis cache has one isolated local endpoint on every eligible nod
 test('site identity is supplied by the actual node and the gateway overwrites all client site headers',()=>{
  const c=config(),m=buildClusterManifests(c,images);
  const cfg=m.infra.find(o=>o.metadata.name==='taskforge-app-config').data;
- assert.equal(cfg.Cluster__SessionSites,'node-a,node-b');
+ assert.equal(cfg.Cluster__SessionSites,config().nodes.filter(n=>n.roles.database).map(n=>n.name).join(','));
  assert.equal(cfg.Cluster__SessionIdentityPeers,'identity-api-nodes.taskforge-v2.svc.cluster.local');
  const peers=m.infra.find(o=>o.metadata.name==='identity-api-nodes');
  assert.equal(peers.spec.clusterIP,'None');assert.equal(peers.spec.publishNotReadyAddresses,false);
@@ -176,9 +179,10 @@ test('API readiness retains DB check with 15-second steady-state period',()=>{
   assert.equal(c.startupProbe.periodSeconds,5);
  }
 });
-test('all PostgreSQL clients have eligible local database nodes including singleton rating worker',()=>{
+test('full API nodes automatically retain a local primary and storage requires one',()=>{
  const c=config();c.nodes[1].roles.database=false;
- assert.throws(()=>buildClusterManifests(c,images),/full-API node requires/);
+ buildClusterManifests(c,images);
+ assert.equal(c.nodes[1].roles.database,true);
  const s=config();s.nodes[2].roles.database=false;s.storageNode='node-c';
  assert.throws(()=>buildClusterManifests(s,images),/storageNode requires/);
 });
@@ -236,7 +240,10 @@ test('no Node Agent is rendered and only the dedicated app updater gets rollout 
  const observabilityEgress=all(m).find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='observability-local-kube-api');
  assert.deepEqual(updaterEgress.spec.podSelector.matchLabels,{'taskforge.io/cluster-update':'true'});
  assert.deepEqual(updaterEgress.spec.egress,observabilityEgress.spec.egress);
- assert.ok(appRole.rules.every(r=>!r.verbs.includes('patch')));
+ const computeWorkloadNames=config().nodes.flatMap(n=>EXECUTION_IMAGES.map(base=>workloadName(base,n.name))).sort();
+ assert.deepEqual(appRole.rules.filter(r=>r.apiGroups.includes('apps')&&r.verbs.includes('patch')),[
+  {apiGroups:['apps'],resources:['deployments'],resourceNames:computeWorkloadNames,verbs:['patch']}
+ ]);
  assert.ok(roles.every(o=>o.rules.every(r=>!r.verbs.includes('delete'))));
  assert.ok(dbRole.rules.every(r=>!r.verbs.includes('patch')));
 });
@@ -358,7 +365,7 @@ test('safe diagnostics remain enabled in Production while Minecraft can be pause
    assert.equal(gateway.includes(`location ~* ${route}(?:/|$) { return 503; }`),!active);
   for(const o of all(m).filter(pod))for(const container of pod(o).containers){
    const logs=container.env?.find(e=>e.name==='TASKFORGE_DEBUG_LOGS');
-   if(container.name==='minecraft-api')assert.equal(logs?.value,'0');
+   if(container.name==='minecraft-api'||container.name==='support-bot')assert.equal(logs?.value,'0');
    else if(logs)assert.equal(logs.value,'1',o.metadata.name);
    if(EXECUTION_IMAGES.some(n=>o.metadata.name.startsWith(n+'--')))assert.equal(logs?.value,'1',o.metadata.name);
   }
