@@ -17,6 +17,33 @@ const describeError = e => {
 const healthTone = value => value === 'Healthy' || value === 'Bound' ? 'good' : value === 'Unhealthy' || value === 'Lost' ? 'bad' : 'warn';
 const handshake = value => value > 0 ? dateTime(Number(value) * 1000) : 'Не было';
 
+export function useClusterTopology(auto) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const revision = useRef(0);
+  const load = useCallback(async (signal) => {
+    try {
+      const r = await api.get(path, { signal });
+      if (signal?.aborted || r.data.revision < revision.current) return;
+      revision.current = r.data.revision;
+      setData(r.data);
+      setError('');
+    } catch (e) {
+      if (!signal?.aborted && e.response?.status !== 404) {
+        if (Number(e?.response?.status) === 401) emitAuthRequired();
+        setError(describeError(e));
+      }
+    }
+  }, []);
+  useEffect(() => {
+    const c = new AbortController();
+    load(c.signal);
+    const timer = auto ? setInterval(() => load(c.signal), 10000) : null;
+    return () => { c.abort(); if (timer) clearInterval(timer); };
+  }, [auto, load]);
+  return { data, error, setError, revision, load };
+}
+
 function OverviewTab({ node, report }) {
   const host = report.host || {};
   const network = report.network || {};
@@ -68,13 +95,10 @@ function WorkersTab({ node, snapshot, canManage, busy, drafts, setDrafts, change
   </>;
 }
 
-function NetworkDatabaseTab({ node, snapshot }) {
+function NetworkTab({ node }) {
   const report = node.report || {};
   const network = report.network || {};
-  const database = node.databaseReport;
-  const cnpg = (snapshot?.databaseClusters || []).filter(c => c.name.endsWith(`-${node.id}`));
-  return <div className="grid gap-4">
-    <section><h3>Сеть и firewall</h3>
+  return <section className="grid gap-3"><h3>Сеть и firewall</h3>
       <Row label="Hostname / Internal IP">{network.hostname || '—'} · {network.internalIp || '—'}</Row>
       <Row label="WireGuard">{network.vpnInterface || '—'} · {network.vpnAddress || '—'}</Row>
       <Row label="UFW"><Tag tone={network.firewall === 'Status: active' ? 'good' : 'warn'}>{network.firewall || 'Нет данных'}</Tag></Row>
@@ -82,17 +106,7 @@ function NetworkDatabaseTab({ node, snapshot }) {
       <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Peer / Allowed IPs</th><th>Handshake</th><th>RX</th><th>TX</th></tr></thead><tbody>
         {(network.wireGuardPeers || []).map((peer, i) => <tr key={`${peer.endpoint}/${i}`}><th>{peer.endpoint || 'endpoint не задан'}<small>{(peer.allowedIps || []).join(', ') || '—'}</small></th><td>{handshake(peer.latestHandshake)}</td><td>{bytes(peer.receiveBytes)}</td><td>{bytes(peer.transmitBytes)}</td></tr>)}
       </tbody></table>{!network.wireGuardPeers?.length && <Empty>WireGuard peers не получены. Private и preshared keys не собираются и не показываются.</Empty>}</div>
-    </section>
-    <section><h3>pgEdge / Spock</h3>
-      <div className="flex flex-wrap gap-2 mb-2"><Tag tone={healthTone(node.databaseHealth)}>{node.databaseHealth}</Tag><Tag>{dateTime(node.databaseReportedAt)}</Tag>{database && <Tag>{database.database} · {database.version}</Tag>}</div>
-      {database && <p>Primary: <strong>{String(database.primary)}</strong> · Spock nodes: {database.nodeCount} · local node: {database.nodeName}</p>}
-      {errorText(database?.error)}
-      <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Channel</th><th>Статус</th><th>Provider</th><th>Lag</th></tr></thead><tbody>
-        {(database?.channels || []).map(c => <tr key={c.name}><th>{c.name}</th><td><Tag tone={c.status === 'replicating' ? 'good' : 'bad'}>{c.status}</Tag></td><td>{c.providerNode}</td><td>{c.lagSeconds === null || c.lagSeconds === undefined ? '—' : `${Number(c.lagSeconds).toFixed(3)} с`} · {bytes(c.lagBytes)}</td></tr>)}
-      </tbody></table>{!database?.channels?.length && <Empty>Spock channels не получены; freshness и health не подменяются успешным HTTP-ответом.</Empty>}</div>
-    </section>
-    <section><h3>CNPG на этой ноде</h3>{cnpg.map(c => <Row key={c.name} label={c.name}><Tag tone={c.ready ? 'good' : 'warn'}>{c.phase}</Tag> · {c.readyInstances}/{c.instances} · primary {c.currentPrimary || '—'}</Row>)}{!cnpg.length && <p className="tf-cluster-muted">CNPG Cluster не сопоставлен с этой нодой или ещё не получен.</p>}</section>
-  </div>;
+  </section>;
 }
 
 function NodeCard(props) {
@@ -100,41 +114,19 @@ function NodeCard(props) {
   const [tab, setTab] = useState('overview');
   return <article className="tf-cluster-subpanel">
     <div className="tf-cluster-panel-head"><div className="flex items-center gap-2 flex-wrap"><h3>{node.id}</h3><Tag tone="muted">{nodeShortCode(node.id)}</Tag><small>{[node.fullApi && 'Full API', node.compute && 'Compute', node.database && 'Database'].filter(Boolean).join(' · ')} · priority {node.priority}</small></div><Tag dot tone={healthTone(node.health)}>{node.health}</Tag></div>
-    <div className="flex flex-wrap gap-2 my-3" role="tablist" aria-label={`Разделы ${node.id}`}>{[['overview', 'Обзор'], ['workers', 'Воркеры'], ['network', 'Сеть и БД']].map(([id, label]) => <button type="button" role="tab" aria-selected={tab === id} key={id} className={`tf-cluster-button ${tab === id ? 'is-primary' : ''}`} onClick={() => setTab(id)}>{label}</button>)}</div>
+    <div className="flex flex-wrap gap-2 my-3" role="tablist" aria-label={`Разделы ${node.id}`}>{[['overview', 'Обзор'], ['workers', 'Воркеры'], ['network', 'Сеть']].map(([id, label]) => <button type="button" role="tab" aria-selected={tab === id} key={id} className={`tf-cluster-button ${tab === id ? 'is-primary' : ''}`} onClick={() => setTab(id)}>{label}</button>)}</div>
     {tab === 'overview' && <OverviewTab node={node} report={node.report || {}} />}
     {tab === 'workers' && <WorkersTab {...props} />}
-    {tab === 'network' && <NetworkDatabaseTab node={node} snapshot={props.snapshot} />}
+    {tab === 'network' && <NetworkTab node={node} />}
   </article>;
 }
 
-export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, onSelectedNodeReport, onTopologySnapshot }) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
+export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, onSelectedNodeReport }) {
   const [form, setForm] = useState(null);
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState({});
-  const revision = useRef(0);
-  const load = useCallback(async (signal) => {
-    try {
-      const r = await api.get(path, { signal });
-      if (signal?.aborted || r.data.revision < revision.current) return;
-      revision.current = r.data.revision;
-      setData(r.data);
-      setForm(current => current ? { ...current, expectedRevision: r.data.revision } : current);
-      setError('');
-    } catch (e) {
-      if (!signal?.aborted && e.response?.status !== 404) {
-        if (Number(e?.response?.status) === 401) emitAuthRequired();
-        setError(describeError(e));
-      }
-    }
-  }, []);
-  useEffect(() => {
-    const c = new AbortController();
-    load(c.signal);
-    const timer = auto ? setInterval(() => load(c.signal), 10000) : null;
-    return () => { c.abort(); if (timer) clearInterval(timer); };
-  }, [auto, load]);
+  const { data, error, setError, revision, load } = useClusterTopology(auto);
+  useEffect(() => { setForm(current => current ? { ...current, expectedRevision: data?.revision } : current); }, [data?.revision]);
   const change = async (method, url, values, expectedRevision = data?.revision ?? 0, options = {}) => {
     setBusy(true); setError('');
     try {
@@ -149,10 +141,6 @@ export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, o
   const nodes = data?.nodes || emptyNodes;
   const selectedNode = nodes.find(node => node.id === selectedNodeId) || null;
   useEffect(() => { onSelectedNodeReport?.(selectedNode); }, [selectedNode, onSelectedNodeReport]);
-  useEffect(() => {
-    if (data) onTopologySnapshot?.({ nodes, error });
-    else if (error) onTopologySnapshot?.({ nodes: emptyNodes, error });
-  }, [data, error, nodes, onTopologySnapshot]);
   if (!data && !error) return null;
   return <>
     <section className="tf-cluster-panel">

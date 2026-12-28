@@ -117,6 +117,7 @@ export default function App() {
 
             <Route element={<SuperAdminRoute />}>
               <Route path="/admin/cluster" element={<AdminSystemStatusPage />} />
+              <Route path="/admin/cluster/:section" element={<AdminSystemStatusPage />} />
               <Route path="/admin/system-status" element={<Navigate to="/admin/cluster" replace />} />
             </Route>
           </Route>

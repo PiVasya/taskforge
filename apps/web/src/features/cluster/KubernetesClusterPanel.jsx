@@ -1,12 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, Box, Database, FileArchive, Pause, Play, RefreshCw, Server } from 'lucide-react';
+import { NavLink } from 'react-router-dom';
 import { downloadKubernetesLogs } from '../../api/systemStatus';
 import { handleApiError } from '../../utils/handleApiError';
 import { useNotify } from '../../components/notify/NotifyProvider';
 import { Empty, Tag } from './ClusterShared';
 import ClusterResourceCharts from './ClusterResourceCharts';
 import KubernetesNodeDetails from './KubernetesNodeDetails';
-import ClusterTopologyPanel from './ClusterTopologyPanel';
+import ClusterTopologyPanel, { useClusterTopology } from './ClusterTopologyPanel';
 import DatabaseReplicationFlow from './DatabaseReplicationFlow';
 import { bytes, cpuStealPercent, dateTime, nodeShortCode } from './clusterModel';
 
@@ -24,15 +25,28 @@ function Overview({ icon: Icon, label, value, hint, good }) {
   </div>;
 }
 
+const clusterSections = [
+  { id: 'overview', label: 'Обзор', icon: Activity },
+  { id: 'nodes', label: 'Узлы', icon: Server },
+  { id: 'database', label: 'Базы данных', icon: Database },
+  { id: 'events', label: 'События', icon: AlertTriangle },
+];
+
+function DatabaseSection({ auto }) {
+  const { data: topologyData, error: topologyError } = useClusterTopology(auto);
+  const topology = topologyData
+    ? { nodes: topologyData.nodes || [], error: topologyError || null }
+    : topologyError ? { nodes: [], error: topologyError } : null;
+  return <DatabaseReplicationFlow topology={topology} />;
+}
+
 // A real Kubernetes snapshot, not an imitation of the retired HA/Patroni panel.
 // A completed migration Job is not a broken Pod; scaled-down deployments are
 // shown explicitly even when no Pod exists for them.
-export default function KubernetesClusterPanel({ data, loading, updating = false, rolloutProgress, rolloutNotice, error, auto, canUpdate = false, onAuto, onRefresh, onUpdate }) {
+export default function KubernetesClusterPanel({ section = 'overview', data, loading, updating = false, rolloutProgress, rolloutNotice, error, auto, canUpdate = false, onAuto, onRefresh, onUpdate }) {
   const notify = useNotify();
   const [selectedNodeId, setSelectedNodeId] = useState(null);
-  const [activeTab, setActiveTab] = useState('overview');
   const [selectedAgentNode, setSelectedAgentNode] = useState(null);
-  const [topologyState, setTopologyState] = useState(null);
   const [exporting, setExporting] = useState(false);
   const [downloaded, setDownloaded] = useState(0);
   const exportRequest = useRef(null);
@@ -53,12 +67,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const dbReady = data?.databaseClusters?.length > 0 && data.databaseClusters.every(c => c.ready);
   const healthy = !!data && !error && nodes.length > 0 && readyNodes === nodes.length && nodes.every(n => !n.warnings?.length)
     && readyPods === activePods.length && workloadProblems.length === 0 && dbReady;
-  const tabs = [
-    { id: 'overview', label: 'Обзор', icon: Activity },
-    { id: 'nodes', label: 'Узлы', icon: Server, count: nodes.length },
-    { id: 'database', label: 'БД', icon: Database, count: data?.databaseClusters?.length },
-    { id: 'events', label: 'События', icon: AlertTriangle, count: events.length },
-  ];
+  const sectionLabel = clusterSections.find(item => item.id === section)?.label || 'Обзор';
   useEffect(() => {
     if (selectedNodeId && detailsRef.current) detailsRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, [selectedNodeId]);
@@ -92,7 +101,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
     <div className="tf-cluster-page-head">
       <div>
         <div className="tf-cluster-eyebrow"><Activity size={14} /> TASKFORGE / KUBERNETES</div>
-        <h1>Кластер <span className={`tf-cluster-health ${healthy ? 'is-good' : !data ? 'is-muted' : 'is-warn'}`}><i />{healthy ? 'Работает штатно' : !data ? 'Подключение' : 'Требует внимания'}</span></h1>
+        <h1>{section === 'overview' ? 'Кластер' : `Кластер · ${sectionLabel}`} <span className={`tf-cluster-health ${healthy ? 'is-good' : !data ? 'is-muted' : 'is-warn'}`}><i />{healthy ? 'Работает штатно' : !data ? 'Подключение' : 'Требует внимания'}</span></h1>
       </div>
       <div className="tf-cluster-header-actions">
         <span className="tf-cluster-updated">Снимок · {dateTime(data?.generatedAt)}</span>
@@ -112,22 +121,15 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
     {error && <div role="alert" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{error}</div>}
     {rolloutNotice && <div role="status" className="tf-cluster-callout is-warn"><AlertTriangle size={18} />{rolloutNotice}</div>}
     {!data ? <section className="tf-cluster-panel"><Empty>{loading ? 'Получаем состояние Kubernetes…' : 'Kubernetes API недоступен. Проверьте observability-api, RBAC и сеть.'}</Empty></section> : <>
-      <div className="tf-cluster-tabs tf-cluster-main-tabs" role="tablist" aria-label="Разделы кластера" onKeyDown={event => {
-        const current = tabs.findIndex(tab => tab.id === activeTab);
-        const next = event.key === 'ArrowRight' ? (current + 1) % tabs.length
-          : event.key === 'ArrowLeft' ? (current - 1 + tabs.length) % tabs.length
-            : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1;
-        if (next < 0) return;
-        event.preventDefault();
-        const tab = tabs[next];
-        setActiveTab(tab.id);
-        event.currentTarget.querySelector(`#tf-cluster-tab-${tab.id}`)?.focus();
-      }}>
-        {tabs.map(({ id, label, icon: Icon, count }) => <button key={id} id={`tf-cluster-tab-${id}`} type="button" role="tab"
-          aria-selected={activeTab === id} aria-controls={`tf-cluster-panel-${id}`} tabIndex={activeTab === id ? 0 : -1}
-          onClick={() => setActiveTab(id)}><Icon size={15} />{label}{count !== undefined && <Tag tone="muted">{count}</Tag>}</button>)}
-      </div>
-      <section id="tf-cluster-panel-overview" className="tf-cluster-main-panel" role="tabpanel" aria-labelledby="tf-cluster-tab-overview" tabIndex={0} hidden={activeTab !== 'overview'}>
+      <nav className="tf-cluster-tabs tf-cluster-section-nav" aria-label="Страницы кластера">
+        {clusterSections.map(({ id, label, icon: Icon }) => <NavLink key={id} to={id === 'overview' ? '/admin/cluster' : `/admin/cluster/${id}`} end>
+          <Icon size={15} /><span>{label}</span>
+          {id === 'nodes' && <Tag tone="muted">{nodes.length}</Tag>}
+          {id === 'database' && <Tag tone="muted">{data.databaseClusters?.length || 0}</Tag>}
+          {id === 'events' && <Tag tone="muted">{events.length}</Tag>}
+        </NavLink>)}
+      </nav>
+      {section === 'overview' && <div className="tf-cluster-main-content">
         <section className="tf-cluster-overview" aria-label="Сводка Kubernetes">
           <Overview icon={Server} label="Узлы Ready" value={`${readyNodes}/${nodes.length}`} hint="Фактические узлы" good={nodes.length > 0 && readyNodes === nodes.length} />
           <Overview icon={Box} label="Pod сервисов готовы" value={`${readyPods}/${activePods.length}`} hint="Одноразовые Job Pod’ы отдельно" good={readyPods === activePods.length} />
@@ -135,13 +137,13 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
           <Overview icon={Database} label="pgEdge / CNPG" value={dbReady ? 'Готово' : 'Проверить'} hint="CNPG Cluster readiness; Spock показан по нодам" good={dbReady} />
         </section>
         <ClusterResourceCharts nodes={nodes} />
-      </section>
-      <section id="tf-cluster-panel-nodes" className="tf-cluster-main-panel" role="tabpanel" aria-labelledby="tf-cluster-tab-nodes" tabIndex={0} hidden={activeTab !== 'nodes'}>
+      </div>}
+      {section === 'nodes' && <div className="tf-cluster-main-content">
         <section className="tf-cluster-panel">
           <div className="tf-cluster-panel-head"><h2>Серверы</h2><Tag>{nodes.length} узел(ов)</Tag></div>
           <div className="tf-cluster-server-grid">
             {nodes.map(node => (
-              <button key={node.id} type="button" className={`tf-cluster-server-picker${selectedNodeId === node.id ? ' is-selected' : ''}`} onClick={() => { setActiveTab('nodes'); setSelectedNodeId(current => current === node.id ? null : node.id); }} aria-expanded={selectedNodeId === node.id} aria-label={`Открыть подробности ${node.id}`}>
+              <button key={node.id} type="button" className={`tf-cluster-server-picker${selectedNodeId === node.id ? ' is-selected' : ''}`} onClick={() => setSelectedNodeId(current => current === node.id ? null : node.id)} aria-expanded={selectedNodeId === node.id} aria-label={`Открыть подробности ${node.id}`}>
                 <span className="tf-cluster-server-picker-head"><span className="tf-cluster-server-mark"><Server size={18} /></span><span className="tf-cluster-server-picker-name"><strong>{node.id}</strong><span><Tag tone="muted">{nodeShortCode(node.id)}</Tag><Tag tone={node.ready ? 'good' : 'bad'} dot>{node.ready ? 'Ready' : 'NotReady'}</Tag></span></span></span>
                 <span className="tf-cluster-server-picker-metrics">
                   <span><small>CPU</small><strong>{metricPercent(node.cpuPercent)}</strong></span>
@@ -154,20 +156,18 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
           </div>
         </section>
         {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} topologyNode={selectedAgentNode} pods={pods} canViewLogs={canUpdate} onClose={() => setSelectedNodeId(null)} /></div>}
-        <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} onTopologySnapshot={setTopologyState} />
-      </section>
-      <section id="tf-cluster-panel-database" className="tf-cluster-main-panel" role="tabpanel" aria-labelledby="tf-cluster-tab-database" tabIndex={0} hidden={activeTab !== 'database'}>
-        {activeTab === 'database' && <DatabaseReplicationFlow topology={topologyState} />}
-      </section>
-      <section id="tf-cluster-panel-events" className="tf-cluster-main-panel" role="tabpanel" aria-labelledby="tf-cluster-tab-events" tabIndex={0} hidden={activeTab !== 'events'}>
+        <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} />
+      </div>}
+      {section === 'database' && <div className="tf-cluster-main-content"><DatabaseSection auto={auto} /></div>}
+      {section === 'events' && <div className="tf-cluster-main-content">
         <section className="tf-cluster-panel">
           <div className="tf-cluster-panel-head"><h2>Последние события Kubernetes</h2><Tag>{events.length}</Tag></div>
           <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Время</th><th>Объект</th><th>Причина</th><th>Сообщение</th></tr></thead><tbody>
             {events.map((event, i) => <tr key={`${event.namespace}/${event.object}/${event.at}/${i}`}><td>{dateTime(event.at)}</td><td>{event.object}<small>{event.namespace}</small></td><td><Tag tone={event.type === 'Warning' ? 'warn' : 'muted'}>{event.reason}</Tag><small>×{event.count}</small></td><td>{event.message}</td></tr>)}
           </tbody></table>{!events.length && <Empty>Событий нет.</Empty>}</div>
         </section>
-      </section>
-      {canUpdate && <p className="tf-cluster-muted">ZIP содержит доступные текущие и предыдущие stdout/stderr контейнеров приложения и БД на всех узлах, init-контейнеры, снимок и manifest.json. До 2 МиБ на лог и 256 МиБ суммарно до сжатия. Удалённые Pod, старые ротации и системные журналы хоста недоступны через этот API. Архив может содержать приватные данные — не публикуйте его.</p>}
+        {canUpdate && <p className="tf-cluster-muted">ZIP содержит доступные текущие и предыдущие stdout/stderr контейнеров приложения и БД на всех узлах, init-контейнеры, снимок и manifest.json. До 2 МиБ на лог и 256 МиБ суммарно до сжатия. Удалённые Pod, старые ротации и системные журналы хоста недоступны через этот API. Архив может содержать приватные данные — не публикуйте его.</p>}
+      </div>}
     </>}
   </div>;
 }

@@ -188,6 +188,21 @@ const pageMetaRules = [
     description: 'Состояние серверов, контейнеров, образов и HA-кластера TaskForge.',
   },
   {
+    path: '/admin/cluster/nodes',
+    title: 'админ · узлы кластера',
+    description: 'Серверы Kubernetes, роли, нагрузка, Pod и контейнеры TaskForge.',
+  },
+  {
+    path: '/admin/cluster/database',
+    title: 'админ · базы кластера',
+    description: 'Состояние PostgreSQL и каналы репликации Spock между узлами TaskForge.',
+  },
+  {
+    path: '/admin/cluster/events',
+    title: 'админ · события кластера',
+    description: 'Последние события Kubernetes и диагностика кластера TaskForge.',
+  },
+  {
     path: '/admin/minecraft-links',
     title: 'админ · Minecraft связи',
     description: 'Администрирование всех Minecraft-профилей пользователей TaskForge, UUID, баланса и отвязки.',

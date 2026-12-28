@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Navigate, useParams } from 'react-router-dom';
 import { getSystemStatus, getKubernetesClusterRollout, getActiveKubernetesClusterRollout, updateKubernetesCluster } from '../../api/systemStatus';
 import { useAuth } from '../../auth/AuthContext';
 import { emitAuthRequired } from '../../auth/authEvents';
@@ -20,6 +21,8 @@ const wait = (milliseconds, signal) => new Promise(resolve => {
 });
 
 export default function AdminSystemStatusPage() {
+  const { section: routeSection } = useParams();
+  const section = routeSection || 'overview';
   const user = useAuth()?.user;
   const notify = useNotify();
   const [data, setData] = useState(null);
@@ -191,7 +194,9 @@ export default function AdminSystemStatusPage() {
     };
   }, [load, auto]);
 
-  return <KubernetesClusterPanel data={data} loading={loading} updating={updating} error={error} auto={auto}
+  if (routeSection === 'overview' || (routeSection && !['nodes', 'database', 'events'].includes(routeSection))) return <Navigate to="/admin/cluster" replace />;
+
+  return <KubernetesClusterPanel section={section} data={data} loading={loading} updating={updating} error={error} auto={auto}
     rolloutProgress={rolloutProgress} rolloutNotice={rolloutNotice} canUpdate={String(user?.role || '').toLowerCase() === 'superadmin'}
     onAuto={() => setAuto(value => !value)} onRefresh={() => load()} onUpdate={updateCluster} />;
 }
