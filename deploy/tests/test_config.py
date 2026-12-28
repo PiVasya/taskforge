@@ -17,6 +17,8 @@ class ConfigTests(unittest.TestCase):
         # Keep the shared baseline at three voters so both supported topologies
         # are exercised independently below.
         self.base["nodes"] = [node for node in self.base["nodes"] if node["name"] != "taskforge-244"]
+        self.base["fileStoreNodes"] = [name for name in self.base["fileStoreNodes"]
+                                      if name in {node["name"] for node in self.base["nodes"]}]
 
     def write(self, value):
         directory = tempfile.TemporaryDirectory()
@@ -92,10 +94,10 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("10.80.0.5", {x["ip"] for x in c["apiAccess"]})
         self.assertEqual(labels(c, c["nodes"][-1])["taskforge.io/control-plane"], "false")
 
-    def test_exactly_three_primaries_and_no_mutable_installer_pin(self):
+    def test_minimum_three_primaries_and_no_mutable_installer_pin(self):
         value = copy.deepcopy(self.base)
         value["nodes"][2]["roles"]["database"] = False
-        with self.assertRaisesRegex(ValueError, "Exactly three"):
+        with self.assertRaisesRegex(ValueError, "Three or four PostgreSQL primary nodes"):
             self.write(value)
         value = copy.deepcopy(self.base)
         value["k3sInstallScriptSha256"] = "0" * 64
