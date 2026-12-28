@@ -77,9 +77,10 @@ export function validateClusterOptions(c,images){
  const supportBotPrimary=c.supportBotPrimaryNode??(fullApiNodes.find(n=>n.name==='taskforge-176')?.name??fullApiNodes[0]?.name);
  assert(fullApiNodes.some(n=>n.name===supportBotPrimary),'supportBotPrimaryNode must be a configured full-API node');
  const databaseEngine=c.database?.engine;
- assert(databaseEngine==='pgedge','Only the three-primary pgEdge/Spock topology is supported');
+ assert(databaseEngine==='pgedge','Only the three-or-four-primary pgEdge/Spock topology is supported');
  if(databaseEngine==='pgedge'){
-  assert(c.nodes.filter(n=>n.roles.database).length===3,'pgEdge requires exactly three PostgreSQL primary nodes');
+  const databaseNodeCount=c.nodes.filter(n=>n.roles.database).length;
+  assert(databaseNodeCount>=3&&databaseNodeCount<=4,'pgEdge requires three or four PostgreSQL primary nodes');
   assert(fullApiNodes.every(n=>n.roles.database),'Every Full API node must own a local PostgreSQL primary');
   assert(dns(c.database.appName)&&c.database.appName.length<=26,'database.appName must be a DNS name up to 26 characters');
   assert(c.nodes.filter(n=>n.roles.database).every(n=>c.database.appName.length+n.name.length+4<=63),

@@ -2,7 +2,7 @@
 """Manage TaskForge's three-or-four node-local PostgreSQL primaries and Spock links.
 
 Each application node connects only to its matching pgEdge read-write Service.
-Spock carries database changes between the three primary nodes; application
+Spock carries database changes between every configured primary; application
 connections never use a shared service or a remote database fallback.
 """
 from __future__ import annotations
@@ -58,7 +58,7 @@ def load_config(path):
     require(d.get('mode') == 'new',
             'pgEdge bootstrap only creates a new empty target; when importing existing data, '
             'restore each snapshot to exactly one primary after the mesh is ready and let Spock replicate it; '
-            'never restore the same snapshot independently to all three primaries')
+            'never restore the same snapshot independently to all configured primaries')
     require(d.get('chartVersion') == '1.2.0' and d.get('cnpgChartVersion') == '0.30.0'
             and d.get('certManagerVersion') == 'v1.21.3', 'Unreviewed pgEdge operator/chart version')
     require(isinstance(d.get('release'), str) and NAME.fullmatch(d['release']), 'Invalid pgEdge release name')

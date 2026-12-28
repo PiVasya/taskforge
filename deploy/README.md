@@ -186,7 +186,7 @@ Render ничего не применяет. Output directory должна бы�
 
 Скрипт отключает Traefik, ServiceLB и metrics-server, оставляет необходимые K3s
 компоненты и проверяет `kube-system` по `system/allowlist.json`. Он создаёт строго
-`taskforge-v2` и `taskforge-v2-db`, запускает reviewed three-primary pgEdge/Spock
+`taskforge-v2` и `taskforge-v2-db`, запускает reviewed three-or-four-primary pgEdge/Spock
 и применяет desired в порядке infra → migrations → APIs → web.
 Для больших разовых транзакций Spock sender/receiver timeout выставлен в 30 минут:
 короткий таймаут может оборвать `spock_output` callback до commit и заставить
@@ -276,7 +276,7 @@ membership, затем используйте `--finalize` только посл
 текущим лидером, но не является постоянным master. `controlPlaneNode` остаётся
 меткой первоначального bootstrap. После проверки всех voter-ов полный
 `init-master.sh` сверяет host/network desired, обновляет labels, устанавливает
-three-primary pgEdge/Spock и применяет ресурсы:
+three-or-four-primary pgEdge/Spock и применяет ресурсы:
 
 ```bash
 ( set -Eeuo pipefail; sudo bash deploy/init-master.sh --config deploy/cluster.json --images deploy/images.json )

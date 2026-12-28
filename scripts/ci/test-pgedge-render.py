@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the checked-in pgEdge configuration renders a three-primary Spock mesh."""
+"""Verify the checked-in pgEdge configuration renders a three-or-four-primary Spock mesh."""
 from __future__ import annotations
 
 import ast
@@ -52,9 +52,9 @@ def main() -> int:
 
     pg_edge = values["pgEdge"]
     nodes = pg_edge["nodes"]
-    require(len(nodes) == 3, "the rendered topology must contain exactly three PostgreSQL primaries")
+    require(3 <= len(nodes) <= 4, "the rendered topology must contain three or four PostgreSQL primaries")
     names = [node["name"] for node in nodes]
-    require(len(set(names)) == 3, "primary node names must be distinct")
+    require(len(set(names)) == len(nodes), "primary node names must be distinct")
     require(pg_edge["initSpock"] is True, "rendered values must enable Spock initialization")
 
     cluster_names = []
@@ -82,7 +82,7 @@ def main() -> int:
         if expression.get("key") == "cnpg.io/cluster"
     )
     require(sorted(selector_values) == sorted(cluster_names),
-            "database isolation policy must select exactly the three primaries")
+            "database isolation policy must select exactly the configured primaries")
     database_peer_rules = [
         rule for rule in spec.get("egress", [])
         if any("namespaceSelector" in target for target in rule.get("to", []))
@@ -98,7 +98,7 @@ def main() -> int:
         for port in rule.get("ports", [])
     ), "the pgEdge policy must not expose TCP 5433")
 
-    print("PASS: three single-instance PostgreSQL primaries, active Spock initialization, and isolated mesh policy.")
+    print(f"PASS: {len(nodes)} single-instance PostgreSQL primaries, active Spock initialization, and isolated mesh policy.")
     return 0
 
 

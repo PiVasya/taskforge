@@ -131,7 +131,7 @@ def load(path):
                 "gatewayNodePort requires a valid port and gatewayProxyCidrs")
     database = c.get("database", {})
     require(database.get("engine") == "pgedge" and database.get("mode") == "new",
-            "The only supported database topology is a new three-primary pgEdge/Spock mesh")
+            "The only supported database topology is a new three-or-four-primary pgEdge/Spock mesh")
     dns(database.get("appName"), "database.appName")
     require(len(database["appName"]) <= 26, "database.appName is too long")
     for node in nodes:
