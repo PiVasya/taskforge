@@ -98,7 +98,8 @@ class Kube:
             prefix = "/api/" + api_version
         items = []
         continuation = None
-        for _ in range(20):
+        seen_continuations = set()
+        while True:
             query = {"limit": "200"}
             if continuation:
                 query["continue"] = continuation
@@ -125,7 +126,9 @@ class Kube:
             continuation = (result.get("metadata") or {}).get("continue")
             if not continuation:
                 return items
-        raise ValueError("Metadata inventory exceeded 20 bounded pages for " + resource)
+            require(continuation not in seen_continuations,
+                    "Metadata inventory repeated a continuation token for " + resource)
+            seen_continuations.add(continuation)
 
     def delete_exact(self, item):
         """DELETE with a server-enforced UID precondition, not name-only kubectl delete."""

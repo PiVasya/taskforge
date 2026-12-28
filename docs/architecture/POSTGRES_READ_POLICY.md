@@ -1,7 +1,7 @@
 # PostgreSQL read and write consistency
 
-Scope: clean K3s / three-primary pgEdge/Spock topology. Каждый full-API узел
-использует собственный PostgreSQL primary.
+Scope: clean K3s / pgEdge-Spock topology rendered from configured database
+nodes. Каждый full-API узел использует собственный PostgreSQL primary.
 
 ## Policy
 
@@ -22,7 +22,7 @@ session revocation, конфиденциальные specs, verdict ownership, l
 
 ## Репликация и границы
 
-Spock соединяет три независимых primary логической репликацией. Локальная запись не
+Spock соединяет настроенные независимые primary логической репликацией. Локальная запись не
 означает мгновенную видимость на двух других нодах. Нельзя описывать эту топологию
 как один синхронный PostgreSQL cluster, Patroni failover или глобальную distributed
 transaction.
@@ -35,7 +35,7 @@ routing. При изменении схемы сначала применяют�
 
 - EF model drift и migration history для всех 11 service databases;
 - disposable pgEdge/PostgreSQL migrations, writes/reads и advisory locks;
-- реальный three-primary Spock replication и catch-up;
+- реальную Spock replication и catch-up между настроенными primary;
 - поведение при недоступной локальной БД и при задержке репликации;
 - отсутствие non-primary read routing и remote database fallback в rendered desired;
 - сохранение pool/session semantics после reconnect, COMMIT, ROLLBACK и cancellation.

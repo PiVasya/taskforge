@@ -60,6 +60,7 @@ internal sealed class KubernetesClusterService
     private static readonly TimeSpan MetricHistoryRetention = TimeSpan.FromHours(1);
     private const int MetricHistoryMaxSamplesPerNode = 720;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private static readonly JsonSerializerOptions CompactJsonOptions = new(JsonSerializerDefaults.Web);
 
     internal static string[] ReadNamespaceConfiguration(IConfiguration configuration)
     {
@@ -231,7 +232,7 @@ internal sealed class KubernetesClusterService
     internal async Task ApplyComputeReplicasAsync(string nodeId, string baseName, int replicas, CancellationToken ct)
     {
         if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" }.Contains(baseName, StringComparer.Ordinal) ||
-            !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) || replicas is < 0 or > 16)
+            !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) || replicas < 0)
             throw new InvalidOperationException("Invalid compute workload request.");
         var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(baseName + "--" + nodeId)}";
         var workload = await GetObjectAsync(path, ct);
@@ -1104,7 +1105,7 @@ internal sealed class KubernetesClusterService
             foreach (var property in annotationsElement.EnumerateObject())
                 if (property.Value.ValueKind == JsonValueKind.String)
                     annotations[property.Name] = property.Value.GetString() ?? string.Empty;
-        annotations[RolloutStateAnnotation] = JsonSerializer.Serialize(state, JsonOptions);
+        annotations[RolloutStateAnnotation] = JsonSerializer.Serialize(state, CompactJsonOptions);
         var patch = JsonContent.Create(new object[]
         {
             new { op = "test", path = "/metadata/resourceVersion", value = resourceVersion },
@@ -1132,7 +1133,7 @@ internal sealed class KubernetesClusterService
 
     private static bool IsValidRolloutState(RolloutState? state) =>
         state is not null && state.UpdateId is not null && Regex.IsMatch(state.UpdateId, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant) &&
-        (state.Phase is "running" or "succeeded" or "failed") && state.Targets is { Length: > 0 and <= 500 } &&
+        (state.Phase is "running" or "succeeded" or "failed") && state.Targets is { Length: > 0 } &&
         state.WorkloadCount == state.Targets.Length && state.Completed >= 0 && state.Completed <= state.WorkloadCount &&
         state.Targets.All(target => target is not null &&
             ((target.Resource, target.Kind) is ("deployments", "Deployment") or ("daemonsets", "DaemonSet") or ("statefulsets", "StatefulSet")) &&
@@ -1154,6 +1155,7 @@ internal sealed class KubernetesClusterService
     private async Task<JsonElement[]> ListAsync(string path, CancellationToken ct)
     {
         var items = new List<JsonElement>();
+        var seenContinuations = new HashSet<string>(StringComparer.Ordinal);
         string? next = null;
         do
         {
@@ -1168,7 +1170,8 @@ internal sealed class KubernetesClusterService
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
             items.AddRange(Items(document.RootElement, "items").Select(x => x.Clone()));
             next = Text(Field(document.RootElement, "metadata"), "continue");
-            if (items.Count > 10_000) throw new InvalidOperationException("Kubernetes inventory exceeds the configured bound.");
+            if (!string.IsNullOrEmpty(next) && !seenContinuations.Add(next))
+                throw new InvalidOperationException("Kubernetes inventory repeated a continuation token.");
         } while (!string.IsNullOrEmpty(next));
         return items.ToArray();
     }

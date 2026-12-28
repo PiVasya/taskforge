@@ -171,8 +171,8 @@ internal static partial class ObservabilityApiEndpoints
         ObservabilityDbContext db, KubernetesClusterService kubernetes, IConfiguration cfg, CancellationToken ct)
     {
         if (!IsSuperAdmin(http, cfg)) return Task.FromResult<IResult>(Results.StatusCode(StatusCodes.Status403Forbidden));
-        if (!ClusterControlModel.ComputeNames.Contains(workload) || request.Replicas is < 1 or > 16)
-            return Task.FromResult<IResult>(Results.BadRequest(new { code = "INVALID_COMPUTE_REPLICAS", message = "Разрешены только известные compute workloads и 1–16 реплик." }));
+        if (!ClusterControlModel.ComputeNames.Contains(workload) || request.Replicas < 1)
+            return Task.FromResult<IResult>(Results.BadRequest(new { code = "INVALID_COMPUTE_REPLICAS", message = "Укажите положительное число реплик для известного compute workload." }));
         var effectiveReplicas = request.Replicas;
         return ChangeTopologyAsync(request.ExpectedRevision, "compute-scale", nodeId, http, db, cfg, ct, (state, nodes) =>
         {

@@ -1,12 +1,15 @@
 # TaskForge — clean file-driven K3s
 
-This branch targets **one K3s cluster** with three control-plane servers, one
-embedded-etcd cluster, one scheduler and one service network. `taskforge-91`,
-`taskforge-176` and `fedora` are all etcd voters; `taskforge-91` is only the
-initial bootstrap server. Additional compute-only nodes join as agents and never
-join etcd. Application and database namespaces are exactly `taskforge-v2` and
-`taskforge-v2-db`. Three voters require a quorum of two and tolerate one failed
-control-plane node; a two-node etcd configuration is not supported.
+This branch targets **one horizontally expandable K3s cluster** with a
+configuration-defined number of control-plane servers, embedded-etcd voters,
+compute agents and service endpoints. `controlPlaneNode` identifies only the
+initial bootstrap server; it is not a permanent leader. Compute-only nodes join
+as agents and never join etcd. Application and database namespaces are exactly
+`taskforge-v2` and `taskforge-v2-db`. The etcd quorum is derived from the
+configured voter count (`floor(N / 2) + 1`). HA configuration requires at least
+three voters; there is no configured upper node-count cap. Add one voter at a
+time with a healthy quorum and a saved pre-change snapshot. The local
+`promote-agent.sh --preflight` does not verify remote quorum or snapshot state.
 
 The old `devops/cluster`, `tools/k3s` and legacy K8s deployment managers were
 intentionally removed. Do not restore their reconcilers, strict
@@ -18,10 +21,12 @@ CI never deploys onto hosts.
 
 - `deploy/init-master.sh` runs only on `controlPlaneNode`, the bootstrap server.
   It installs the pinned minimal K3s server with `cluster-init:true`, creates the
-  two namespaces, reconciles node labels, installs the reviewed pgEdge topology,
+  two namespaces, reconciles node labels, installs the pgEdge topology rendered
+  from configured database nodes,
   renders/applies desired and then performs explicit closed-world enforcement.
   For a fresh bootstrap, `--host-only` prepares only K3s/namespaces so the other
-  nodes can join; the ordinary master run follows after all three servers exist.
+  nodes can join; full reconcile follows after all configured control-plane
+  nodes are Ready.
 - `deploy/join-node.sh` runs on every other node. For `roles.controlPlane:true`
   it starts another pinned K3s server with `server:<bootstrap API>` and joins the
   same embedded etcd cluster. For `controlPlane:false` it starts `k3s-agent`.
@@ -64,7 +69,8 @@ relationship. Unknown kinds block mutation. Secrets, PVC/PV, StatefulSets and
 other stateful/sensitive objects are never automatically deleted.
 
 `taskforge-v2-db` is never pruned by this generic enforcer. Only
-`deploy/database/manage.py` owns its reviewed three-primary pgEdge installation.
+`deploy/database/manage.py` owns its pgEdge installation, rendered from the
+configured database nodes.
 `kube-system` is checked against `deploy/system/allowlist.json`; system resources
 are not automatically deleted. K3s system resources are expected and are not
 TaskForge garbage. Traefik, ServiceLB and metrics-server are disabled; CoreDNS,
@@ -94,9 +100,9 @@ provide a reachable endpoint or a separately reviewed relay.
 
 ## Database and object storage
 
-The target is exactly three separate pgEdge/PostgreSQL clusters, one per database
-node, `instances=1`, three primaries and Spock full mesh. Each full-API node uses
-its matching local primary Service. Do not simplify this to one PostgreSQL or a
+The target is one separate pgEdge/PostgreSQL primary per configured database
+node, `instances=1`, connected by Spock full mesh. Each full-API node uses its
+matching local primary Service. Do not simplify this to one PostgreSQL or a
 Patroni failover cluster. PostgreSQL/Spock is separate from the K3s embedded etcd
 control plane and does not store application data in etcd.
 

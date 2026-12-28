@@ -2,7 +2,8 @@
 
 All-api includes SQLite, PostgreSQL and MySQL. SQLite runs inside sql-worker;
 PostgreSQL and MySQL are independent educational sandbox Deployments and internal
-ClusterIP Services, never the application's three-primary pgEdge/Spock databases.
+ClusterIP Services, never the application's pgEdge/Spock databases. Database
+primary count follows the configured database nodes.
 The full runtime refuses to be ready until all three SQL providers register
 working engine profiles.
 

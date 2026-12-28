@@ -1,13 +1,16 @@
 # TaskForge — чистый file-driven K3s
 
-Ветка `cluster-v2` описывает один K3s-кластер с одним control plane, общим API,
-scheduler и service network. Application namespace — `taskforge-v2`, database
-namespace — `taskforge-v2-db`. Старый TaskForge/`develop`/production-стек этой
-моделью не управляется.
+Ветка `cluster-v2` описывает один расширяемый K3s-кластер с несколькими
+control-plane/etcd участниками, общим Kubernetes API, scheduler и service
+network. Первый сервер — только bootstrap; etcd сам выбирает текущего лидера.
+Application namespace — `taskforge-v2`, database namespace — `taskforge-v2-db`.
+Число узлов и pgEdge primary задаётся конфигурацией. Старый
+TaskForge/`develop`/production-стек этой моделью не управляется.
 
 Начните с [практического порядка запуска](../../deploy/README.md). Деплой
-выполняется только явно: главный скрипт на control plane и скрипт подключения
-на agent. CI/CD не подключается к серверам.
+выполняется только явно: bootstrap-скрипт, последовательное присоединение
+control-plane/etcd и agent-узлов, затем повторный reconcile. CI/CD не подключается
+к серверам.
 
 ## Архитектура
 

@@ -86,7 +86,6 @@ internal sealed class ClusterDatabaseTelemetryWorker(IServiceScopeFactory scopes
             var lagBytes = reader.IsDBNull(4) ? (long?)null : checked((long)reader.GetDecimal(4));
             channels.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), lagSeconds, lagBytes));
         }
-        if (channels.Count > 16) throw new InvalidOperationException("Unexpected Spock channel count.");
         return new(nodeName, version, database, primary, nodeCount, channels.ToArray(), now, null);
     }
 

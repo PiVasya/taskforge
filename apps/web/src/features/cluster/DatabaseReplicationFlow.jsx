@@ -73,8 +73,8 @@ function buildGraph(topologyNodes) {
   const entries = [...byId.values()];
   const centerX = 440;
   const centerY = 250;
-  const radiusX = entries.length <= 1 ? 0 : Math.min(350, 125 + entries.length * 38);
-  const radiusY = entries.length <= 1 ? 0 : Math.min(190, 75 + entries.length * 22);
+  const radiusX = entries.length <= 1 ? 0 : 125 + entries.length * 38;
+  const radiusY = entries.length <= 1 ? 0 : 75 + entries.length * 22;
   const positions = new Map(entries.map((node, index) => {
     const angle = -Math.PI / 2 + (Math.PI * 2 * index / entries.length);
     return [node.id, { x: centerX + radiusX * Math.cos(angle) - NODE_WIDTH / 2, y: centerY + radiusY * Math.sin(angle) - NODE_HEIGHT / 2 }];
@@ -150,7 +150,7 @@ export default function DatabaseReplicationFlow({ topology }) {
         : <>
           {topology.error && <div className="tf-cluster-db-flow-warning" role="status">Показан последний полученный снимок. Обновить данные сейчас не удалось: {topology.error}</div>}
           <div className="tf-cluster-db-flow-canvas" aria-label="Направления репликации между базами данных">
-            <ReactFlow nodes={graph.nodes} edges={graph.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView fitViewOptions={{ padding: 0.2 }} minZoom={0.35} maxZoom={1.35}
+            <ReactFlow nodes={graph.nodes} edges={graph.edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} fitView fitViewOptions={{ padding: 0.2 }} minZoom={0.12} maxZoom={1.35}
               nodesDraggable={false} nodesConnectable={false} elementsSelectable={false} nodesFocusable={false} edgesFocusable={false}
               zoomOnDoubleClick={false} proOptions={{ hideAttribution: true }}>
               <Background gap={24} size={1} color="var(--cl-grid)" />

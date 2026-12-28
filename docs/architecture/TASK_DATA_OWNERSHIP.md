@@ -1,9 +1,10 @@
 # TaskForge K3s: single owner of attempts
 
 **Decision (2026-11-20): retain Solutions API and move test/math attempts out of Tasks.**
-This branch targets a new three-primary pgEdge/PostgreSQL installation, not an
-automatic migration from production or a historical deployment. No production
-backfill is implied. The source keeps the existing code/SQL/image submission owner
+This branch targets a new pgEdge/PostgreSQL installation whose primary count is
+derived from the configured database nodes, not an automatic migration from
+production or a historical deployment. No production backfill is implied. The
+source keeps the existing code/SQL/image submission owner
 (Solutions), and moves test/math attempt persistence to Solutions.
 
 ## One owner per data category
@@ -18,7 +19,8 @@ backfill is implied. The source keeps the existing code/SQL/image submission own
 | Rating, badges, quotas, administrative result feed | Solutions API | rating tables, `AdminSolutionFeedEvents` |
 | Running code and SQL | Execution API | execution jobs/results, not user submissions |
 
-Each of the three pgEdge primaries hosts **separate logical service databases** with the same ownership boundaries.
+Each configured pgEdge primary hosts **separate logical service databases** with
+the same ownership boundaries.
 `taskforge_k3s_tasks` has no attempt or admin-feed tables in the *target EF
 model*. `taskforge_k3s_solutions` is the only source of truth for user results.
 

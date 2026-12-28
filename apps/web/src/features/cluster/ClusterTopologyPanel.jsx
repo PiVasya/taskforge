@@ -55,10 +55,10 @@ function WorkersTab({ node, snapshot, canManage, busy, drafts, setDrafts, change
         const key = `${node.id}/${w.base}`;
         const configured = node.computeReplicas?.[w.base] ?? (w.desired > 0 ? w.desired : 1);
         const value = drafts[key] ?? configured;
-        const invalid = !Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 16;
+        const invalid = !Number.isSafeInteger(Number(value)) || Number(value) < 1;
         return <tr key={w.name}><th>{w.base}<small>{w.name} · {w.namespace}</small></th>
           <td>{w.ready} / {w.desired}<small>{w.current ? 'ObservedGeneration актуален' : 'Контроллер ещё применяет изменение'}</small></td>
-          <td>{canManage ? <input className="tf-cluster-button" aria-label={`Реплики ${w.base} на ${node.id}`} type="number" min="1" max="16" value={value} disabled={busy} onChange={e => setDrafts(old => ({ ...old, [key]: e.target.value }))} /> : configured}</td>
+          <td>{canManage ? <input className="tf-cluster-button" aria-label={`Реплики ${w.base} на ${node.id}`} type="number" min="1" value={value} disabled={busy} onChange={e => setDrafts(old => ({ ...old, [key]: e.target.value }))} /> : configured}</td>
           <td>{canManage && <div className="flex flex-wrap gap-2">
             <button type="button" className="tf-cluster-button" disabled={busy || invalid} onClick={() => change('put', `${path}/nodes/${encodeURIComponent(node.id)}/compute/${encodeURIComponent(w.base)}`, { replicas: Number(value) }, undefined, { draftKey: key, closeForm: false })}>Применить</button>
             <button type="button" className="tf-cluster-button" disabled={busy || !node.enabled || node.draining || !node.compute} onClick={() => change('post', `${path}/nodes/${encodeURIComponent(node.id)}/compute/${encodeURIComponent(w.base)}/restart`, {}, undefined, { closeForm: false })}>Перезапустить</button>

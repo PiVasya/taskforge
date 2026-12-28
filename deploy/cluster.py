@@ -634,6 +634,15 @@ def command_join(args):
     require(n["name"] != c["controlPlaneNode"], "The bootstrap control-plane host must use init-master")
     local_vpn(c, n)
     mode = "server" if n["roles"]["controlPlane"] else "agent"
+    service = "k3s" if mode == "server" else "k3s-agent"
+    active = subprocess.run(["systemctl", "is-active", "--quiet", service], check=False).returncode == 0
+    if mode == "server" and not active:
+        # Check every local address before writing TaskForge identity or
+        # firewall/config state. A legacy Docker listener may bind the public
+        # interface rather than localhost or the VPN address.
+        for port in (2379, 2380, 6443):
+            listeners = run(["ss", "-H", "-ltn", f"sport = :{port}"], capture=True, timeout=10).strip()
+            require(not listeners, f"TCP {port} is already listening on this host; inspect it before joining this control-plane")
     guard_host(c, n, mode)
     ensure_host_network(c, n)
     coordinator = args.coordinator or c["controlPlaneNode"] + "@" + c["controlPlaneNode"]
@@ -649,15 +658,44 @@ def command_join(args):
     else:
         write_private(token_path, token + "\n")
     config_changed = write_k3s_config(c, n, mode)
-    service = "k3s" if mode == "server" else "k3s-agent"
-    active = subprocess.run(["systemctl", "is-active", "--quiet", service], check=False).returncode == 0
     if not active:
         install_k3s(c, mode)
     elif config_changed:
         run(["systemctl", "restart", service], timeout=120)
     run(["systemctl", "is-active", "--quiet", service], timeout=30)
-    role = "embedded-etcd control-plane server" if mode == "server" else "agent"
-    print("PASS: K3s " + role + " is active. No TaskForge workload was applied by this node.")
+    deadline = time.monotonic() + 180
+    last_issue = "Kubernetes has not registered the node yet"
+    while True:
+        try:
+            raw = run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p",
+                       str(args.coordinator_port), coordinator, "sudo", "-n", "k3s", "kubectl",
+                       "get", "node", n["name"], "-o", "json"], capture=True, timeout=30)
+            current = json.loads(raw)
+            conditions = current.get("status", {}).get("conditions", [])
+            ready = any(item.get("type") == "Ready" and item.get("status") == "True" for item in conditions)
+            has_expected_ip = any(item.get("type") == "InternalIP" and item.get("address") == n["vpnAddress"]
+                                  for item in current.get("status", {}).get("addresses", []))
+            labels = current.get("metadata", {}).get("labels", {})
+            roles_ready = (mode != "server" or
+                           labels.get("node-role.kubernetes.io/control-plane") == "true" and
+                           labels.get("node-role.kubernetes.io/etcd") == "true")
+            if ready and has_expected_ip and roles_ready:
+                role = "embedded-etcd control-plane server" if mode == "server" else "agent"
+                print("PASS: K3s " + role + " joined and the Kubernetes Node is Ready. "
+                      "No TaskForge workload was applied by this node.")
+                return
+            if not ready:
+                last_issue = "Kubernetes Node is not Ready"
+            elif not has_expected_ip:
+                last_issue = "Kubernetes Node has no expected VPN InternalIP"
+            else:
+                last_issue = "control-plane/etcd role labels are missing"
+        except (ValueError, json.JSONDecodeError) as error:
+            last_issue = str(error)[:300]
+        if time.monotonic() >= deadline:
+            role = "control-plane/etcd" if mode == "server" else "agent"
+            raise ValueError(f"K3s {role} service is active, but {n['name']} did not join Ready within 180 seconds: {last_issue}")
+        time.sleep(2)
 
 
 def command_host_network(args):

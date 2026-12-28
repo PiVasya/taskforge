@@ -47,7 +47,7 @@ toolchain нельзя считать успешной проверкой.
 
 **Repository & Kubernetes validation:** откройте первый failing step. Проверьте
 missing/forbidden paths, duplicate desired identity, image inventory, namespaces,
-pgEdge three-primary topology и migration ownership. Не отключайте branch/layout
+pgEdge node-derived topology и migration ownership. Не отключайте branch/layout
 или release-boundary checks ради зелёного статуса.
 
 **.NET/API или runtime tests:** исправляйте конкретный failed project/test. Матрица
