@@ -84,10 +84,10 @@ internal static partial class ClusterControlModel
         values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && RestartRegex().IsMatch(x.Value));
     internal static bool ValidNode(string id, ClusterNodeUpdate request, IReadOnlyList<ClusterNodeConfig> nodes)
         => ValidId(id) && request.ExpectedRevision >= 0 && request.Priority is >= 0 and <= 10000
-            && (request.FullApi || request.Compute || request.Database)
+            && (request.FullApi || request.Compute || request.Database || !request.Enabled || request.Draining)
             && ValidComputeReplicas(request.ComputeReplicas)
-            && (request.FullApi ? ValidOrigin(request.OriginIp) : string.IsNullOrEmpty(request.OriginIp))
-            && (!request.FullApi || !nodes.Any(x => x.Id != id && x.OriginIp == request.OriginIp));
+            && (string.IsNullOrEmpty(request.OriginIp) || ValidOrigin(request.OriginIp))
+            && (string.IsNullOrEmpty(request.OriginIp) || !nodes.Any(x => x.Id != id && x.OriginIp == request.OriginIp));
     private static bool Bounded(string? value, int max = 512) => value is null || value.Length <= max;
     private static bool ValidHost(HostReport? host) => host is null ||
         host.CpuPercent is null or >= 0 and <= 100 && host.CpuCount is null or >= 1 and <= 4096
@@ -140,7 +140,7 @@ internal static partial class ClusterControlModel
     {
         if (observation is null || observation.ReportedAt > now || now - observation.ReportedAt > ReportFreshness) return "Unknown";
         var report = JsonSerializer.Deserialize<DatabaseReport>(observation.ReportJson, Json);
-        if (report is null || report.Error is not null || !report.Primary || report.NodeCount != 3 || report.Channels is null || report.Channels.Length != 2) return "Unhealthy";
+        if (report is null || report.Error is not null || !report.Primary || report.NodeCount < 3 || report.Channels is null || report.Channels.Length != report.NodeCount - 1) return "Unhealthy";
         return report.Channels.All(x => x.Status == "replicating") ? "Healthy" : "Unhealthy";
     }
 }

@@ -101,6 +101,43 @@ function executionWorker(){
   envSecret('InternalApi__Key','InternalApi__Key'),envSecret('Redis__ConnectionString','Redis__ConnectionString')];
  return d;
 }
+function supportBotWorkload(){
+ const d=dep('support-bot',execImage('support-bot'),8080,{local:true,memory:'512Mi',ready:'/health/ready'});
+ const pod=d.spec.template.spec,c=pod.containers[0];
+ d.spec.replicas=1;
+ // Telegram long-poll and the support delivery loops must never overlap during an update.
+ d.spec.strategy={type:'Recreate'};
+ pod.enableServiceLinks=false;
+ pod.automountServiceAccountToken=false;
+ pod.terminationGracePeriodSeconds=20;
+ pod.tolerations=[
+  {key:'node.kubernetes.io/not-ready',operator:'Exists',effect:'NoExecute',tolerationSeconds:45},
+  {key:'node.kubernetes.io/unreachable',operator:'Exists',effect:'NoExecute',tolerationSeconds:45}
+ ];
+ pod.securityContext={runAsNonRoot:true,runAsUser:1654,runAsGroup:1654,fsGroup:1654,seccompProfile:{type:'RuntimeDefault'}};
+ c.securityContext=security(1654);
+ c.resources={requests:{cpu:'50m',memory:'128Mi','ephemeral-storage':'64Mi'},limits:{cpu:'500m',memory:'512Mi','ephemeral-storage':'512Mi'}};
+ c.startupProbe={httpGet:{path:'/health/ready',port:'http'},periodSeconds:5,timeoutSeconds:4,failureThreshold:60};
+ c.readinessProbe={httpGet:{path:'/health/ready',port:'http'},periodSeconds:10,timeoutSeconds:4,failureThreshold:2};
+ c.livenessProbe={tcpSocket:{port:'http'},periodSeconds:15,timeoutSeconds:3,failureThreshold:4};
+ c.envFrom=[{configMapRef:{name:'taskforge-app-config'}}];
+ c.env=[
+  {name:'ASPNETCORE_URLS',value:'http://+:8080'},
+  {name:'HOME',value:'/tmp'},{name:'TMPDIR',value:'/tmp'},{name:'TASKFORGE_DEBUG_LOGS',value:'0'},
+  {name:'Services__SupportApi',value:'http://support-api:8080'},
+  {name:'Services__IdentityApi',value:'http://identity-api:8080'},
+  envSecret('InternalApi__Key','InternalApi__Key'),
+  envSecret('Redis__ConnectionString','Redis__ConnectionString','taskforge-node-cache-redis'),
+  envSecret('ConnectionStrings__Redis','ConnectionStrings__Redis','taskforge-node-cache-redis'),
+  envSecret('Telegram__BotToken','SUPPORT_BOT_TOKEN','taskforge-support-bot-secrets'),
+  envSecret('SUPPORT_BOT_TOKEN','SUPPORT_BOT_TOKEN','taskforge-support-bot-secrets'),
+  envSecret('SUPPORT_BOT_GROUP_ID','SUPPORT_BOT_GROUP_ID','taskforge-support-bot-secrets'),
+  {name:'AiAccessTelemetry__GatewayLogTailEnabled',value:'false'}
+ ];
+ pod.volumes=[tmpVolume];
+ c.volumeMounts=[{name:'tmp',mountPath:'/tmp'}];
+ return [d,svc('support-bot',8080)];
+}
 function sqlProvider(engine,image){
  const pg=engine==='postgres', name=pg?'sql-postgres':'sql-mysql', port=pg?5432:3306;
  const args=pg?['-c','shared_buffers=64MB','-c','max_connections=32','-c','fsync=off','-c','full_page_writes=off','-c','log_min_error_statement=panic','-c','log_error_verbosity=terse']:
@@ -615,6 +652,7 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  }
  if(profile==='all-api'){
   infra.push(...sqlProvider('postgres',sqlImages.postgres),...sqlProvider('mysql',sqlImages.mysql));
+  apps.push(...supportBotWorkload());
   apps.push(...isolatedRuntime('code-analyzer',{uid:1000,analyzer:true}),
    ...LANGUAGE_RUNNERS.flatMap(name=>isolatedRuntime(name,{signed:true,interactive:name!=='javascript-runner',memory:name==='pascal-runner'?'1536Mi':'1Gi'})),
    ...isolatedRuntime('image-analyzer',{memory:'4Gi',ready:'/health'}),executionWorker(),sqlWorker());

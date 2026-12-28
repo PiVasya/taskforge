@@ -30,6 +30,8 @@ internal sealed class KubernetesClusterService
     private readonly Func<CancellationToken, Task<string>> readToken;
     private readonly string[] _namespaces;
     private readonly string _clusterName;
+    private readonly string _clusterId;
+    private readonly string _databaseClusterPrefix;
     private readonly string _databaseEngine;
     private readonly object _hostMetricsGate = new();
     private readonly Dictionary<string, HostCpuCounterSample> _hostCpuCounters = new(StringComparer.Ordinal);
@@ -45,6 +47,8 @@ internal sealed class KubernetesClusterService
         this.readToken = readToken;
         _namespaces = ReadNamespaceConfiguration(configuration);
         _clusterName = configuration["KubernetesTelemetry:ClusterName"] ?? string.Empty;
+        _clusterId = configuration["KubernetesTelemetry:ClusterId"] ?? string.Empty;
+        _databaseClusterPrefix = configuration["KubernetesTelemetry:DatabaseClusterPrefix"] ?? "taskforge-pg";
         _databaseEngine = ReadDatabaseEngine(configuration);
     }
 
@@ -109,6 +113,8 @@ internal sealed class KubernetesClusterService
 
     internal sealed record Container(string Name, string Image, bool Ready, int Restarts, string State, string? Reason, bool Init, bool Ephemeral = false);
     internal sealed record NodeMetricSample(DateTimeOffset At, double? CpuPercent, double? CpuStealPercent, long? MemoryUsedBytes, long? MemoryTotalBytes);
+    internal sealed record ClusterNodeRoleSnapshot(string Id, bool FullApi, bool Compute, bool Database,
+        bool DatabaseReady, bool Ready, bool Schedulable, string? OriginIp);
     internal sealed record NodeExporterMetricSample(double? TotalCpuSeconds, double? IdleCpuSeconds, double? StealCpuSeconds, double? TemperatureC, string? TemperatureLabel);
     private sealed record HostCpuCounterSample(DateTimeOffset At, double TotalCpuSeconds, double IdleCpuSeconds, double StealCpuSeconds);
     internal sealed record Pod(string Namespace, string Name, string? NodeName, string Phase, bool Ready, string? OwnerKind, string? OwnerName,
@@ -144,6 +150,156 @@ internal sealed class KubernetesClusterService
     internal sealed class RolloutConflictException(string message)
         : Exception(message)
     { }
+
+    internal async Task<ClusterNodeRoleSnapshot[]> ReadClusterNodeRolesAsync(CancellationToken ct)
+    {
+        if (!Regex.IsMatch(_clusterId, @"\A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z", RegexOptions.CultureInvariant) ||
+            !Regex.IsMatch(_databaseClusterPrefix, @"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException("Cluster role reconciliation is not configured for this cluster.");
+
+        var nodeItems = await ListAsync("api/v1/nodes", ct);
+        var databaseItems = await ListAsync($"apis/postgresql.cnpg.io/v1/namespaces/{Uri.EscapeDataString(_namespaces[1])}/clusters", ct);
+        var databases = databaseItems.Select(item =>
+        {
+            var metadata = Field(item, "metadata");
+            var name = Text(metadata, "name") ?? string.Empty;
+            var nodeId = name.StartsWith(_databaseClusterPrefix + "-", StringComparison.Ordinal)
+                ? name[(_databaseClusterPrefix.Length + 1)..] : string.Empty;
+            var desired = Int(Field(item, "spec"), "instances", 1);
+            var ready = Int(Field(item, "status"), "readyInstances");
+            var phase = Text(Field(item, "status"), "phase") ?? string.Empty;
+            return (NodeId: nodeId, Ready: desired > 0 && ready >= desired &&
+                phase.Contains("healthy", StringComparison.OrdinalIgnoreCase));
+        }).Where(x => x.NodeId.Length > 0).ToDictionary(x => x.NodeId, StringComparer.Ordinal);
+
+        var result = new List<ClusterNodeRoleSnapshot>();
+        foreach (var item in nodeItems)
+        {
+            var metadata = Field(item, "metadata");
+            var id = Text(metadata, "name");
+            var labels = Field(metadata, "labels");
+            if (id is null || Text(labels, "taskforge.io/member") != "true" ||
+                Text(labels, "taskforge.io/cluster-id") != _clusterId) continue;
+            var database = databases.TryGetValue(id, out var databaseState);
+            var status = Field(item, "status");
+            var ready = Items(status, "conditions").Any(condition => Text(condition, "type") == "Ready" &&
+                Text(condition, "status") == "True");
+            var schedulable = !Bool(Field(item, "spec"), "unschedulable");
+            var address = Items(status, "addresses").FirstOrDefault(candidate => Text(candidate, "type") == "ExternalIP");
+            var origin = Text(address, "address");
+            result.Add(new(id, Text(labels, "taskforge.io/full-api") == "true",
+                Text(labels, "taskforge.io/compute") == "true", database,
+                database && databaseState.Ready, ready, schedulable, origin));
+        }
+        return result.OrderBy(x => x.Id, StringComparer.Ordinal).ToArray();
+    }
+
+    internal async Task ApplyClusterNodeRolesAsync(string nodeId, bool fullApi, bool compute, bool enabled,
+        bool draining, IReadOnlyDictionary<string, int>? computeReplicas, CancellationToken ct)
+    {
+        var inventory = await ReadClusterNodeRolesAsync(ct);
+        var node = inventory.SingleOrDefault(x => x.Id == nodeId)
+            ?? throw new InvalidOperationException("The selected node is not a member of this TaskForge cluster.");
+        if (fullApi && !node.DatabaseReady)
+            throw new InvalidOperationException("Full API requires a healthy local PostgreSQL primary on this node.");
+
+        var effectiveFullApi = fullApi && enabled && !draining;
+        var effectiveCompute = compute && enabled && !draining;
+        await ApplyComputeReplicasAsync(nodeId, effectiveCompute, computeReplicas, ct);
+
+        var path = $"api/v1/nodes/{Uri.EscapeDataString(nodeId)}";
+        var current = await GetObjectAsync(path, ct);
+        var metadata = Field(current, "metadata");
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["taskforge.io/full-api"] = effectiveFullApi ? "true" : "false",
+            ["taskforge.io/compute"] = effectiveCompute ? "true" : "false",
+            ["taskforge.io/database"] = node.Database ? "true" : "false"
+        };
+        var patch = JsonContent.Create(new
+        {
+            metadata = new { resourceVersion = Text(metadata, "resourceVersion"), labels },
+            spec = new { unschedulable = !enabled || draining }
+        }, mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, patch);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Kubernetes rejected role changes with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    internal async Task ApplyComputeReplicasAsync(string nodeId, string baseName, int replicas, CancellationToken ct)
+    {
+        if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" }.Contains(baseName, StringComparer.Ordinal) ||
+            !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) || replicas is < 0 or > 16)
+            throw new InvalidOperationException("Invalid compute workload request.");
+        var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(baseName + "--" + nodeId)}";
+        var workload = await GetObjectAsync(path, ct);
+        var labels = Field(Field(workload, "metadata"), "labels");
+        var templateLabels = Field(Field(Field(Field(workload, "spec"), "template"), "metadata"), "labels");
+        if (Text(labels, "taskforge.io/node") != nodeId || Text(templateLabels, "taskforge.io/node") != nodeId || Text(templateLabels, "app") != baseName)
+            throw new InvalidOperationException("Compute workload ownership does not match the selected node.");
+        var patch = JsonContent.Create(new { spec = new { replicas } }, mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, patch);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Kubernetes rejected the worker scale request with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    internal async Task RestartComputeWorkloadAsync(string nodeId, string baseName, string restartMarker, CancellationToken ct)
+    {
+        if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" }.Contains(baseName, StringComparer.Ordinal) ||
+            !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) ||
+            !Regex.IsMatch(restartMarker, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException("Invalid compute restart request.");
+        var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(baseName + "--" + nodeId)}";
+        var workload = await GetObjectAsync(path, ct);
+        var labels = Field(Field(workload, "metadata"), "labels");
+        var templateLabels = Field(Field(Field(Field(workload, "spec"), "template"), "metadata"), "labels");
+        if (Text(labels, "taskforge.io/node") != nodeId || Text(templateLabels, "taskforge.io/node") != nodeId || Text(templateLabels, "app") != baseName)
+            throw new InvalidOperationException("Compute workload ownership does not match the selected node.");
+        var patch = JsonContent.Create(new { spec = new { template = new { metadata = new { annotations = new Dictionary<string, string> { ["taskforge.io/restart-request"] = restartMarker } } } } },
+            mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, patch);
+        using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Kubernetes rejected the worker restart request with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    private async Task ApplyComputeReplicasAsync(string nodeId, bool enabled, IReadOnlyDictionary<string, int>? configured,
+        CancellationToken ct)
+    {
+        var pathPrefix = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/";
+        foreach (var baseName in new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" })
+        {
+            var name = baseName + "--" + nodeId;
+            JsonElement workload;
+            try { workload = await GetObjectAsync(pathPrefix + Uri.EscapeDataString(name), ct); }
+            catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+            {
+                if (!enabled) continue;
+                throw new InvalidOperationException($"Compute workload {name} has not been installed by the current release.");
+            }
+            var metadata = Field(workload, "metadata");
+            var templateMetadata = Field(Field(Field(workload, "spec"), "template"), "metadata");
+            var templateLabels = Field(templateMetadata, "labels");
+            if (Text(Field(metadata, "labels"), "taskforge.io/node") != nodeId ||
+                Text(templateLabels, "taskforge.io/node") != nodeId || Text(templateLabels, "app") != baseName)
+                throw new InvalidOperationException($"Compute workload {name} is not owned by the selected node.");
+            var defaultReplicas = baseName is "cpp-runner" or "csharp-runner" or "java-runner" or "python-runner" or "pascal-runner" ? 2 : 1;
+            var replicas = 0;
+            if (enabled) replicas = configured is not null && configured.TryGetValue(baseName, out var saved) ? saved : defaultReplicas;
+            var patch = JsonContent.Create(new { spec = new { replicas } },
+                mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+            using var client = clients.CreateClient(ClientName);
+            using var request = await RequestAsync(pathPrefix + Uri.EscapeDataString(name), ct, HttpMethod.Patch, patch);
+            using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
+            if (!response.IsSuccessStatusCode)
+                throw new HttpRequestException($"Kubernetes rejected compute role changes with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+        }
+    }
 
     private const string RolloutStateAnnotation = "taskforge.io/cluster-rollout";
     private static readonly TimeSpan RolloutHeartbeatExpiry = TimeSpan.FromMinutes(5);

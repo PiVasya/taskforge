@@ -15,7 +15,14 @@
   "clusterDNS": "10.53.0.10",
   "minecraftEnabled": true,
   "minecraftServerNode": "taskforge-176",
+  "supportBotPrimaryNode": "taskforge-176",
   "storageNode": "taskforge-91",
+  "fileStoreNodes": [
+    "taskforge-91",
+    "taskforge-176",
+    "fedora",
+    "taskforge-244"
+  ],
   "nodes": [
     {
       "name": "taskforge-91",
@@ -26,6 +33,9 @@
         "fullApi": true,
         "compute": true,
         "database": true
+      },
+      "computeReplicas": {
+        "image-analyzer": 0
       },
       "enabled": true,
       "draining": false
@@ -49,9 +59,12 @@
       "sshHost": "pivasya@10.80.0.4",
       "roles": {
         "controlPlane": true,
-        "fullApi": true,
+        "fullApi": false,
         "compute": true,
         "database": true
+      },
+      "computeReplicas": {
+        "image-analyzer": 0
       },
       "enabled": true,
       "draining": false
@@ -62,9 +75,21 @@
       "sshHost": "pivasya@10.80.0.6",
       "roles": {
         "controlPlane": true,
-        "fullApi": false,
-        "compute": false,
-        "database": false
+        "fullApi": true,
+        "compute": true,
+        "database": true
+      },
+      "computeReplicas": {
+        "cpp-runner": 1,
+        "csharp-runner": 1,
+        "java-runner": 1,
+        "python-runner": 1,
+        "pascal-runner": 1,
+        "javascript-runner": 1,
+        "code-analyzer": 1,
+        "image-analyzer": 0,
+        "execution-worker": 1,
+        "sql-worker": 1
       },
       "enabled": true,
       "draining": false

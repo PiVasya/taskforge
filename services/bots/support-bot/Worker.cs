@@ -14,13 +14,14 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private TelegramBotClient? _bot;
+    private volatile bool _telegramReady;
     private long _supportGroupId;
     private long _aiAccessChatId;
     private readonly ConcurrentDictionary<string, byte> _deliveredClusterEvents = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _deliveredClusterSemantics = new(StringComparer.Ordinal);
     private readonly object _clusterSemanticGate = new();
 
-    public bool TelegramReady => _bot != null;
+    public bool TelegramReady => _telegramReady;
 
     public async Task<bool> SendClusterEventAsync(ClusterEventNotification evt, CancellationToken ct)
     {
@@ -102,18 +103,22 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
             _aiAccessChatId = _supportGroupId;
         }
 
-        _bot = new TelegramBotClient(token);
+        var bot = new TelegramBotClient(token);
         try
         {
-            await _bot.DeleteWebhookAsync(cancellationToken: stoppingToken);
+            await bot.GetMeAsync(cancellationToken: stoppingToken);
+            await bot.DeleteWebhookAsync(cancellationToken: stoppingToken);
         }
         catch (Exception ex)
         {
-            logger.LogWarning("Failed to delete Telegram webhook before polling start.");
+            logger.LogWarning("Telegram bot startup validation failed. Exception type: {ExceptionType}", ex.GetType().Name);
+            throw;
         }
 
         var receiverOptions = new ReceiverOptions { AllowedUpdates = Array.Empty<UpdateType>() };
-        _bot.StartReceiving(HandleUpdateAsync, HandleErrorAsync, receiverOptions, cancellationToken: stoppingToken);
+        _bot = bot;
+        bot.StartReceiving(HandleUpdateAsync, HandleErrorAsync, receiverOptions, cancellationToken: stoppingToken);
+        _telegramReady = true;
         logger.LogInformation("Support Telegram bot started. Support group id: {GroupId}", _supportGroupId);
 
         }
@@ -137,6 +142,8 @@ public sealed class Worker(ILogger<Worker> logger, IHttpClientFactory httpClient
 
             await Task.Delay(TimeSpan.FromSeconds(PollIntervalSeconds()), stoppingToken);
         }
+        _telegramReady = false;
+        _bot = null;
     }
 
 

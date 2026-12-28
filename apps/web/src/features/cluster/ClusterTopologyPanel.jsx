@@ -6,7 +6,7 @@ import { bytes, dateTime, duration, nodeShortCode } from './clusterModel';
 
 const path = '/api/admin/cluster/topology';
 const emptyNodes = [];
-const emptyNode = { id: '', fullApi: true, compute: true, database: true, enabled: true, draining: false, priority: 100, originIp: '', rotateToken: false };
+const computeNames = ['execution-worker', 'sql-worker', 'code-analyzer', 'image-analyzer', 'cpp-runner', 'csharp-runner', 'java-runner', 'python-runner', 'pascal-runner', 'javascript-runner'];
 const errorText = value => value ? <pre role="alert" className="tf-cluster-callout is-warn tf-cluster-error-text">{value}</pre> : null;
 const describeError = e => {
   const code = e?.response?.data?.code;
@@ -44,11 +44,12 @@ function OverviewTab({ node, report }) {
   </>;
 }
 
-function WorkersTab({ node, canManage, busy, token, drafts, setDrafts, change }) {
-  const workloads = (node.report?.workloads || []).filter(w => w.editable && w.base);
-  if (!workloads.length) return <Empty>Агент ещё не передал разрешённые compute Deployments этой ноды.</Empty>;
+function WorkersTab({ node, snapshot, canManage, busy, drafts, setDrafts, change }) {
+  const workloads = (snapshot?.workloads || []).filter(w => w.kind === 'Deployment' && computeNames.some(base => w.name === `${base}--${node.id}`))
+    .map(w => ({ ...w, base: computeNames.find(base => w.name === `${base}--${node.id}`), current: true }));
+  if (!workloads.length) return <Empty>Для этой ноды вычислительные Deployments не установлены.</Empty>;
   return <>
-    <p className="tf-cluster-muted">Кнопки меняют desired-state и поколение конфигурации. Node Agent применяет изменение со своей CAS-проверкой. При draining фактические реплики равны нулю, а настроенное число сохраняется.</p>
+      <p className="tf-cluster-muted">Изменение применяется прямо к Deployment этой ноды. При отключении вычислений реплики становятся нулём, а настроенное число сохраняется.</p>
     <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Worker</th><th>Ready / фактически</th><th>Desired реплики</th><th>Действия</th></tr></thead><tbody>
       {workloads.map(w => {
         const key = `${node.id}/${w.base}`;
@@ -57,10 +58,10 @@ function WorkersTab({ node, canManage, busy, token, drafts, setDrafts, change })
         const invalid = !Number.isInteger(Number(value)) || Number(value) < 1 || Number(value) > 16;
         return <tr key={w.name}><th>{w.base}<small>{w.name} · {w.namespace}</small></th>
           <td>{w.ready} / {w.desired}<small>{w.current ? 'ObservedGeneration актуален' : 'Контроллер ещё применяет изменение'}</small></td>
-          <td>{canManage ? <input className="tf-cluster-button" aria-label={`Реплики ${w.base} на ${node.id}`} type="number" min="1" max="16" value={value} disabled={busy || !!token} onChange={e => setDrafts(old => ({ ...old, [key]: e.target.value }))} /> : configured}</td>
+          <td>{canManage ? <input className="tf-cluster-button" aria-label={`Реплики ${w.base} на ${node.id}`} type="number" min="1" max="16" value={value} disabled={busy} onChange={e => setDrafts(old => ({ ...old, [key]: e.target.value }))} /> : configured}</td>
           <td>{canManage && <div className="flex flex-wrap gap-2">
-            <button type="button" className="tf-cluster-button" disabled={busy || !!token || invalid} onClick={() => change('put', `${path}/nodes/${encodeURIComponent(node.id)}/compute/${encodeURIComponent(w.base)}`, { replicas: Number(value) }, undefined, { draftKey: key, closeForm: false })}>Применить</button>
-            <button type="button" className="tf-cluster-button" disabled={busy || !!token || !node.enabled || node.draining || !node.compute} onClick={() => change('post', `${path}/nodes/${encodeURIComponent(node.id)}/compute/${encodeURIComponent(w.base)}/restart`, {}, undefined, { closeForm: false })}>Restart</button>
+            <button type="button" className="tf-cluster-button" disabled={busy || invalid} onClick={() => change('put', `${path}/nodes/${encodeURIComponent(node.id)}/compute/${encodeURIComponent(w.base)}`, { replicas: Number(value) }, undefined, { draftKey: key, closeForm: false })}>Применить</button>
+            <button type="button" className="tf-cluster-button" disabled={busy || !node.enabled || node.draining || !node.compute} onClick={() => change('post', `${path}/nodes/${encodeURIComponent(node.id)}/compute/${encodeURIComponent(w.base)}/restart`, {}, undefined, { closeForm: false })}>Перезапустить</button>
           </div>}</td></tr>;
       })}
     </tbody></table></div>
@@ -110,7 +111,6 @@ export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, o
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [form, setForm] = useState(null);
-  const [token, setToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [drafts, setDrafts] = useState({});
   const revision = useRef(0);
@@ -136,11 +136,10 @@ export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, o
     return () => { c.abort(); if (timer) clearInterval(timer); };
   }, [auto, load]);
   const change = async (method, url, values, expectedRevision = data?.revision ?? 0, options = {}) => {
-    setBusy(true); setError(''); setToken('');
+    setBusy(true); setError('');
     try {
       const r = await api.request({ method, url, data: { ...values, expectedRevision } });
       revision.current = Math.max(revision.current, r.data.revision);
-      if (r.data.agentToken) setToken(r.data.agentToken);
       if (options.draftKey) setDrafts(old => { const next = { ...old }; delete next[options.draftKey]; return next; });
       if (options.closeForm !== false) setForm(null);
       await load();
@@ -157,30 +156,28 @@ export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, o
   if (!data && !error) return null;
   return <>
     <section className="tf-cluster-panel">
-      <div className="tf-cluster-panel-head"><h2>Физические ноды · Node Agent</h2><button type="button" className="tf-cluster-button" disabled={busy} onClick={() => load()}>Обновить</button></div>
+      <div className="tf-cluster-panel-head"><h2>Управление серверами</h2><button type="button" className="tf-cluster-button" disabled={busy} onClick={() => load()}>Обновить</button></div>
       <div className="tf-cluster-detail-content grid gap-3">
         {error && <div role="alert" className="tf-cluster-callout is-warn">{error}</div>}
         {data && <>
-          <p>DNS Controller: <strong>{data.controllerNodeId || 'не назначен'}</strong> · {data.dnsMode} · ревизия {data.revision}</p>
-          {data.canManage && <div className="flex flex-wrap gap-2">
-            <button type="button" className="tf-cluster-button" disabled={busy || !!token} onClick={() => setForm({ ...emptyNode, expectedRevision: data.revision })}>Добавить ноду</button>
-            {['Off', 'DryRun', 'Auto'].map(mode => <button type="button" key={mode} className="tf-cluster-button" disabled={busy || mode === data.dnsMode || (mode === 'Auto' && !data.allowDnsWrites) || !!token} onClick={() => change('post', `${path}/dns-mode`, { mode })}>{mode}</button>)}
-          </div>}
-          <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Нода</th><th>Origin / роли</th><th>Поколение</th><th>Действия</th></tr></thead><tbody>
-            {nodes.map(n => <tr key={n.id}><th>{n.id}<small>{dateTime(n.reportedAt)}</small></th><td>{n.originIp || 'private only'}<small>{[n.fullApi && 'API', n.compute && 'Compute', n.database && 'DB'].filter(Boolean).join(' / ')}</small></td><td>{n.appliedGeneration || 0} / {n.generation}</td><td>{data.canManage && <div className="flex flex-wrap gap-2"><button type="button" className="tf-cluster-button" disabled={busy || !!token} onClick={() => setForm({ ...n, rotateToken: false, originalId: n.id, expectedRevision: data.revision })}>Изменить</button><button type="button" className="tf-cluster-button" disabled={busy || !!token || n.id === data.controllerNodeId || !n.fullApi || !n.enabled || n.draining} onClick={() => change('post', `${path}/controller`, { controllerNodeId: n.id })}>Назначить DNS Controller</button></div>}</td></tr>)}
+          <p>Роли применяются прямо к нодам K3s. БД показывается по фактическому состоянию CNPG; включить Full API без готовой локальной БД нельзя. Ревизия {data.revision}.</p>
+          <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Сервер</th><th>Желаемая роль</th><th>Фактическая роль</th><th>Локальная БД</th><th>Действие</th></tr></thead><tbody>
+            {nodes.map(n => <tr key={n.id}><th>{n.id}<small>{n.appliedRoles?.ready ? 'K3s Ready' : 'K3s не Ready'}{n.appliedRoles && ` · ${n.appliedRoles.schedulable ? 'принимает Pods' : 'cordoned'}`}</small></th><td>{[n.fullApi && 'Full API', n.compute && 'Вычисления', n.database && 'PostgreSQL'].filter(Boolean).join(' · ') || 'Дополнительные роли выключены'}</td><td>{[n.appliedRoles?.fullApi && 'Full API', n.appliedRoles?.compute && 'Вычисления', n.appliedRoles?.database && 'PostgreSQL'].filter(Boolean).join(' · ') || 'Дополнительные роли выключены'}</td><td><Tag tone={n.databaseReady ? 'good' : 'warn'}>{n.databaseReady ? 'Готова' : 'Не развернута / не готова'}</Tag></td><td>{data.canManage && <button type="button" className="tf-cluster-button" disabled={busy} onClick={() => setForm({ ...n, originalId: n.id, expectedRevision: data.revision })}>Настроить</button>}</td></tr>)}
           </tbody></table></div>
-          {!nodes.length && <p className="tf-cluster-muted">Ни одной ноды не настроено.</p>}
-          {form && data.canManage && <form className="grid gap-3" onSubmit={e => { e.preventDefault(); const { id, originalId, expectedRevision, ...values } = form; const { fullApi, compute, database, enabled, draining, priority, originIp, rotateToken } = values; change('put', `${path}/nodes/${encodeURIComponent(id)}`, { fullApi, compute, database, enabled, draining, priority: Number(priority), originIp: fullApi ? originIp : null, rotateToken }, expectedRevision); }}>
-            <label>Node ID <input className="tf-cluster-button" required pattern="[a-z0-9][a-z0-9-]*" maxLength={64} value={form.id} disabled={!!form.originalId || busy} onChange={e => setForm({ ...form, id: e.target.value })} /></label>
-            <label>Origin IPv4 <input className="tf-cluster-button" value={form.originIp || ''} required={form.fullApi} disabled={!form.fullApi || busy} onChange={e => setForm({ ...form, originIp: e.target.value })} /></label>
-            <label>Приоритет <input className="tf-cluster-button" type="number" min="0" max="10000" required value={form.priority} disabled={busy} onChange={e => setForm({ ...form, priority: e.target.value })} /></label>
-            <div className="flex flex-wrap gap-3">{['fullApi', 'compute', 'database', 'enabled', 'draining', ...(form.originalId ? ['rotateToken'] : [])].map(key => <label key={key}><input type="checkbox" checked={!!form[key]} disabled={busy} onChange={e => setForm({ ...form, [key]: e.target.checked })} /> {key}</label>)}</div>
-            <div className="flex gap-2"><button className="tf-cluster-button is-primary" type="submit" disabled={busy}>Сохранить</button><button className="tf-cluster-button" type="button" disabled={busy} onClick={() => setForm(null)}>Отмена</button></div>
+          {!nodes.length && <p className="tf-cluster-muted">Ноды этого кластера не найдены.</p>}
+          {form && data.canManage && <form className="grid gap-3" onSubmit={e => { e.preventDefault(); const { id, originalId, expectedRevision, ...values } = form; const { fullApi, compute, database, enabled, draining, priority, originIp } = values; change('put', `${path}/nodes/${encodeURIComponent(id)}`, { fullApi, compute, database, enabled, draining, priority: Number(priority), originIp }, expectedRevision); }}>
+            <h3>Роли сервера {form.id}</h3>
+            <label><input type="checkbox" checked={!!form.fullApi} disabled={busy || (!form.databaseReady && !form.fullApi)} onChange={e => setForm({ ...form, fullApi: e.target.checked, database: e.target.checked || form.database })} /> Full API</label>
+            {!form.databaseReady && <p className="tf-cluster-muted">Для Full API сначала нужна готовая локальная БД pgEdge. На этом сервере её пока нет.</p>}
+            <label><input type="checkbox" checked={!!form.compute} disabled={busy} onChange={e => setForm({ ...form, compute: e.target.checked })} /> Вычислительные воркеры</label>
+            <label><input type="checkbox" checked={!!form.enabled} disabled={busy} onChange={e => setForm({ ...form, enabled: e.target.checked })} /> Узел включён</label>
+            <label><input type="checkbox" checked={!!form.draining} disabled={busy} onChange={e => setForm({ ...form, draining: e.target.checked })} /> Запретить новые Pods (cordon)</label>
+            <p className="tf-cluster-muted">Cordon не выселяет уже работающие Pods и не удаляет базу. PostgreSQL: {form.databaseReady ? 'развёрнута и готова' : form.appliedRoles?.database ? 'развёрнута, но не готова' : 'не развёрнута'}.</p>
+            <div className="flex gap-2"><button className="tf-cluster-button is-primary" type="submit" disabled={busy}>Применить в K3s</button><button className="tf-cluster-button" type="button" disabled={busy} onClick={() => setForm(null)}>Отмена</button></div>
           </form>}
-          {token && <div className="grid gap-2"><p>Токен Node Agent показан один раз. Перенесите его в Kubernetes Secret выбранной ноды.</p><input className="tf-cluster-button" type="password" readOnly value={token} aria-label="Node Agent token" autoComplete="off" /><div className="flex gap-2"><button type="button" className="tf-cluster-button" onClick={async () => { try { await navigator.clipboard.writeText(token); } catch { setError('Не удалось скопировать токен'); } }}>Копировать</button><button type="button" className="tf-cluster-button" onClick={() => setToken('')}>Закрыть</button></div></div>}
         </>}
       </div>
     </section>
-    {selectedNodeId && <div className="grid gap-3">{nodes.filter(node => node.id === selectedNodeId).map(node => <NodeCard key={node.id} node={node} snapshot={snapshot} canManage={data?.canManage} busy={busy} token={token} drafts={drafts} setDrafts={setDrafts} change={change} />)}</div>}
+    {selectedNodeId && <div className="grid gap-3">{nodes.filter(node => node.id === selectedNodeId).map(node => <NodeCard key={node.id} node={node} snapshot={snapshot} canManage={data?.canManage} busy={busy} drafts={drafts} setDrafts={setDrafts} change={change} />)}</div>}
   </>;
 }

@@ -613,7 +613,7 @@ def command_init(args):
     resolved_db.write_text(json.dumps(database_config, indent=2) + "\n")
     resolved_db.chmod(0o600)
     run([sys.executable, str(HERE / "database" / "manage.py"), "ensure", str(resolved_db),
-         str(STATE / "db-credentials.json")], timeout=3600)
+         str(STATE / "db-credentials.json")], timeout=3 * 60 * 60)
     with tempfile.TemporaryDirectory(prefix="taskforge-render-") as temporary:
         desired = render(effective(c), images, Path(temporary))
         kube.apply(desired / "01-infra.json.yaml")

@@ -15,6 +15,25 @@ Responsibilities:
 
 The internal delivery endpoint is available only inside the Docker network and requires `X-Internal-Key`. `identity-api` owns password-recovery state and verification, but never receives the Telegram bot token and never calls Telegram directly.
 
+## K3s v2 deployment
+
+In `cluster-v2`, support-bot is a separate single-replica Deployment. It prefers
+`taskforge-176`; all nodes with `fullApi:true` remain eligible for rescheduling if
+that node becomes unavailable. The Deployment uses `Recreate`, so an image update
+does not intentionally run old and new Telegram pollers together. Do not turn it
+into a DaemonSet or scale it above one replica: Telegram long-poll and the support
+delivery loops are singleton work.
+
+Only this Deployment receives `taskforge-support-bot-secrets`. Internal API and
+Redis credentials are projected as individual keys. NetworkPolicy allows the
+bot to reach Identity API, Support API, node-local Redis, cluster DNS, and public
+TCP 443 for Telegram. Its K3s gateway-file tailer is disabled because the gateway
+log is not a shared volume across nodes; API-posted telemetry remains available.
+
+Before first K3s reconcile, stop the old Docker support-bot so both environments
+cannot poll with the same token. The current production Docker container is not
+stopped by the source changes in this branch.
+
 
 AI access events are sanitized before they reach this service. The bot groups bursts into digests, masks IP addresses by default, suppresses isolated generic discovery hits, and never receives passwords, request bodies, cookies, Authorization/JWT values or Browser session tokens. See `TASKFORGE_AI_ACCESS_NOTIFICATIONS.md`.
 

@@ -89,7 +89,26 @@ class Secrets:
                 "Invalid Minecraft credential inventory")
         return value
 
+    def support_bot_credentials(self):
+        path = self.state / "support-bot-credentials.json"
+        private(path)
+        value = json.loads(path.read_text())
+        require(isinstance(value, dict) and set(value) in ({"token"}, {"token", "supportGroupId"}),
+                "Invalid support-bot credential inventory")
+        token = value.get("token")
+        require(isinstance(token, str) and re.fullmatch(r"[0-9]{5,15}:[A-Za-z0-9_-]{20,128}", token),
+                "Invalid Telegram bot token in support-bot-credentials.json")
+        group_id = value.get("supportGroupId", "")
+        require(isinstance(group_id, str) and (not group_id or re.fullmatch(r"-?[0-9]{1,20}", group_id)),
+                "Invalid Telegram support group id in support-bot-credentials.json")
+        return {"SUPPORT_BOT_TOKEN": token, "SUPPORT_BOT_GROUP_ID": group_id}
+
+    def ensure_support_bot(self):
+        self.ensure("taskforge-support-bot-secrets", self.support_bot_credentials())
+
     def ensure_all(self):
+        # Keep the Telegram token in a dedicated Secret mounted only by support-bot.
+        self.ensure_support_bot()
         path = self.state / "application-credentials.json"
         fields = ("jwt", "internal", "rabbit", "s3Access", "s3Secret", "s3Admin",
                   "sqlPostgres", "sqlMysql", "sqlMarker")

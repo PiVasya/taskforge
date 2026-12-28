@@ -67,10 +67,14 @@ def load(path):
         require(isinstance(roles, dict) and set(roles) == {"controlPlane", "fullApi", "compute", "database"} and
                 all(type(v) is bool for v in roles.values()),
                 "Each node needs explicit controlPlane/fullApi/compute/database roles")
+        # A Full API node always owns its PostgreSQL primary. Keep this invariant
+        # here so every deployment entry point gets the same effective topology.
+        if roles["fullApi"]:
+            roles["database"] = True
         require(type(node.get("enabled", True)) is bool and type(node.get("draining", False)) is bool,
                 "enabled/draining must be boolean")
         replicas = node.get("computeReplicas", {})
-        require(isinstance(replicas, dict) and all(isinstance(k, str) and type(v) is int and 1 <= v <= 16
+        require(isinstance(replicas, dict) and all(isinstance(k, str) and type(v) is int and 0 <= v <= 16
                                                    for k, v in replicas.items()), "Invalid computeReplicas")
     require(c.get("controlPlaneNode") in names, "controlPlaneNode must name an existing node")
     bootstrap = next(n for n in nodes if n["name"] == c["controlPlaneNode"])
@@ -78,11 +82,26 @@ def load(path):
     require(sum(n["roles"]["controlPlane"] for n in nodes) in (3, 4),
             "Exactly three or four embedded-etcd control-plane nodes are required")
     require(c.get("storageNode") in names, "storageNode must name an existing node")
-    require(sum(n["roles"]["database"] for n in nodes) == 3, "Exactly three PostgreSQL primary nodes are required")
+    file_store_nodes = c.get("fileStoreNodes", [n["name"] for n in nodes
+                                                  if n["roles"]["fullApi"] or n["name"] == c["storageNode"]])
+    require(isinstance(file_store_nodes, list) and len(file_store_nodes) == len(set(file_store_nodes)) and
+            all(isinstance(name, str) and name in names for name in file_store_nodes),
+            "fileStoreNodes must be a unique list of known nodes")
+    require(c["storageNode"] in file_store_nodes and
+            all(n["name"] in file_store_nodes for n in nodes if n["roles"]["fullApi"]),
+            "fileStoreNodes must include storageNode and every full-API node")
+    require(3 <= sum(n["roles"]["database"] for n in nodes) <= 4,
+            "Three or four PostgreSQL primary nodes are required")
     require(any(n["roles"]["fullApi"] for n in nodes), "At least one configured full-API node is required")
-    for node in nodes:
-        if node["roles"]["fullApi"]:
-            require(node["roles"]["database"], "Every full-API node must own its local PostgreSQL primary")
+    database_config = c.get("database")
+    require(isinstance(database_config, dict), "Database configuration is required")
+    require(all(n["roles"]["database"] for n in nodes if n["roles"]["fullApi"]),
+            "Every full-API node must own a local PostgreSQL primary")
+    primary_bot = c.get("supportBotPrimaryNode")
+    if primary_bot is not None:
+        require(isinstance(primary_bot, str) and primary_bot in names and
+                next(n for n in nodes if n["name"] == primary_bot)["roles"]["fullApi"],
+                "supportBotPrimaryNode must name a configured full-API node")
     minecraft_enabled = c.get("minecraftEnabled", False)
     require(type(minecraft_enabled) is bool, "minecraftEnabled must be boolean")
     if minecraft_enabled:

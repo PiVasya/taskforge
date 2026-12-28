@@ -46,7 +46,8 @@ test('draining removes effective workloads without rejecting preserved computeRe
  const c=config();
  c.nodes[1].roles.fullApi=false;c.nodes[1].roles.compute=false;
  const m=buildClusterManifests(c,images);
- assert.ok(!m.apps.some(o=>o.metadata.name==='cpp-runner--node-b'));
+ const disabled=m.apps.find(o=>o.metadata.name==='cpp-runner--node-b');
+ assert.ok(disabled);assert.equal(disabled.spec.replicas,0);
  assert.ok(m.apps.some(o=>o.metadata.name==='cpp-runner--node-a'));
  assert.equal(c.nodes[1].computeReplicas['cpp-runner'],4);
  assert.ok(!m.infra.some(o=>o.kind==='Deployment'&&o.metadata.name.startsWith('energy-redis-')&&onlyNode(o)[0]==='node-b'));

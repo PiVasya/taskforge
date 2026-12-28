@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage TaskForge's three node-local PostgreSQL primaries and Spock links.
+"""Manage TaskForge's three-or-four node-local PostgreSQL primaries and Spock links.
 
 Each application node connects only to its matching pgEdge read-write Service.
 Spock carries database changes between the three primary nodes; application
@@ -68,18 +68,22 @@ def load_config(path):
     require(isinstance(d.get('storage'), str) and re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', d['storage']),
             'Invalid PostgreSQL storage size')
     require(isinstance(c.get('nodes'), list), 'Missing node inventory')
+    # Full API and database placement are one local-node role by design.
+    for node in c['nodes']:
+        roles = node.get('roles', {})
+        if roles.get('fullApi') is True:
+            roles['database'] = True
     nodes = [n for n in c['nodes'] if n.get('roles', {}).get('database') is True]
-    require(len(nodes) == 3 and len({n['name'] for n in nodes}) == 3,
-            'pgEdge requires exactly three distinct PostgreSQL primary nodes')
+    require(3 <= len(nodes) <= 4 and len({n['name'] for n in nodes}) == len(nodes),
+            'pgEdge requires three or four distinct PostgreSQL primary nodes')
     for node in nodes:
         require(isinstance(node.get('name'), str) and NAME.fullmatch(node['name']),
                 'Invalid PostgreSQL node name')
         require(len(d['appName']) + len(node['name']) + 4 <= 63,
                 'pgEdge appName and node name exceed the PostgreSQL Service DNS label limit')
-    require(all(n.get('roles', {}).get('fullApi') for n in nodes),
-            'Each PostgreSQL primary must be on a full-API node')
-    require(all(n.get('roles', {}).get('database') for n in c['nodes'] if n.get('roles', {}).get('fullApi')),
-            'Every full-API node must have its own PostgreSQL primary')
+    require(all(n.get('roles', {}).get('database') is True for n in c['nodes']
+                if n.get('roles', {}).get('fullApi') is True),
+            'Every full-API node must own a local PostgreSQL primary')
     require(isinstance(c.get('dbNamespace'), str) and NAME.fullmatch(c['dbNamespace']), 'Invalid database namespace')
     require(isinstance(c.get('namespace'), str) and NAME.fullmatch(c['namespace']), 'Invalid application namespace')
     require(isinstance(c.get('clusterDomain'), str) and re.fullmatch(r'[a-z0-9][a-z0-9.-]*', c['clusterDomain']), 'Invalid cluster domain')
@@ -233,7 +237,8 @@ def render(c, output):
     out.mkdir(parents=True, exist_ok=True)
     (out / 'helm-values.json').write_text(json.dumps(values(c), indent=2) + '\n')
     (out / 'network-policy.json').write_text(json.dumps(network_policy(c), indent=2) + '\n')
-    print('Rendered three pinned PostgreSQL primary clusters, one per database node, and replication-only node networking.')
+    print(f'Rendered {len(c["databaseNodes"])} pinned PostgreSQL primary clusters, one per database node, '
+          'and replication-only node networking.')
 
 
 def run(command, *, data=None, timeout=120, label='Operation', env=None):
@@ -320,6 +325,48 @@ def helm_release_exists(c, release, namespace):
     return any(item.get('name') == release for item in json.loads(raw))
 
 
+def helm_release_status(c, release, namespace):
+    helm = shutil.which('helm')
+    require(helm is not None, 'Helm is required for pgEdge management')
+    if not helm_release_exists(c, release, namespace):
+        return None
+    raw = run([helm, '--kubeconfig', c['kubeconfig'], 'status', release, '--namespace', namespace, '-o', 'json'],
+              label='Inspect pgEdge Helm release status', env=operator_env(c))
+    try:
+        return json.loads(raw).get('info', {}).get('status')
+    except (AttributeError, TypeError, json.JSONDecodeError) as error:
+        raise ValueError('Existing pgEdge Helm release status is unreadable') from error
+
+
+def helm_pgedge_node_names(c):
+    helm = shutil.which('helm')
+    require(helm is not None, 'Helm is required for pgEdge management')
+    if not helm_release_exists(c, c['database']['release'], c['dbNamespace']):
+        return []
+    raw = run([helm, '--kubeconfig', c['kubeconfig'], 'get', 'values', c['database']['release'],
+               '--namespace', c['dbNamespace'], '-o', 'json'],
+              label='Inspect existing pgEdge topology', env=operator_env(c))
+    try:
+        nodes = json.loads(raw).get('pgEdge', {}).get('nodes', [])
+        names = [entry['name'] for entry in nodes]
+    except (AttributeError, KeyError, TypeError) as error:
+        raise ValueError('Existing pgEdge Helm values do not contain a readable node inventory') from error
+    require(names and all(isinstance(name, str) and NAME.fullmatch(name) for name in names)
+            and len(names) == len(set(names)) and 3 <= len(names) <= 4,
+            'Existing pgEdge Helm node inventory is invalid')
+    return names
+
+
+def validate_additive_database_change(existing, desired):
+    old, new = set(existing), set(desired)
+    require(old.issubset(new),
+            'Removing or replacing a PostgreSQL primary is not an automatic topology change')
+    added = sorted(new - old)
+    require(len(added) <= 1,
+            'Only one PostgreSQL primary may be added per reviewed topology change')
+    return added
+
+
 def install_operators(c):
     helm = shutil.which('helm')
     require(helm is not None, 'Helm is required for pgEdge installation')
@@ -378,8 +425,22 @@ def install_pgedge(c, credentials):
     current = install_operators(c)
     run([helm, '--kubeconfig', c['kubeconfig'], 'repo', 'add', 'pgedge', CHART_REPO, '--force-update'],
         label='Register pgEdge chart repository', env=operator_env(c))
+    installed_nodes = helm_pgedge_node_names(c)
+    desired_nodes = [node['name'] for node in c['databaseNodes']]
     if current['data'].get('pgEdgeReady') == 'true':
         require(helm_release_exists(c, c['database']['release'], c['dbNamespace']), 'Recorded pgEdge release is missing')
+        additions = validate_additive_database_change(installed_nodes, desired_nodes)
+        release_status = helm_release_status(c, c['database']['release'], c['dbNamespace'])
+        if additions or release_status != 'deployed':
+            with tempfile.TemporaryDirectory(prefix='taskforge-pgedge-') as tmp:
+                values_path = Path(tmp) / 'values.json'
+                values_path.write_text(json.dumps(values(c)))
+                run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', c['database']['release'],
+                     'pgedge/pgedge', '--version', c['database']['chartVersion'], '--namespace', c['dbNamespace'],
+                     '--values', str(values_path), '--wait', '--timeout', '30m'], timeout=1860,
+                    label='Add one pinned pgEdge primary without removing existing primaries', env=operator_env(c))
+            require(set(helm_pgedge_node_names(c)) == set(desired_nodes),
+                    'pgEdge Helm release did not converge to the requested additive topology')
     else:
         # A Helm wait timeout leaves a failed release after this manager has
         # already recorded the installation state. Preflight established that
@@ -392,7 +453,7 @@ def install_pgedge(c, credentials):
             run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', c['database']['release'],
                  'pgedge/pgedge', '--version', c['database']['chartVersion'], '--namespace', c['dbNamespace'],
                  '--values', str(values_path), '--wait', '--timeout', '30m'], timeout=1860,
-                label='Install three pgEdge primary nodes', env=operator_env(c))
+                label='Install pinned pgEdge primary nodes', env=operator_env(c))
         mark_state(c, 'pgEdgeReady')
     policy = network_policy(c)
     kubectl(c, 'apply', '-f', '-', data=json.dumps(policy), label='Restrict PostgreSQL node networking')
@@ -532,8 +593,11 @@ def repair_node_catalog(c):
     print('Repaired Spock node catalog for application databases.', flush=True)
 
 
-def create_service_databases(c):
+def create_service_databases(c, pending_database_nodes=()):
     nodes = c['databaseNodes']
+    pending = set(pending_database_nodes)
+    seed_node = next((node for node in nodes if node['name'] not in pending), None)
+    require(not pending or seed_node is not None, 'A new PostgreSQL primary needs an existing data source')
     # Create all database shells before defining any subscriptions. Spock will
     # then replicate schema and rows after the application migration Jobs run.
     for node in nodes:
@@ -567,8 +631,37 @@ def create_service_databases(c):
              f'GRANT USAGE ON SCHEMA spock TO {telemetry_role}; '
              f'GRANT SELECT ON TABLE spock.node, spock.local_node, spock.lag_tracker TO {telemetry_role};')
     repair_node_catalog(c)
-    # Full mesh: each primary subscribes to both peers. No application request
-    # is routed through these DSNs; PostgreSQL Spock workers own this traffic.
+    # Populate each newly added primary from exactly one existing source before
+    # opening the remaining mesh directions. This prevents competing initial
+    # table copies and keeps all previously populated primaries untouched.
+    for subscriber in nodes:
+        if subscriber['name'] not in pending:
+            continue
+        provider = seed_node
+        for service in SERVICES:
+            database = db_name(service)
+            sub = 'sub_' + '_'.join((provider['name'], subscriber['name'])).replace('-', '_')
+            present = psql(c, subscriber, database,
+                           'SELECT count(*) FROM spock.subscription WHERE sub_name=' + sql_lit(sub) + ';')
+            if present == '0':
+                dsn = sql_lit(peer_dsn(c, provider, database))
+                psql(c, subscriber, database,
+                     'SELECT spock.sub_create('
+                     f'subscription_name := {sql_lit(sub)}, provider_dsn := {dsn}, '
+                     "replication_sets := ARRAY['default','default_insert_only','ddl_sql'], "
+                     'synchronize_structure := true, synchronize_data := true, '
+                     "forward_origins := ARRAY[]::text[], apply_delay := '0', enabled := 'true');",
+                     timeout=300)
+            else:
+                require(present == '1',
+                        f'Invalid initial Spock subscription inventory for {database} at {subscriber["name"]}')
+            psql(c, subscriber, database,
+                 f'SELECT spock.sub_wait_for_sync({sql_lit(sub)});',
+                 timeout=REPLICATION_CATCHUP_TIMEOUT_SECONDS)
+
+    # Full mesh: each primary subscribes to both peers. The new primary has
+    # already copied its initial contents from one source; all other channels
+    # now carry changes without replaying the same initial rows.
     for subscriber in nodes:
         for service in SERVICES:
             database = db_name(service)
@@ -591,7 +684,8 @@ def create_service_databases(c):
                          "forward_origins := ARRAY[]::text[], apply_delay := '0', enabled := 'true');", timeout=300)
                 else:
                     require(present == '1', f'Invalid Spock subscription inventory for {database} at {subscriber["name"]}')
-    print('Provisioned 11 service databases with three local primary endpoints and six Spock directions per database.', flush=True)
+    print(f'Provisioned {len(SERVICES)} service databases across {len(nodes)} local primary endpoints and '
+          f'{len(nodes) * (len(nodes) - 1)} Spock directions per database.', flush=True)
 
 
 def encoded_connection(c, service, credential):
@@ -630,10 +724,38 @@ def ensure(c, credential_file):
         'clusterId': c['clusterId'], 'database': c['database'],
         'nodes': [n['name'] for n in c['databaseNodes']],
     }, sort_keys=True).encode()).hexdigest()
+    pending_database_nodes = []
     if current:
-        require(current.get('data', {}).get('configHash') == config_hash,
-                'pgEdge configuration changed after bootstrap; no implicit primary or credential replacement')
-        require(current.get('data', {}).get('phase') in ('installing', 'ready'), 'Unknown pgEdge state')
+        current_data = current.get('data', {})
+        phase = current_data.get('phase')
+        require(phase in ('installing', 'adding', 'ready'), 'Unknown pgEdge state')
+        if current_data.get('pgEdgeReady') == 'true':
+            installed_nodes = helm_pgedge_node_names(c)
+            desired_nodes = [n['name'] for n in c['databaseNodes']]
+            additions = validate_additive_database_change(installed_nodes, desired_nodes)
+            if current_data.get('configHash') != config_hash:
+                require(phase == 'ready' and len(additions) == 1,
+                        'pgEdge configuration changed; only one additive PostgreSQL primary change can be resumed automatically')
+                pending_database_nodes = additions
+                current_data = dict(current_data, phase='adding', configHash=config_hash,
+                                    pendingDatabaseNodes=json.dumps(additions),
+                                    previousDatabaseNodes=json.dumps(installed_nodes),
+                                    primaryCount=str(len(desired_nodes)))
+                save_state(c, current_data, current)
+                current = state(c)
+            else:
+                pending_database_nodes = json.loads(current_data.get('pendingDatabaseNodes', '[]'))
+                require(isinstance(pending_database_nodes, list) and
+                        all(isinstance(name, str) and name in desired_nodes for name in pending_database_nodes),
+                        'Invalid in-progress PostgreSQL primary inventory')
+                require(phase != 'ready' or not additions,
+                        'The pinned pgEdge topology differs from ready state')
+                if phase == 'adding':
+                    require(set(installed_nodes).issubset(set(desired_nodes)) and pending_database_nodes,
+                            'In-progress pgEdge addition lost its primary inventory')
+        else:
+            require(current_data.get('configHash') == config_hash,
+                    'pgEdge configuration changed before primary installation; refusing implicit replacement')
     else:
         inventory = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get',
                                       'pods,pvc,services,secrets,configmaps', '-o', 'json'))
@@ -650,15 +772,21 @@ def ensure(c, credential_file):
         require(not foreign, 'Refusing pgEdge bootstrap in a non-empty database namespace')
         preflight_operator_ownership(c)
         save_state(c, {'phase': 'installing', 'configHash': config_hash,
-                       'chartVersion': c['database']['chartVersion'], 'primaryCount': '3'})
+                       'chartVersion': c['database']['chartVersion'],
+                       'primaryCount': str(len(c['databaseNodes'])), 'pendingDatabaseNodes': '[]',
+                       'databaseNodes': json.dumps([n['name'] for n in c['databaseNodes']])})
         current = state(c)
+    if current and current.get('data', {}).get('phase') == 'adding':
+        pending_database_nodes = json.loads(current['data'].get('pendingDatabaseNodes', '[]'))
     current = install_pgedge(c, credentials)
     ensure_replication_settings_config(c)
-    create_service_databases(c)
+    create_service_databases(c, pending_database_nodes)
     verify(c, credentials)
     publish_connections(c, credentials)
     ready_state = dict(current['data'], phase='ready', configHash=config_hash,
-                       chartVersion=c['database']['chartVersion'], primaryCount='3')
+                       chartVersion=c['database']['chartVersion'], primaryCount=str(len(c['databaseNodes'])),
+                       pendingDatabaseNodes='[]',
+                       databaseNodes=json.dumps([n['name'] for n in c['databaseNodes']]))
     save_state(c, ready_state, current)
 
 
@@ -694,7 +822,7 @@ def verify_schema_mesh(c):
         if not mismatch:
             return
         if time.monotonic() >= deadline:
-            raise ValueError('PostgreSQL schema/history did not converge across the three primaries: ' + mismatch)
+            raise ValueError('PostgreSQL schema/history did not converge across all primaries: ' + mismatch)
         time.sleep(3)
 
 
@@ -735,6 +863,8 @@ def verify_nodes(c):
 
 
 def wait_for_replication(c):
+    node_count = len(c['databaseNodes'])
+    peer_count = node_count - 1
     deadline = time.monotonic() + REPLICATION_CATCHUP_TIMEOUT_SECONDS
     while True:
         mismatch = None
@@ -756,7 +886,7 @@ def wait_for_replication(c):
                     nodes, enabled, active, streaming, lag = (int(value) for value in inventory.split('|'))
                 except (TypeError, ValueError):
                     nodes, enabled, active, streaming, lag = 0, 0, 0, 0, REPLICATION_MAX_LAG_BYTES + 1
-                if (nodes != 3 or enabled != 2 or active != 2 or streaming != 2
+                if (nodes != node_count or enabled != peer_count or active != peer_count or streaming != peer_count
                         or lag > REPLICATION_MAX_LAG_BYTES):
                     mismatch = (f'{node["name"]}:{db} '
                                 f'(nodes={nodes},enabled={enabled},active={active},streaming={streaming},'
@@ -816,7 +946,8 @@ def verify(c, credentials=None):
                      f'GRANT SELECT ("Id", "Role") ON public."Users" TO {quote_ident(role_name("education"))}; '
                      f'GRANT SELECT ("UserId", "Code") ON public."UserFeatureRoles" TO {quote_ident(role_name("education"))}; '
                      f'GRANT SELECT ("Code", "Rank", "IsActive") ON public."FeatureRoles" TO {quote_ident(role_name("education"))};')
-    print('PASS: three pinned primaries; all 11 databases have two active peer subscriptions and matching schema/history.')
+    print(f'PASS: {len(c["databaseNodes"])} pinned primaries; all {len(SERVICES)} service databases have '
+          f'{len(c["databaseNodes"]) - 1} active peer subscriptions and matching schema/history.')
 
 
 def main():

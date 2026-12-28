@@ -30,6 +30,10 @@ cluster-labelled Deployment, DaemonSet и StatefulSet в application namespace,
 по-прежнему требуют явного запуска `init-master.sh` с актуальными
 `cluster.json` и `images.json`.
 
+Новые Kubernetes-объекты кнопка обновления не создаёт. После первого добавления
+support-bot выполните полный reviewed reconcile через `init-master.sh`; дальше
+его immutable image обновляется обычной кнопкой вместе с остальными workload’ами.
+
 После присоединения всех control-plane узлов полный `init` настраивает CoreDNS по
 одной готовой реплике на каждый активный `fullApi` узел и запрещает размещение на
 etcd-only узлах. Это сохраняет DNS доступным при отказе одной API-ноды и не делает
@@ -56,10 +60,47 @@ etcd-only узлах. Это сохраняет DNS доступным при о
 В `cluster.json` замените все адреса, SSH inventory, node names и placeholders.
 Namespace и `controlPlaneNode` должны соответствовать зафиксированной топологии.
 У выбранных трёх или четырёх server-нод установите `roles.controlPlane:true`,
-у agents — `false`. Число PostgreSQL primary при этом остаётся равным трём.
+у agents — `false`. Для каждого сервера задайте `roles.database` явно. Full
+API автоматически включает локальную PostgreSQL роль; отключить роль БД при
+включённом Full API нельзя. Поддерживаются три или четыре PostgreSQL primary.
+Новую primary можно добавлять по одной: менеджер оставляет все уже существующие
+базы и сначала копирует данные с одного здорового участника через Spock, затем
+включает остальные направления репликации. Автоматическое удаление или замена
+primary запрещены. Это позволяет оставить Fedora с существующей базой,
+одновременно добавив базу на taskforge-244 и включив там Full API. Для
+вычислительной ноды `computeReplicas`
+задаёт количество каждого runner-а; значение `0` оставляет образ полностью
+выключенным на этой ноде. `image-analyzer` по умолчанию имеет `0` реплик на всех
+compute-нодах; включать его нужно явно после проверки доступной памяти.
+`fileStoreNodes` задаёт узлы SeaweedFS отдельно от Full API. В списке должны быть
+`storageNode` и все Full API-ноды; дополнительный storage-only узел сохраняет
+SeaweedFS workload и локальный PVC при снятии с него Full API.
 В `images.json` замените каждый placeholder на immutable GHCR reference из
 успешного CI release: точный 40-символьный commit tag или SHA-256 digest. Runtime
 требует полный согласованный набор образов, а не частичный release.
+
+`supportBotPrimaryNode` задаёт предпочитаемый узел для единственного Telegram
+бота. Он должен иметь `fullApi:true`; при отказе узла Kubernetes переносит
+Deployment на другой Full API узел. Перед первым reconcile положите токен в
+root-only state-файл на bootstrap-сервере, не в репозиторий и не в командную
+строку:
+
+```bash
+sudo install -d -o root -g root -m 0700 /var/lib/taskforge
+sudo install -o root -g root -m 0600 /dev/null /var/lib/taskforge/support-bot-credentials.json
+sudoedit /var/lib/taskforge/support-bot-credentials.json
+```
+
+Содержимое файла:
+
+```json
+{"token":"<Telegram BotFather token>","supportGroupId":"<chat id или пустая строка>"}
+```
+
+Полный init создаёт отдельный `taskforge-support-bot-secrets`, смонтированный
+только в support-bot. Старый Docker poller на 176 нужно остановить перед первым
+reconcile с этим Deployment, иначе два процесса будут одновременно опрашивать
+один Telegram token.
 
 `k3sInstallScriptSha256` — SHA-256 фактически скачанного и просмотренного
 `https://get.k3s.io`, а не хеш K3s binary. Скачайте installer отдельно, проверьте

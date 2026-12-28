@@ -18,7 +18,8 @@ public sealed class GatewayAiAccessLogIngestor(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!cfg.GetValue("AiAccessTelemetry:Enabled", true)) return;
+        if (!cfg.GetValue("AiAccessTelemetry:Enabled", true) ||
+            !cfg.GetValue("AiAccessTelemetry:GatewayLogTailEnabled", true)) return;
 
         var path = cfg["AiAccessTelemetry:GatewayLogPath"]?.Trim();
         if (string.IsNullOrWhiteSpace(path)) path = "/var/log/taskforge-gateway/edge-events.log";

@@ -21,5 +21,6 @@
   "solutions-api": "ghcr.io/pivasya/taskforge-k3s-lab/solutions-api:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "sql-worker": "ghcr.io/pivasya/taskforge-k3s-lab/sql-worker:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "support-api": "ghcr.io/pivasya/taskforge-k3s-lab/support-api:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "support-bot": "ghcr.io/pivasya/taskforge-k3s-lab/support-bot:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "tasks-api": "ghcr.io/pivasya/taskforge-k3s-lab/tasks-api:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 }

@@ -28,16 +28,22 @@ var app = builder.Build();
 
 app.UseTaskForgeDebugRequestLogging("support-bot");
 
-app.MapGet("/health/ready", (Worker worker) => Results.Ok(new
+app.MapGet("/health/ready", (Worker worker) =>
 {
-    status = "ready",
-    service = "taskforge-support-bot",
-    telegramReady = worker.TelegramReady,
-    discordConfigured = app.Services.GetRequiredService<DiscordIntegration>().Configured,
-    discordConnected = app.Services.GetRequiredService<DiscordIntegration>().GatewayConnected,
-    aiAccessTelemetryEnabled = app.Configuration.GetValue("AiAccessTelemetry:Enabled", true),
-    aiAccessPending = app.Services.GetRequiredService<AiAccessDigestAggregator>().PendingCount
-}));
+    var status = new
+    {
+        status = worker.TelegramReady ? "ready" : "starting",
+        service = "taskforge-support-bot",
+        telegramReady = worker.TelegramReady,
+        discordConfigured = app.Services.GetRequiredService<DiscordIntegration>().Configured,
+        discordConnected = app.Services.GetRequiredService<DiscordIntegration>().GatewayConnected,
+        aiAccessTelemetryEnabled = app.Configuration.GetValue("AiAccessTelemetry:Enabled", true),
+        aiAccessPending = app.Services.GetRequiredService<AiAccessDigestAggregator>().PendingCount
+    };
+    return worker.TelegramReady
+        ? (IResult)Results.Ok(status)
+        : Results.Json(status, statusCode: StatusCodes.Status503ServiceUnavailable);
+});
 
 app.MapPost("/api/internal/password-recovery/send", async (
     PasswordRecoveryDeliveryRequest request,

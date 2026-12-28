@@ -59,20 +59,28 @@ export function validateClusterOptions(c,images){
   assert(dns(n.name)&&!names.has(n.name),'Node names must be distinct DNS labels');names.add(n.name);
   if(c.gatewayVpnPort!==undefined)assert(isIP(n.vpnAddress)===4 && /^(?:10\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|192\.168\.)/.test(n.vpnAddress),'VPN access needs a private IPv4 address on every node');
   assert(n.roles && ['fullApi','compute','database'].every(k=>typeof n.roles[k]==='boolean'),'Each node needs explicit boolean roles');
+  if(n.roles.fullApi)n.roles.database=true;
   if(n.computeReplicas!==undefined){
    assert(n.computeReplicas && !Array.isArray(n.computeReplicas),'computeReplicas must be an object');
-   for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=1&&count<=16,'Invalid per-node compute replicas');
+   for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=0&&count<=16,'Invalid per-node compute replicas');
   }
  }
  if(c.gatewayVpnPort!==undefined)assert(new Set(c.nodes.map(n=>n.vpnAddress)).size===c.nodes.length,'VPN IPs must be unique');
   assert(names.has(c.storageNode),'storageNode must exist in the inventory');
- assert(c.nodes.filter(n=>n.roles.fullApi).every(n=>n.roles.database),'Every full-API node requires a local PostgreSQL primary');
+ const fileStoreNodes=c.fileStoreNodes??c.nodes.filter(n=>n.roles.fullApi||n.name===c.storageNode).map(n=>n.name);
+ assert(Array.isArray(fileStoreNodes)&&new Set(fileStoreNodes).size===fileStoreNodes.length&&fileStoreNodes.every(n=>names.has(n)),
+  'fileStoreNodes must be a unique list of configured nodes');
+ assert(fileStoreNodes.includes(c.storageNode)&&c.nodes.filter(n=>n.roles.fullApi).every(n=>fileStoreNodes.includes(n.name)),
+  'fileStoreNodes must include storageNode and every full-API node');
  assert(c.nodes.find(n=>n.name===c.storageNode).roles.database,'storageNode requires a local PostgreSQL primary for rating-worker');
+ const fullApiNodes=c.nodes.filter(n=>n.roles.fullApi);
+ const supportBotPrimary=c.supportBotPrimaryNode??(fullApiNodes.find(n=>n.name==='taskforge-176')?.name??fullApiNodes[0]?.name);
+ assert(fullApiNodes.some(n=>n.name===supportBotPrimary),'supportBotPrimaryNode must be a configured full-API node');
  const databaseEngine=c.database?.engine;
  assert(databaseEngine==='pgedge','Only the three-primary pgEdge/Spock topology is supported');
  if(databaseEngine==='pgedge'){
   assert(c.nodes.filter(n=>n.roles.database).length===3,'pgEdge requires exactly three PostgreSQL primary nodes');
-  assert(c.nodes.filter(n=>n.roles.fullApi).every(n=>n.roles.database),'Every full-API node needs its own PostgreSQL primary');
+  assert(fullApiNodes.every(n=>n.roles.database),'Every Full API node must own a local PostgreSQL primary');
   assert(dns(c.database.appName)&&c.database.appName.length<=26,'database.appName must be a DNS name up to 26 characters');
   assert(c.nodes.filter(n=>n.roles.database).every(n=>c.database.appName.length+n.name.length+4<=63),
    'pgEdge appName and node name exceed the PostgreSQL Service DNS label limit');
@@ -102,7 +110,10 @@ function addNodeEnergy(files,config){
  // Energy remains isolated from ordinary node-local caches.
  const namespace=config.namespace;
  const secret=(name,key)=>({name,valueFrom:{secretKeyRef:{name:'taskforge-energy-redis',key}}});
- for(const n of config.nodes.filter(n=>n.roles.fullApi)){
+ // Pre-render the lightweight node-local energy store on every DB-capable
+ // node. The pod itself still requires the live full-api label, so the website
+ // can enable a prepared node without a second manifest deployment.
+ for(const n of config.nodes.filter(n=>n.roles.database)){
   const resources=energyRedisResources(namespace,n.name,'taskforge-energy-redis','password');
   const pod=podOf(resources[0]);
   pin(pod,n.name);
@@ -161,7 +172,7 @@ function namedCompute(deployment,node){
  delete d.metadata.labels['taskforge.io/local-runtime'];
  d.spec.selector.matchLabels={...d.spec.selector.matchLabels,[owner]:node.name};
  d.spec.template.metadata.labels={...d.spec.template.metadata.labels,[owner]:node.name};
- d.spec.replicas=node.computeReplicas?.[base]??(interactive.has(base)?2:1);
+ d.spec.replicas=node.roles.compute?(node.computeReplicas?.[base]??(base==='image-analyzer'?0:(interactive.has(base)?2:1))):0;
  pin(d.spec.template.spec,node.name);
  d.spec.template.spec.nodeSelector['taskforge.io/compute']='true';
  return d;
@@ -174,7 +185,7 @@ function nodeLocalCache(files,c){
  files.infra=files.infra.filter(o=>!((o.kind==='Deployment'||o.kind==='Service')&&o.metadata.name==='redis')&&!(o.kind==='PersistentVolumeClaim'&&o.metadata.name==='redis-data'));
  const config=files.infra.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='taskforge-app-config');
  Object.assign(config.data,{Cluster__NodeLocalRedis:'true',Redis__Host:app,
-  Cluster__SessionSites:c.nodes.filter(n=>n.roles.fullApi).map(n=>n.name).join(','),
+  Cluster__SessionSites:c.nodes.filter(n=>n.roles.database).map(n=>n.name).join(','),
   Cluster__SessionIdentityPeers:`identity-api-nodes.${namespace}.svc.${c.clusterDomain}`});
  // DNS discovery of ready Identity peers. This is used only by rare
  // revocations and remote API fallback, not by normal authentication.
@@ -221,7 +232,7 @@ export const fileControlLabel='taskforge.io/file-control';
 export const fileStoreName=(c,node)=>node===c.storageNode?'seaweedfs':`seaweedfs-${createHash('sha256').update(node).digest('hex').slice(0,16)}`;
 export const filePeerName=node=>`seaweedfs-peer-${createHash('sha256').update(node).digest('hex').slice(0,16)}`;
 export const fileSyncName=(a,b)=>`seaweedfs-sync-${createHash('sha256').update([a,b].sort().join('\n')).digest('hex').slice(0,16)}`;
-export const fileNodes=c=>c.nodes.filter(n=>n.roles.fullApi||n.name===c.storageNode).map(n=>n.name).sort();
+export const fileNodes=c=>(c.fileStoreNodes??c.nodes.filter(n=>n.roles.fullApi||n.name===c.storageNode).map(n=>n.name)).slice().sort();
 export function fileSyncArgs(a,b,bucket){
  return ['-logtostderr=true','filer.sync',`-a=${a}:8888.18888`,`-b=${b}:8888.18888`,
   `-a.path=/buckets/${bucket}`,`-b.path=/buckets/${bucket}`,'-a.filerProxy','-b.filerProxy',
@@ -360,6 +371,8 @@ map "$tf_vpn_host:$uri" $tf_vpn_reject {
 
 export function buildClusterManifests(config,imageMap){
  validateClusterOptions(config,imageMap);
+ const fullApiNodes=config.nodes.filter(n=>n.roles.fullApi);
+ const supportBotPrimary=config.supportBotPrimaryNode??(fullApiNodes.find(n=>n.name==='taskforge-176')?.name??fullApiNodes[0].name);
  // The same builder supplies split RSA secrets, deny-egress student runtimes,
  // immutable SQL profiles, fixed HTTP endpoints and normal Kubernetes Services.
  const files=rebase(buildLocalManifests('all-api',config.apiAccess,config.sqlImages,null,undefined,false),config);
@@ -378,6 +391,7 @@ export function buildClusterManifests(config,imageMap){
  const pgEdgeDatabase=config.database?.engine==='pgedge';
  Object.assign(appConfig.data,{ASPNETCORE_ENVIRONMENT:'Production',TASKFORGE_DEBUG_LOGS:'1',Database__RequirePgEdge:String(pgEdgeDatabase),Database__LocalIdentityReadEnabled:String(pgEdgeDatabase),AdminDirectory__MinecraftEnabled:String(minecraftEnabled),Cluster__Namespace:config.namespace,
   KubernetesTelemetry__Namespace:config.namespace,KubernetesTelemetry__DatabaseNamespace:config.dbNamespace,KubernetesTelemetry__ClusterName:config.clusterName,
+  KubernetesTelemetry__ClusterId:config.clusterId,KubernetesTelemetry__DatabaseClusterPrefix:config.database.appName,
   KubernetesTelemetry__DatabaseEngine:config.database.engine,
   S3__PublicEndpoint:config.publicUrl.replace(/\/$/,''),Jwt__Issuer:`TaskForge/${config.clusterName}`,Jwt__Audience:`TaskForge/${config.clusterName}`});
  if(pgEdgeDatabase){
@@ -397,10 +411,40 @@ export function buildClusterManifests(config,imageMap){
  files.apps=files.apps.flatMap(obj=>{
   if(obj.kind!=='Deployment')return [obj];
   if(apiNames.has(obj.metadata.name))return [asDaemonSet(obj)];
-  if(computeNames.has(obj.metadata.name))return config.nodes.filter(n=>n.roles.compute).map(n=>namedCompute(obj,n));
+  if(computeNames.has(obj.metadata.name))return config.nodes.map(n=>namedCompute(obj,n));
+  if(obj.metadata.name==='support-bot'){
+   const item=clone(obj),pod=podOf(item);
+   pod.nodeSelector={...(pod.nodeSelector||{}),[member]:'true','taskforge.io/full-api':'true'};
+   pod.affinity={...(pod.affinity||{}),nodeAffinity:{...(pod.affinity?.nodeAffinity||{}),preferredDuringSchedulingIgnoredDuringExecution:[
+    ...((pod.affinity?.nodeAffinity?.preferredDuringSchedulingIgnoredDuringExecution)||[]),
+    {weight:100,preference:{matchFields:[{key:'metadata.name',operator:'In',values:[supportBotPrimary]}]}}
+   ]}};
+   return [item];
+  }
   // Rating projects one durable stream; its existing singleton semantics stay.
   const item=clone(obj);pin(podOf(item),config.storageNode);return [item];
  });
+ // Keep the bot's token isolated from every application pod. Telegram uses
+ // dynamic public addresses, so outbound HTTPS is limited to public IP space.
+ const broadIngress=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='lab-same-namespace-ingress');
+ assert(broadIngress,'Missing same-namespace ingress policy');
+ broadIngress.spec.podSelector.matchExpressions=[...(broadIngress.spec.podSelector.matchExpressions||[]),
+  {key:'app',operator:'NotIn',values:['support-bot']}];
+ const broadEgress=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='sandbox-no-external-egress');
+ assert(broadEgress,'Missing same-namespace egress policy');
+ broadEgress.spec.podSelector.matchExpressions=[...(broadEgress.spec.podSelector.matchExpressions||[]),
+  {key:'app',operator:'NotIn',values:['support-bot']}];
+ const supportBotEgress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'support-bot-egress',namespace:config.namespace},
+  spec:{podSelector:{matchLabels:{app:'support-bot'}},policyTypes:['Egress'],egress:[
+   {to:[{podSelector:{matchExpressions:[{key:'app',operator:'In',values:['identity-api','support-api']}]}}],ports:[{protocol:'TCP',port:8080}]},
+   {to:[{podSelector:{matchLabels:{app:'node-cache-redis','taskforge.io/node-cache-redis':'true'}}}],ports:[{protocol:'TCP',port:6379}]},
+   {to:[{namespaceSelector:{matchLabels:{'kubernetes.io/metadata.name':'kube-system'}}}],ports:[{protocol:'UDP',port:53},{protocol:'TCP',port:53}]},
+   {to:[{ipBlock:{cidr:'0.0.0.0/0',except:['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']}}],ports:[{protocol:'TCP',port:443}]}
+  ]}};
+ files.infra.push(supportBotEgress,{apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'support-bot-ingress',namespace:config.namespace},
+  spec:{podSelector:{matchLabels:{app:'support-bot'}},policyTypes:['Ingress'],ingress:[{from:[{podSelector:{matchExpressions:[
+   {key:'app',operator:'In',values:['identity-api','browser-api','observability-api']}
+  ]}}],ports:[{protocol:'TCP',port:8080}]}]}});
  if(minecraftEnabled){
   const minecraftNode=config.nodes.find(item=>item.name===config.minecraftServerNode);
   assert(minecraftNode,'Minecraft is enabled but minecraftServerNode is missing');
@@ -431,7 +475,7 @@ export function buildClusterManifests(config,imageMap){
  // compute-only nodes. Headless runner pools keep explicit reservation routing.
  for(const service of [...files.apps,...files.web]){
   if(service.kind==='Service' && service.spec.clusterIP!=='None' &&
-    (apiNames.has(service.metadata.name) || computeNames.has(service.metadata.name) ||
+    (apiNames.has(service.metadata.name) || computeNames.has(service.metadata.name) || service.metadata.name==='support-bot' ||
      ['front','local-gateway'].includes(service.metadata.name)))
    {
     service.spec.trafficDistribution='PreferSameNode';
@@ -459,6 +503,9 @@ export function buildClusterManifests(config,imageMap){
  }
  addNodeEnergy(files,config);
  nodeLocalCache(files,config);
+ const cachePolicy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='node-cache-redis-isolation');
+ assert(cachePolicy,'Missing node-local Redis isolation policy');
+ cachePolicy.spec.ingress[0].from.push({podSelector:{matchLabels:{app:'support-bot'}}});
  nodeLocalFiles(files,config);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
@@ -509,6 +556,7 @@ export function buildClusterManifests(config,imageMap){
  const rolloutWorkloadNames=[...files.infra,...files.apps,...files.web]
   .filter(o=>o.metadata.namespace===config.namespace&&['Deployment','DaemonSet','StatefulSet'].includes(o.kind))
   .map(o=>o.metadata.name).sort();
+ const computeWorkloadNames=config.nodes.flatMap(n=>EXECUTION_IMAGES.map(base=>workloadName(base,n.name))).sort();
  for(const r of files.infra.filter(r=>r.kind==='Role'&&r.metadata.name.endsWith('observability-read'))){
   for(const rule of r.rules){
    if(rule.apiGroups.includes('apps')&&!rule.resources.includes('daemonsets'))rule.resources.push('daemonsets');
@@ -516,10 +564,20 @@ export function buildClusterManifests(config,imageMap){
   }
   // The SuperAdmin API may enqueue and inspect a short-lived updater Job. Its
   // dedicated ServiceAccount owns the actual application rollout permissions.
-  if(r.metadata.namespace===config.namespace)
+  if(r.metadata.namespace===config.namespace){
    r.rules.push({apiGroups:['batch'],resources:['jobs'],verbs:['get','list','create']});
+   r.rules.push({apiGroups:['apps'],resources:['deployments'],resourceNames:computeWorkloadNames,verbs:['patch']});
+  }
   if(pgEdgeDatabase&&r.metadata.namespace===config.dbNamespace)r.rules.push({apiGroups:['postgresql.cnpg.io'],resources:['clusters'],verbs:['get','list']});
  }
+ const observabilityAccount=`${config.namespace}-observability`;
+ const nodeRole=`${config.namespace}-cluster-node-roles`;
+ files.infra.push(
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'ClusterRole',metadata:{name:nodeRole},rules:[
+   {apiGroups:[''],resources:['nodes'],resourceNames:config.nodes.map(n=>n.name).sort(),verbs:['get','patch']}
+  ]},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'ClusterRoleBinding',metadata:{name:nodeRole},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'ClusterRole',name:nodeRole},subjects:[{kind:'ServiceAccount',name:observabilityAccount,namespace:config.namespace}]}
+ );
  const updaterAccount='taskforge-cluster-updater';
  const updaterRole=`${config.namespace}-cluster-updater`;
  const observabilityApiPolicy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='observability-local-kube-api');
