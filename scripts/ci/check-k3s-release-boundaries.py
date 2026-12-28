@@ -18,6 +18,7 @@ def require(ok, issue):
 
 
 def check():
+    config = json.loads((ROOT / "deploy/cluster.example.json").read_text())
     root_markdown = {p.name for p in ROOT.iterdir() if p.is_file() and p.suffix.lower() in (".md", ".markdown")}
     require(root_markdown == {"00_AI_READ_THIS_FIRST.md"}, "Unexpected root documentation")
     require((ROOT / "apps/gateway/Dockerfile").read_text().splitlines()[0] == "FROM " + GATEWAY_IMAGE,
@@ -64,11 +65,17 @@ def check():
     caches = [r for r in deployments if r["metadata"]["name"].startswith("cache-redis-")]
     stores = [r for r in deployments if r["metadata"]["labels"].get("taskforge.io/file-store") == "true"]
     sync = [r for r in deployments if r["metadata"]["labels"].get("taskforge.io/file-control") == "sync"]
-    require(len(caches) == 3, "Expected exactly one node-local Redis per eligible node")
-    require(len(stores) == 3 and len(sync) == 3, "Expected three SeaweedFS stores and three sync pairs")
+    cache_nodes = sum(node["roles"]["fullApi"] or node["roles"]["compute"] or
+                      node["name"] == config["storageNode"] for node in config["nodes"])
+    store_nodes = len(config["fileStoreNodes"])
+    sync_pairs = store_nodes * (store_nodes - 1) // 2
+    require(len(caches) == cache_nodes, "Expected exactly one node-local Redis per eligible node")
+    require(len(stores) == store_nodes and len(sync) == sync_pairs,
+            "Expected one SeaweedFS store per configured node and one sync pair per node pair")
     require(not any(r["kind"] == "Deployment" and r["metadata"]["name"] == "redis" for r in resources),
             "Legacy shared Redis returned")
-    print(f"PASS: clean desired release, {len(resources)} unique resources, three caches/stores/sync pairs, no node writer")
+    print(f"PASS: clean desired release, {len(resources)} unique resources, {len(caches)} caches, "
+          f"{len(stores)} stores and {len(sync)} sync pairs, no node writer")
 
 
 if __name__ == "__main__":
