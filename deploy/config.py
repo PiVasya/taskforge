@@ -50,7 +50,7 @@ def load(path):
     cluster_dns = ipaddress.ip_address(c.get("clusterDNS"))
     require(cluster_dns in service and cluster_dns != service.network_address, "clusterDNS must be inside serviceCIDR")
     nodes = c.get("nodes")
-    require(isinstance(nodes, list) and 1 <= len(nodes) <= 100, "Expected 1..100 nodes")
+    require(isinstance(nodes, list) and len(nodes) >= 1, "Expected a non-empty node inventory")
     names, addresses = set(), set()
     for node in nodes:
         require(isinstance(node, dict), "Invalid node entry")
@@ -74,13 +74,14 @@ def load(path):
         require(type(node.get("enabled", True)) is bool and type(node.get("draining", False)) is bool,
                 "enabled/draining must be boolean")
         replicas = node.get("computeReplicas", {})
-        require(isinstance(replicas, dict) and all(isinstance(k, str) and type(v) is int and 0 <= v <= 16
+        require(isinstance(replicas, dict) and all(isinstance(k, str) and type(v) is int and 0 <= v <= 2147483647
                                                    for k, v in replicas.items()), "Invalid computeReplicas")
     require(c.get("controlPlaneNode") in names, "controlPlaneNode must name an existing node")
     bootstrap = next(n for n in nodes if n["name"] == c["controlPlaneNode"])
     require(bootstrap["roles"]["controlPlane"], "controlPlaneNode must be an embedded-etcd control-plane node")
-    require(sum(n["roles"]["controlPlane"] for n in nodes) in (3, 4),
-            "Exactly three or four embedded-etcd control-plane nodes are required")
+    control_planes = sum(n["roles"]["controlPlane"] for n in nodes)
+    require(control_planes >= 3,
+            "At least three embedded-etcd control-plane nodes are required for HA")
     require(c.get("storageNode") in names, "storageNode must name an existing node")
     file_store_nodes = c.get("fileStoreNodes", [n["name"] for n in nodes
                                                   if n["roles"]["fullApi"] or n["name"] == c["storageNode"]])
@@ -90,8 +91,8 @@ def load(path):
     require(c["storageNode"] in file_store_nodes and
             all(n["name"] in file_store_nodes for n in nodes if n["roles"]["fullApi"]),
             "fileStoreNodes must include storageNode and every full-API node")
-    require(3 <= sum(n["roles"]["database"] for n in nodes) <= 4,
-            "Three or four PostgreSQL primary nodes are required")
+    require(sum(n["roles"]["database"] for n in nodes) >= 3,
+            "At least three PostgreSQL primary nodes are required for the full mesh")
     require(any(n["roles"]["fullApi"] for n in nodes), "At least one configured full-API node is required")
     database_config = c.get("database")
     require(isinstance(database_config, dict), "Database configuration is required")
@@ -131,7 +132,7 @@ def load(path):
                 "gatewayNodePort requires a valid port and gatewayProxyCidrs")
     database = c.get("database", {})
     require(database.get("engine") == "pgedge" and database.get("mode") == "new",
-            "The only supported database topology is a new three-or-four-primary pgEdge/Spock mesh")
+            "The only supported database topology is a new scalable pgEdge/Spock mesh with at least three primaries")
     dns(database.get("appName"), "database.appName")
     require(len(database["appName"]) <= 26, "database.appName is too long")
     for node in nodes:

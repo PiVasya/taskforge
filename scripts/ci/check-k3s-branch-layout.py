@@ -28,7 +28,7 @@ def check():
         print(f"::error title=Legacy deployment path::{path}", file=sys.stderr)
     if missing or leftovers:
         return 1
-    print("PASS: two K3s entrypoints, three-or-four-node embedded etcd, WireGuard mesh, pgEdge and no legacy deployment tree")
+    print("PASS: two K3s entrypoints, scalable embedded etcd and pgEdge, WireGuard mesh, no legacy deployment tree")
     return 0
 
 

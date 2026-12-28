@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         self.base = json.loads((ROOT / "deploy/cluster.example.json").read_text())
-        # Keep the shared baseline at three voters so both supported topologies
-        # are exercised independently below.
+        # Keep the shared baseline at three voters; scale-specific cases add
+        # further peers and primaries independently below.
         self.base["nodes"] = [node for node in self.base["nodes"] if node["name"] != "taskforge-244"]
         self.base["fileStoreNodes"] = [name for name in self.base["fileStoreNodes"]
                                       if name in {node["name"] for node in self.base["nodes"]}]
@@ -51,14 +51,14 @@ class ConfigTests(unittest.TestCase):
             self.write(value)
         value = copy.deepcopy(self.base)
         value["nodes"][1]["roles"]["controlPlane"] = False
-        with self.assertRaisesRegex(ValueError, "three or four embedded-etcd"):
+        with self.assertRaisesRegex(ValueError, "At least three embedded-etcd"):
             self.write(value)
         value = copy.deepcopy(self.base)
         value["namespace"] = "other"
         with self.assertRaisesRegex(ValueError, "taskforge-v2"):
             self.write(value)
 
-    def test_four_embedded_etcd_control_planes(self):
+    def test_embedded_etcd_control_planes_have_no_fixed_ceiling(self):
         value = copy.deepcopy(self.base)
         value["nodes"].append({"name": "etcd-4", "vpnAddress": "10.80.0.6",
                                "roles": {"controlPlane": True, "fullApi": False,
@@ -66,11 +66,13 @@ class ConfigTests(unittest.TestCase):
         c = self.write(value)
         self.assertEqual(sum(n["roles"]["controlPlane"] for n in c["nodes"]), 4)
         self.assertIn("10.80.0.6", {x["ip"] for x in c["apiAccess"] if x["port"] == 6443})
-        value["nodes"].append({"name": "etcd-5", "vpnAddress": "10.80.0.7",
-                               "roles": {"controlPlane": True, "fullApi": False,
-                                         "compute": False, "database": False}})
-        with self.assertRaisesRegex(ValueError, "three or four embedded-etcd"):
-            self.write(value)
+        for ordinal in range(5, 13):
+            value["nodes"].append({"name": f"etcd-{ordinal}", "vpnAddress": f"10.80.1.{ordinal}",
+                                   "roles": {"controlPlane": True, "fullApi": False,
+                                             "compute": False, "database": False}})
+        c = self.write(value)
+        self.assertEqual(sum(n["roles"]["controlPlane"] for n in c["nodes"]), 12)
+        self.assertEqual(len(c["apiAccess"]), 13)
 
     def test_bootstrap_is_a_voter_and_additional_compute_node_is_an_agent(self):
         value = copy.deepcopy(self.base)
@@ -97,8 +99,15 @@ class ConfigTests(unittest.TestCase):
     def test_minimum_three_primaries_and_no_mutable_installer_pin(self):
         value = copy.deepcopy(self.base)
         value["nodes"][2]["roles"]["database"] = False
-        with self.assertRaisesRegex(ValueError, "Three or four PostgreSQL primary nodes"):
+        with self.assertRaisesRegex(ValueError, "At least three PostgreSQL primary nodes"):
             self.write(value)
+        value = copy.deepcopy(self.base)
+        for ordinal in range(4, 9):
+            value["nodes"].append({"name": f"database-{ordinal}", "vpnAddress": f"10.80.1.{ordinal}",
+                                   "roles": {"controlPlane": False, "fullApi": False,
+                                             "compute": False, "database": True}})
+        c = self.write(value)
+        self.assertEqual(sum(n["roles"]["database"] for n in c["nodes"]), 8)
         value = copy.deepcopy(self.base)
         value["k3sInstallScriptSha256"] = "0" * 64
         with self.assertRaisesRegex(ValueError, "SHA-256"):

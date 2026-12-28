@@ -142,7 +142,6 @@ internal static partial class ObservabilityApiEndpoints
             if (!ClusterControlModel.ValidNode(nodeId, request, nodes))
                 return "INVALID_NODE_CONFIGURATION";
             var old = nodes.SingleOrDefault(x => x.Id == nodeId);
-            if (old is null && nodes.Count >= 128) return "NODE_LIMIT";
             if (state.ControllerNodeId == nodeId && (!request.FullApi || !request.Enabled || request.Draining)) return "TRANSFER_CONTROLLER_FIRST";
             var wasServing = old is not null && old.FullApi && old.Enabled && !old.Draining;
             var willServe = request.FullApi && request.Enabled && !request.Draining;

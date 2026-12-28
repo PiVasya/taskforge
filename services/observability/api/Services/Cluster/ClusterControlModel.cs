@@ -79,18 +79,18 @@ internal static partial class ClusterControlModel
             && !(b[0] == 100 && b[1] is >= 64 and <= 127);
     }
     internal static bool ValidComputeReplicas(Dictionary<string, int>? values) => values is null ||
-        values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && x.Value is >= 1 and <= 16);
+        values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && x.Value >= 1);
     internal static bool ValidComputeRestarts(Dictionary<string, string>? values) => values is null ||
         values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && RestartRegex().IsMatch(x.Value));
     internal static bool ValidNode(string id, ClusterNodeUpdate request, IReadOnlyList<ClusterNodeConfig> nodes)
-        => ValidId(id) && request.ExpectedRevision >= 0 && request.Priority is >= 0 and <= 10000
+        => ValidId(id) && request.ExpectedRevision >= 0 && request.Priority >= 0
             && (request.FullApi || request.Compute || request.Database || !request.Enabled || request.Draining)
             && ValidComputeReplicas(request.ComputeReplicas)
             && (string.IsNullOrEmpty(request.OriginIp) || ValidOrigin(request.OriginIp))
             && (string.IsNullOrEmpty(request.OriginIp) || !nodes.Any(x => x.Id != id && x.OriginIp == request.OriginIp));
     private static bool Bounded(string? value, int max = 512) => value is null || value.Length <= max;
     private static bool ValidHost(HostReport? host) => host is null ||
-        host.CpuPercent is null or >= 0 and <= 100 && host.CpuCount is null or >= 1 and <= 4096
+        host.CpuPercent is null or >= 0 and <= 100 && host.CpuCount is null or >= 1
         && host.MemoryUsed is null or >= 0 && host.MemoryTotal is null or > 0
         && host.DiskUsed is null or >= 0 && host.DiskTotal is null or > 0
         && host.UptimeSeconds is null or >= 0 && host.TemperatureC is null or >= -100 and <= 200
@@ -98,8 +98,8 @@ internal static partial class ClusterControlModel
     private static bool ValidNetwork(NetworkReport? network) => network is null ||
         Bounded(network.Hostname, 253) && Bounded(network.Kernel) && Bounded(network.InternalIp, 64)
         && Bounded(network.VpnAddress, 64) && Bounded(network.VpnInterface, 64) && Bounded(network.Firewall, 64)
-        && Bounded(network.Error, 4000) && (network.WireGuardPeers is null || network.WireGuardPeers.Length <= 128
-        && network.WireGuardPeers.All(p => p is not null && Bounded(p.Endpoint) && p.AllowedIps is not null && p.AllowedIps.Length <= 32
+        && Bounded(network.Error, 4000) && (network.WireGuardPeers is null ||
+        network.WireGuardPeers.All(p => p is not null && Bounded(p.Endpoint) && p.AllowedIps is not null
             && p.AllowedIps.All(x => Bounded(x, 64)) && p.LatestHandshake >= 0
             && p.ReceiveBytes >= 0 && p.TransmitBytes >= 0));
     internal static bool ValidReport(AgentReport report)
@@ -108,11 +108,11 @@ internal static partial class ClusterControlModel
             || (report.Health == "Healthy" && (!report.NodeReady || report.FullApiDesired && !report.FullApiWorkloadsReady))
             || report.AppliedGeneration < 0 || !Bounded(report.ControlError, 4000)
             || !ValidHost(report.Host) || !ValidNetwork(report.Network)
-            || report.Workloads is null || report.Workloads.Length > 256) return false;
+            || report.Workloads is null) return false;
         if (!ValidCapacity(report.Capacity) || !ValidCapacity(report.Allocatable)) return false;
         return report.Workloads.All(w => w is not null && ValidMetadata(w.Name) && ValidMetadata(w.Namespace)
             && (w.Kind is "deployments" or "statefulsets" or "daemonsets") && ValidMetadata(w.ResourceVersion)
-            && w.Desired is >= 0 and <= 10000 && w.Ready is >= 0 and <= 10000
+            && w.Desired >= 0 && w.Ready >= 0
             && Bounded(w.Base, 64) && (!w.Editable || w.Base is not null && ComputeNames.Contains(w.Base)));
     }
     private static bool ValidMetadata(string? value) => value is not null && MetadataRegex().IsMatch(value);

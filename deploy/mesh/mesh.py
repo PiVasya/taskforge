@@ -88,7 +88,7 @@ def registry(value):
     ssh_target(coordinator.get("sshHost"), optional=False)
     require(type(coordinator.get("sshPort")) is int and 1 <= coordinator["sshPort"] <= 65535, "Invalid coordinator SSH port")
     peers = value.get("peers")
-    require(isinstance(peers, list) and 1 <= len(peers) <= 100, "Mesh supports 1..100 peers")
+    require(isinstance(peers, list) and len(peers) >= 1, "Mesh requires at least one peer")
     peers = [peer(copy.deepcopy(p)) for p in peers]
     require(len({p["name"] for p in peers}) == len(peers), "Duplicate mesh peer name")
     require(len({p["vpnAddress"] for p in peers}) == len(peers), "Duplicate mesh VPN address")

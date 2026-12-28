@@ -8,7 +8,7 @@ def require(value, message):
 
 def audit_script(mode, count, source_index=0):
     # Only numeric aliases, fixed verbs, and a generated probe key enter shell.
-    require(mode in ('seed', 'check', 'probe') and 1 <= count <= 100 and 0 <= source_index < count,
+    require(mode in ('seed', 'check', 'probe') and count >= 1 and 0 <= source_index < count,
             'Invalid file audit plan')
     peers = ' '.join('n'+str(i) for i in range(count))
     start = r'''set -eu

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manage TaskForge's three-or-four node-local PostgreSQL primaries and Spock links.
+"""Manage TaskForge's node-local PostgreSQL primaries and Spock links.
 
 Each application node connects only to its matching pgEdge read-write Service.
 Spock carries database changes between every configured primary; application
@@ -49,6 +49,20 @@ REPLICATION_MAX_LAG_BYTES = 64 * 1024 * 1024
 REPLICATION_CATCHUP_TIMEOUT_SECONDS = 2 * 60 * 60
 
 
+def replication_capacity(c):
+    # Every database node subscribes to every peer for every service database.
+    # Add eight slots of room for table-sync workers and operator activity,
+    # while retaining the existing 32-capacity floor for three-node clusters.
+    subscriptions = (len(c['databaseNodes']) - 1) * len(SERVICES)
+    capacity = max(32, subscriptions + 8)
+    settings = {key: str(capacity) for key in (
+        'max_wal_senders', 'max_replication_slots',
+        'max_logical_replication_workers', 'max_active_replication_origins')}
+    # PostgreSQL worker processes also host CNPG/Spock background workers.
+    settings['max_worker_processes'] = str(max(64, capacity + 16))
+    return settings
+
+
 def load_config(path):
     c = json.loads(Path(path).expanduser().read_text())
     require(isinstance(c, dict) and c.get('schemaVersion') == 2, 'Expected single-cluster configuration schemaVersion=2')
@@ -74,8 +88,8 @@ def load_config(path):
         if roles.get('fullApi') is True:
             roles['database'] = True
     nodes = [n for n in c['nodes'] if n.get('roles', {}).get('database') is True]
-    require(3 <= len(nodes) <= 4 and len({n['name'] for n in nodes}) == len(nodes),
-            'pgEdge requires three or four distinct PostgreSQL primary nodes')
+    require(len(nodes) >= 3 and len({n['name'] for n in nodes}) == len(nodes),
+            'pgEdge requires at least three distinct PostgreSQL primary nodes')
     for node in nodes:
         require(isinstance(node.get('name'), str) and NAME.fullmatch(node['name']),
                 'Invalid PostgreSQL node name')
@@ -141,11 +155,7 @@ def values(c):
         'postgresql': {
             'parameters': {
                 'wal_level': 'logical',
-                'max_worker_processes': '64',
-                'max_wal_senders': '32',
-                'max_replication_slots': '32',
-                'max_logical_replication_workers': '32',
-                'max_active_replication_origins': '32',
+                **replication_capacity(c),
                 'track_commit_timestamp': 'on',
                 # Large one-time imports can keep Spock in its output callback
                 # longer than 60s. The sender then disconnects before the
@@ -352,9 +362,37 @@ def helm_pgedge_node_names(c):
     except (AttributeError, KeyError, TypeError) as error:
         raise ValueError('Existing pgEdge Helm values do not contain a readable node inventory') from error
     require(names and all(isinstance(name, str) and NAME.fullmatch(name) for name in names)
-            and len(names) == len(set(names)) and 3 <= len(names) <= 4,
+            and len(names) == len(set(names)) and len(names) >= 3,
             'Existing pgEdge Helm node inventory is invalid')
     return names
+
+
+def helm_pgedge_values(c):
+    helm = shutil.which('helm')
+    require(helm is not None, 'Helm is required for pgEdge management')
+    if not helm_release_exists(c, c['database']['release'], c['dbNamespace']):
+        return None
+    raw = run([helm, '--kubeconfig', c['kubeconfig'], 'get', 'values', c['database']['release'],
+               '--namespace', c['dbNamespace'], '-o', 'json'],
+              label='Inspect existing pgEdge values', env=operator_env(c))
+    try:
+        values_obj = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError('Existing pgEdge Helm values are unreadable') from error
+    require(isinstance(values_obj, dict), 'Existing pgEdge Helm values are not an object')
+    return values_obj
+
+
+def normalized_pgedge_values(values_obj):
+    """Ignore one-time per-node bootstrap hints after a Helm install has begun."""
+    normalized = json.loads(json.dumps(values_obj))
+    pgedge = normalized.get('pgEdge')
+    nodes = pgedge.get('nodes', []) if isinstance(pgedge, dict) else []
+    if isinstance(nodes, list):
+        for node in nodes:
+            if isinstance(node, dict):
+                node.pop('bootstrap', None)
+    return normalized
 
 
 def validate_additive_database_change(existing, desired):
@@ -415,7 +453,7 @@ def preflight_operator_ownership(c):
         require(not existing, 'Operator namespace already exists; refusing to adopt it: ' + namespace)
 
 
-def install_pgedge(c, credentials):
+def install_pgedge(c, credentials, pending_database_nodes=()):
     helm = shutil.which('helm')
     require(helm is not None, 'Helm is required for pgEdge installation')
     for service in SERVICES:
@@ -431,10 +469,32 @@ def install_pgedge(c, credentials):
         require(helm_release_exists(c, c['database']['release'], c['dbNamespace']), 'Recorded pgEdge release is missing')
         additions = validate_additive_database_change(installed_nodes, desired_nodes)
         release_status = helm_release_status(c, c['database']['release'], c['dbNamespace'])
-        if additions or release_status != 'deployed':
+        desired_values = values(c)
+        installed_values = helm_pgedge_values(c)
+        if additions or release_status != 'deployed' or \
+                normalized_pgedge_values(installed_values) != normalized_pgedge_values(desired_values):
             with tempfile.TemporaryDirectory(prefix='taskforge-pgedge-') as tmp:
                 values_path = Path(tmp) / 'values.json'
-                values_path.write_text(json.dumps(values(c)))
+                chart_values = desired_values
+                bootstrap_nodes = set(additions) | set(pending_database_nodes)
+                require(bootstrap_nodes.issubset(set(desired_nodes)),
+                        'In-progress pgEdge bootstrap references a node outside the desired inventory')
+                if bootstrap_nodes:
+                    # pgEdge chart 1.2.0 requires an explicit bootstrap mode
+                    # for a node that is new to the Helm release. Bootstrap it
+                    # from one existing primary; the manager later adds the
+                    # remaining application-database subscriptions.
+                    source_nodes = [node['name'] for node in c['databaseNodes']
+                                    if node['name'] in installed_nodes and node['name'] not in bootstrap_nodes]
+                    require(source_nodes, 'An additive pgEdge primary needs an existing seed primary')
+                    source_node = source_nodes[0]
+                    for chart_node in chart_values['pgEdge']['nodes']:
+                        if chart_node['name'] in bootstrap_nodes:
+                            chart_node['bootstrap'] = {
+                                'mode': 'spock',
+                                'sourceNode': source_node,
+                            }
+                values_path.write_text(json.dumps(chart_values))
                 run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', c['database']['release'],
                      'pgedge/pgedge', '--version', c['database']['chartVersion'], '--namespace', c['dbNamespace'],
                      '--values', str(values_path), '--wait', '--timeout', '30m'], timeout=1860,
@@ -778,10 +838,11 @@ def ensure(c, credential_file):
         current = state(c)
     if current and current.get('data', {}).get('phase') == 'adding':
         pending_database_nodes = json.loads(current['data'].get('pendingDatabaseNodes', '[]'))
-    current = install_pgedge(c, credentials)
+    current = install_pgedge(c, credentials, pending_database_nodes)
     ensure_replication_settings_config(c)
     create_service_databases(c, pending_database_nodes)
     verify(c, credentials)
+    repair_database_telemetry_mesh(c)
     publish_connections(c, credentials)
     ready_state = dict(current['data'], phase='ready', configHash=config_hash,
                        chartVersion=c['database']['chartVersion'], primaryCount=str(len(c['databaseNodes'])),
@@ -910,6 +971,18 @@ def verify(c, credentials=None):
                         "(SELECT setting FROM pg_settings WHERE name='spock.save_resolutions');")
         require(settings == '1800000|1800000|off',
                 f'PostgreSQL replication settings must be 30min/30min/off on {node["name"]}, got {settings}')
+        capacity = psql(c, node, 'postgres',
+                        "SELECT (SELECT setting FROM pg_settings WHERE name='max_worker_processes') || '|' || "
+                        "(SELECT setting FROM pg_settings WHERE name='max_wal_senders') || '|' || "
+                        "(SELECT setting FROM pg_settings WHERE name='max_replication_slots') || '|' || "
+                        "(SELECT setting FROM pg_settings WHERE name='max_logical_replication_workers') || '|' || "
+                        "(SELECT setting FROM pg_settings WHERE name='max_active_replication_origins');")
+        expected_capacity = '|'.join(replication_capacity(c)[key] for key in (
+            'max_worker_processes',
+            'max_wal_senders', 'max_replication_slots',
+            'max_logical_replication_workers', 'max_active_replication_origins'))
+        require(capacity == expected_capacity,
+                f'PostgreSQL replication capacity must be {expected_capacity} on {node["name"]}, got {capacity}')
     for node in c['databaseNodes']:
         for service in SERVICES:
             db, role = db_name(service), role_name(service)
@@ -948,6 +1021,65 @@ def verify(c, credentials=None):
                      f'GRANT SELECT ("Code", "Rank", "IsActive") ON public."FeatureRoles" TO {quote_ident(role_name("education"))};')
     print(f'PASS: {len(c["databaseNodes"])} pinned primaries; all {len(SERVICES)} service databases have '
           f'{len(c["databaseNodes"]) - 1} active peer subscriptions and matching schema/history.')
+
+
+def repair_database_telemetry_mesh(c):
+    database = db_name('observability')
+    relation = 'public."ClusterDatabaseObservations"'
+    expected = {node['name'] for node in c['databaseNodes']}
+    existence = {
+        node['name']: psql(c, node, database,
+                           'SELECT to_regclass(' + sql_lit(relation) + ') IS NOT NULL;') == 't'
+        for node in c['databaseNodes']
+    }
+    if not any(existence.values()):
+        # A fresh application database has not run its first observability
+        # migration yet. There is no telemetry relation to reconcile.
+        return
+    require(all(existence.values()),
+            'Cluster database telemetry relation exists on only part of the pgEdge mesh')
+
+    rows_by_node = {}
+    for node in c['databaseNodes']:
+        raw = psql(c, node, database,
+                   'SELECT COALESCE(json_agg("NodeId" ORDER BY "NodeId"), \'[]\'::json)::text '
+                   'FROM ' + relation + ';')
+        rows_by_node[node['name']] = set(json.loads(raw))
+    # A newly added primary is reconciled before its API starts reporting its
+    # own row. Compare only rows already present in the mesh; the new reporter
+    # will publish its NodeId after the workload rollout.
+    observed = set().union(*rows_by_node.values())
+    require(observed.issubset(expected),
+            'Cluster database telemetry contains a NodeId outside the configured database inventory')
+    if all(rows == observed for rows in rows_by_node.values()):
+        return
+
+    providers = [node['name'] for node in c['databaseNodes'] if rows_by_node[node['name']] == observed]
+    require(providers,
+            'No pgEdge primary has a complete ClusterDatabaseObservations row inventory; refusing to guess telemetry data')
+    provider = providers[0]
+    for subscriber in c['databaseNodes']:
+        if rows_by_node[subscriber['name']] == observed:
+            continue
+        subscription = 'sub_' + '_'.join((provider, subscriber['name'])).replace('-', '_')
+        exists = psql(c, subscriber, database,
+                      'SELECT count(*) FROM spock.subscription WHERE sub_name=' + sql_lit(subscription) + ';')
+        require(exists == '1',
+                f'Missing telemetry repair subscription {subscription} on {subscriber["name"]}')
+        psql(c, subscriber, database,
+             f'SELECT spock.sub_resync_table({sql_lit(subscription)}, {sql_lit(relation)}::regclass, true);',
+             timeout=300)
+        # Keep resync and wait in separate psql calls so the truncate commits
+        # before the asynchronous table-sync worker needs its relation lock.
+        psql(c, subscriber, database,
+             f'SELECT spock.table_wait_for_sync({sql_lit(subscription)}, {sql_lit(relation)}::regclass);',
+             timeout=300)
+        raw = psql(c, subscriber, database,
+                   'SELECT COALESCE(json_agg("NodeId" ORDER BY "NodeId"), \'[]\'::json)::text '
+                   'FROM ' + relation + ';')
+        require(set(json.loads(raw)) == observed,
+                f'ClusterDatabaseObservations did not converge on {subscriber["name"]}')
+        print(f'Resynced ClusterDatabaseObservations from {provider} to {subscriber["name"]}.', flush=True)
 
 
 def main():

@@ -53,7 +53,7 @@ export function validateClusterOptions(c,images){
   assert(c.gatewayNodePort===undefined,'Choose VPN hostPort or external NodePort, not both');
  }
  assert(typeof c.clusterDomain==='string' && /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9-]+$/.test(c.clusterDomain),'Invalid clusterDomain');
- assert(Array.isArray(c.nodes)&&c.nodes.length>=1&&c.nodes.length<=100,'Expected a node inventory');
+ assert(Array.isArray(c.nodes)&&c.nodes.length>=1,'Expected a non-empty node inventory');
  const names=new Set();
  for(const n of c.nodes){
   assert(dns(n.name)&&!names.has(n.name),'Node names must be distinct DNS labels');names.add(n.name);
@@ -62,7 +62,7 @@ export function validateClusterOptions(c,images){
   if(n.roles.fullApi)n.roles.database=true;
   if(n.computeReplicas!==undefined){
    assert(n.computeReplicas && !Array.isArray(n.computeReplicas),'computeReplicas must be an object');
-   for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=0&&count<=16,'Invalid per-node compute replicas');
+   for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=0&&count<=2147483647,'Invalid per-node compute replicas');
   }
  }
  if(c.gatewayVpnPort!==undefined)assert(new Set(c.nodes.map(n=>n.vpnAddress)).size===c.nodes.length,'VPN IPs must be unique');
@@ -77,16 +77,16 @@ export function validateClusterOptions(c,images){
  const supportBotPrimary=c.supportBotPrimaryNode??(fullApiNodes.find(n=>n.name==='taskforge-176')?.name??fullApiNodes[0]?.name);
  assert(fullApiNodes.some(n=>n.name===supportBotPrimary),'supportBotPrimaryNode must be a configured full-API node');
  const databaseEngine=c.database?.engine;
- assert(databaseEngine==='pgedge','Only the three-or-four-primary pgEdge/Spock topology is supported');
+ assert(databaseEngine==='pgedge','Only the scalable pgEdge/Spock topology is supported');
  if(databaseEngine==='pgedge'){
   const databaseNodeCount=c.nodes.filter(n=>n.roles.database).length;
-  assert(databaseNodeCount>=3&&databaseNodeCount<=4,'pgEdge requires three or four PostgreSQL primary nodes');
+  assert(databaseNodeCount>=3,'pgEdge requires at least three PostgreSQL primary nodes');
   assert(fullApiNodes.every(n=>n.roles.database),'Every Full API node must own a local PostgreSQL primary');
   assert(dns(c.database.appName)&&c.database.appName.length<=26,'database.appName must be a DNS name up to 26 characters');
   assert(c.nodes.filter(n=>n.roles.database).every(n=>c.database.appName.length+n.name.length+4<=63),
    'pgEdge appName and node name exceed the PostgreSQL Service DNS label limit');
  }
- assert(Array.isArray(c.apiAccess)&&c.apiAccess.length>0&&c.apiAccess.length<=10,'Exact API service and endpoint addresses are required');
+ assert(Array.isArray(c.apiAccess)&&c.apiAccess.length>0,'Exact API service and endpoint addresses are required');
  for(const a of c.apiAccess)assert(isIP(a.ip)!==0 && !['0.0.0.0','::'].includes(a.ip)&&Number.isInteger(a.port)&&a.port>0&&a.port<=65535,'Invalid API address');
  let url;try{url=new URL(c.publicUrl);}catch{throw new Error('publicUrl must be an origin');}
  assert(!url.username&&!url.password&&!url.search&&!url.hash&&url.pathname==='/'&&

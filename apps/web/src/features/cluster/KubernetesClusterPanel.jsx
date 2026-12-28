@@ -47,7 +47,8 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
   const servicePods = pods.filter(p => p.ownerKind !== 'Job');
   const activePods = servicePods.filter(p => p.phase !== 'Succeeded');
   const readyPods = activePods.filter(p => p.ready && p.phase === 'Running' && !p.deletionTimestamp).length;
-  const workloadProblems = workloads.filter(w => w.desired === 0 || w.ready < w.desired || w.available < w.desired);
+  const activeWorkloads = workloads.filter(w => w.desired > 0);
+  const workloadProblems = activeWorkloads.filter(w => w.ready < w.desired || w.available < w.desired);
   const dbReady = data?.databaseClusters?.length > 0 && data.databaseClusters.every(c => c.ready);
   const healthy = !!data && !error && nodes.length > 0 && readyNodes === nodes.length && nodes.every(n => !n.warnings?.length)
     && readyPods === activePods.length && workloadProblems.length === 0 && dbReady;
@@ -107,7 +108,7 @@ export default function KubernetesClusterPanel({ data, loading, updating = false
       <section className="tf-cluster-overview" aria-label="Сводка Kubernetes">
         <Overview icon={Server} label="Узлы Ready" value={`${readyNodes}/${nodes.length}`} hint="Фактические узлы" good={nodes.length > 0 && readyNodes === nodes.length} />
         <Overview icon={Box} label="Pod сервисов готовы" value={`${readyPods}/${activePods.length}`} hint="Одноразовые Job Pod’ы отдельно" good={readyPods === activePods.length} />
-        <Overview icon={Activity} label="Workload готовы" value={`${workloads.length - workloadProblems.length}/${workloads.length}`} hint="Deployment, DaemonSet и StatefulSet" good={workloadProblems.length === 0} />
+        <Overview icon={Activity} label="Workload готовы" value={`${activeWorkloads.length - workloadProblems.length}/${activeWorkloads.length}`} hint="Workload с желаемыми репликами" good={workloadProblems.length === 0} />
         <Overview icon={Database} label="pgEdge / CNPG" value={dbReady ? 'Готово' : 'Проверить'} hint="CNPG Cluster readiness; Spock показан по нодам" good={dbReady} />
       </section>
       <ClusterResourceCharts nodes={nodes} />
