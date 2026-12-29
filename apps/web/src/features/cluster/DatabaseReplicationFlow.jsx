@@ -20,6 +20,8 @@ function ReplicationEdge({ id, sourceX, sourceY, targetX, targetY, markerEnd, st
 }
 
 function DbNode({ data }) {
+  const databaseName = data.database || '';
+  const databaseLabel = databaseName === 'taskforge_k3s_observability' ? 'Служебная БД мониторинга' : databaseName || 'PostgreSQL / pgEdge';
   return <article className={`tf-cluster-db-node is-${data.tone}`}>
     {['left', 'right', 'top', 'bottom'].flatMap(side => [
       <Handle key={`target-${side}`} id={`target-${side}`} type="target" position={Position[side[0].toUpperCase() + side.slice(1)]} />,
@@ -28,9 +30,9 @@ function DbNode({ data }) {
     <header className="tf-cluster-db-node-head">
       <span className="tf-cluster-db-node-icon"><Database size={17} /></span>
       <span><strong>{data.name}</strong><small>{data.role}</small></span>
-      <Tag tone={data.tone} dot>{data.health}</Tag>
+      <Tag tone={data.tone} dot>{displayHealth(data.health)}</Tag>
     </header>
-    <div className="tf-cluster-db-node-meta"><span>{data.database || 'PostgreSQL / pgEdge'}</span><span>{data.version ? `PostgreSQL ${data.version}` : 'Версия не получена'}</span></div>
+    <div className="tf-cluster-db-node-meta"><span title={databaseName || undefined}>{databaseLabel}</span><span>{data.version ? `PostgreSQL ${data.version}` : 'Версия не получена'}</span></div>
     <div className="tf-cluster-db-node-foot"><span>Каналов Spock</span><strong>{data.channelCount}</strong></div>
     <small className="tf-cluster-db-node-time">Снимок · {data.observedAt ? dateTime(data.observedAt) : 'нет данных'}</small>
     {data.error && <small className="tf-cluster-db-node-error" title={data.error}>{data.error}</small>}
@@ -160,7 +162,7 @@ export default function DatabaseReplicationFlow({ topology }) {
   const healthyConnectionCount = graph.connections.filter(connection => connection.tone === 'good').length;
   return <section className="tf-cluster-panel tf-cluster-db-flow-panel">
     <div className="tf-cluster-panel-head">
-      <div className="tf-cluster-heading"><Share2 size={17} /><h2>Связи баз данных</h2></div>
+      <div className="tf-cluster-heading"><Share2 size={17} /><h2>Проверка Spock · БД мониторинга</h2></div>
       <div className="tf-cluster-db-flow-legend"><Tag tone="good">Spock реплицирует</Tag><Tag tone="warn">Нет свежего отчёта</Tag><Tag tone="bad">Канал не работает</Tag></div>
     </div>
     {topology === null
@@ -200,7 +202,7 @@ export default function DatabaseReplicationFlow({ topology }) {
               </tr>)}
             </tbody></table></div>
           </div>}
-          <div className="tf-cluster-db-flow-caption">Стрелка показывает направление provider → получатель. Зелёный — канал реплицирует и отчёт БД свежий; жёлтый — БД-получатель не подтвердила состояние; красный — канал не реплицирует. Это состояние Spock, не захват сетевых пакетов.</div>
+          <div className="tf-cluster-db-flow-caption">График показывает каналы Spock служебной БД мониторинга taskforge_k3s_observability, а не всех 11 баз приложения. Стрелка показывает provider → получатель. Жёлтый статус означает, что от узла давно не приходил свежий отчёт; он сам по себе не доказывает остановку репликации.</div>
         </>}
   </section>;
 }

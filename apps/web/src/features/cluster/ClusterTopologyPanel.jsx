@@ -16,6 +16,14 @@ const describeError = e => {
 };
 const healthTone = value => value === 'Healthy' || value === 'Bound' ? 'good' : value === 'Unhealthy' || value === 'Lost' ? 'bad' : 'warn';
 const handshake = value => value > 0 ? dateTime(Number(value) * 1000) : 'Не было';
+const databaseStatus = node => {
+  if (!node.appliedRoles) return 'Нет данных о БД';
+  if (!node.appliedRoles.database) return 'Не развёрнута';
+  if (!node.databasePodReady) return 'PostgreSQL не готова';
+  if (node.databaseHealth === 'Healthy') return 'Готова';
+  if (node.databaseHealth === 'Unhealthy') return 'Ошибка проверки Spock';
+  return 'PostgreSQL готова · нет свежего отчёта Spock';
+};
 
 export function useClusterTopology(auto) {
   const [data, setData] = useState(null);
@@ -148,19 +156,19 @@ export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, o
       <div className="tf-cluster-detail-content grid gap-3">
         {error && <div role="alert" className="tf-cluster-callout is-warn">{error}</div>}
         {data && <>
-          <p>Роли применяются прямо к нодам K3s. БД показывается по фактическому состоянию CNPG; включить Full API без готовой локальной БД нельзя. Ревизия {data.revision}.</p>
+          <p>Для Full API нужны готовая локальная БД и свежий отчёт Spock. Ревизия {data.revision}.</p>
           <div className="tf-cluster-table-scroll"><table className="tf-cluster-table"><thead><tr><th>Сервер</th><th>Желаемая роль</th><th>Фактическая роль</th><th>Локальная БД</th><th>Действие</th></tr></thead><tbody>
-            {nodes.map(n => <tr key={n.id}><th>{n.id}<small>{n.appliedRoles?.ready ? 'K3s Ready' : 'K3s не Ready'}{n.appliedRoles && ` · ${n.appliedRoles.schedulable ? 'принимает Pods' : 'cordoned'}`}</small></th><td>{[n.fullApi && 'Full API', n.compute && 'Вычисления', n.database && 'PostgreSQL'].filter(Boolean).join(' · ') || 'Дополнительные роли выключены'}</td><td>{[n.appliedRoles?.fullApi && 'Full API', n.appliedRoles?.compute && 'Вычисления', n.appliedRoles?.database && 'PostgreSQL'].filter(Boolean).join(' · ') || 'Дополнительные роли выключены'}</td><td><Tag tone={n.databaseReady ? 'good' : 'warn'}>{n.databaseReady ? 'Готова' : 'Не развернута / не готова'}</Tag></td><td>{data.canManage && <button type="button" className="tf-cluster-button" disabled={busy} onClick={() => setForm({ ...n, originalId: n.id, expectedRevision: data.revision })}>Настроить</button>}</td></tr>)}
+            {nodes.map(n => <tr key={n.id}><th>{n.id}<small>{n.appliedRoles?.ready ? 'K3s Ready' : 'K3s не Ready'}{n.appliedRoles && ` · ${n.appliedRoles.schedulable ? 'принимает Pods' : 'cordoned'}`}</small></th><td>{[n.fullApi && 'Full API', n.compute && 'Вычисления', n.database && 'PostgreSQL'].filter(Boolean).join(' · ') || 'Дополнительные роли выключены'}</td><td>{[n.appliedRoles?.fullApi && 'Full API', n.appliedRoles?.compute && 'Вычисления', n.appliedRoles?.database && 'PostgreSQL'].filter(Boolean).join(' · ') || 'Дополнительные роли выключены'}</td><td><Tag tone={n.databaseReady ? 'good' : 'warn'}>{databaseStatus(n)}</Tag></td><td>{data.canManage && <button type="button" className="tf-cluster-button" disabled={busy} onClick={() => setForm({ ...n, originalId: n.id, expectedRevision: data.revision })}>Настроить</button>}</td></tr>)}
           </tbody></table></div>
           {!nodes.length && <p className="tf-cluster-muted">Ноды этого кластера не найдены.</p>}
           {form && data.canManage && <form className="grid gap-3" onSubmit={e => { e.preventDefault(); const { id, originalId, expectedRevision, ...values } = form; const { fullApi, compute, database, enabled, draining, priority, originIp } = values; change('put', `${path}/nodes/${encodeURIComponent(id)}`, { fullApi, compute, database, enabled, draining, priority: Number(priority), originIp }, expectedRevision); }}>
             <h3>Роли сервера {form.id}</h3>
             <label><input type="checkbox" checked={!!form.fullApi} disabled={busy || (!form.databaseReady && !form.fullApi)} onChange={e => setForm({ ...form, fullApi: e.target.checked, database: e.target.checked || form.database })} /> Full API</label>
-            {!form.databaseReady && <p className="tf-cluster-muted">Для Full API сначала нужна готовая локальная БД pgEdge. На этом сервере её пока нет.</p>}
+            {!form.databaseReady && <p className="tf-cluster-muted">Для Full API требуется подтверждение состояния локальной БД и Spock: {databaseStatus(form)}.</p>}
             <label><input type="checkbox" checked={!!form.compute} disabled={busy} onChange={e => setForm({ ...form, compute: e.target.checked })} /> Вычислительные воркеры</label>
             <label><input type="checkbox" checked={!!form.enabled} disabled={busy} onChange={e => setForm({ ...form, enabled: e.target.checked })} /> Узел включён</label>
             <label><input type="checkbox" checked={!!form.draining} disabled={busy} onChange={e => setForm({ ...form, draining: e.target.checked })} /> Запретить новые Pods (cordon)</label>
-            <p className="tf-cluster-muted">Cordon не выселяет уже работающие Pods и не удаляет базу. PostgreSQL: {form.databaseReady ? 'развёрнута и готова' : form.appliedRoles?.database ? 'развёрнута, но не готова' : 'не развёрнута'}.</p>
+            <p className="tf-cluster-muted">Cordon не выселяет уже работающие Pods и не удаляет базу. PostgreSQL: {databaseStatus(form)}.</p>
             <div className="flex gap-2"><button className="tf-cluster-button is-primary" type="submit" disabled={busy}>Применить в K3s</button><button className="tf-cluster-button" type="button" disabled={busy} onClick={() => setForm(null)}>Отмена</button></div>
           </form>}
         </>}
