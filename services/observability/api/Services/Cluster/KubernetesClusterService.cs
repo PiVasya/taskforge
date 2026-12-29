@@ -436,7 +436,8 @@ internal sealed class KubernetesClusterService
                     throw new RolloutConflictException($"{item.Kind}/{name} не готов; сначала восстановите его, затем повторите обновление.");
                 var template = Field(Field(item.Item, "spec"), "template");
                 if (PodImagesNeedUpdate(Field(template, "spec"), release.Images) ||
-                    (item.Kind == "DaemonSet" && name == "node-exporter" && NodeAgentNeedsUpdate(template, release.Images)))
+                    (item.Kind == "DaemonSet" && name == "node-exporter" && NodeAgentNeedsUpdate(template, release.Images)) ||
+                    (item.Kind == "DaemonSet" && name == "observability-api" && ObservabilityNeedsNodeAgentToken(Field(template, "spec"))))
                     changedWorkloads.Add((item.Resource, item.Kind, name, desired));
             }
 
@@ -704,6 +705,23 @@ internal sealed class KubernetesClusterService
         }
         var migrateNodeAgent = path.EndsWith("/daemonsets/node-exporter", StringComparison.Ordinal) &&
             NodeAgentNeedsUpdate(template, release.Images);
+        var migrateObservability = path.EndsWith("/daemonsets/observability-api", StringComparison.Ordinal) &&
+            ObservabilityNeedsNodeAgentToken(podSpec);
+        if (migrateObservability)
+        {
+            patchSpec["volumes"] = new JsonArray(new JsonObject
+            {
+                ["name"] = "host-node-metrics-token",
+                ["secret"] = new JsonObject { ["secretName"] = "taskforge-host-node-metrics", ["optional"] = true,
+                    ["items"] = new JsonArray(new JsonObject { ["key"] = "token", ["path"] = "token" }) }
+            });
+            var containers = patchSpec["containers"] as JsonArray;
+            if (containers is null) { containers = new JsonArray(); patchSpec["containers"] = containers; }
+            var observability = containers.OfType<JsonObject>().FirstOrDefault(c => c["name"]?.GetValue<string>() == "observability-api");
+            if (observability is null) { observability = new JsonObject { ["name"] = "observability-api" }; containers.Add(observability); }
+            observability["volumeMounts"] = new JsonArray(new JsonObject { ["name"] = "host-node-metrics-token",
+                ["mountPath"] = "/var/run/secrets/taskforge-host-node", ["readOnly"] = true });
+        }
         if (migrateNodeAgent)
         {
             patchSpec = JsonNode.Parse(NodeAgentTemplate.Value) as JsonObject
@@ -903,6 +921,30 @@ internal sealed class KubernetesClusterService
         var args = ItemsFrom(Field(matches[0], "args")).Select(x => x.GetString()).ToArray();
         var revision = Text(Field(Field(template, "metadata"), "annotations"), NodeAgentTemplateAnnotation);
         return image != wanted || args.Length != 1 || args[0] != "host-metrics" || revision != NodeAgentTemplateRevision;
+    }
+
+    internal static bool ObservabilityNeedsNodeAgentToken(JsonElement podSpec)
+    {
+        var containers = ItemsFrom(Field(podSpec, "containers"))
+            .Where(item => Text(item, "name") == "observability-api").ToArray();
+        if (containers.Length != 1) throw new InvalidOperationException("Не удалось определить контейнер observability-api.");
+        var volumes = ItemsFrom(Field(podSpec, "volumes"))
+            .Where(item => Text(item, "name") == "host-node-metrics-token").ToArray();
+        var mounts = ItemsFrom(Field(containers[0], "volumeMounts"))
+            .Where(item => Text(item, "name") == "host-node-metrics-token").ToArray();
+        if (volumes.Length > 1 || mounts.Length > 1) throw new InvalidOperationException("Повторяется подключение ключа агента.");
+        if (volumes.Length == 1)
+        {
+            var secret = Field(volumes[0], "secret");
+            if (Text(secret, "secretName") != "taskforge-host-node-metrics" ||
+                Field(secret, "optional").ValueKind != JsonValueKind.True ||
+                !Items(secret, "items").Any(item => Text(item, "key") == "token" && Text(item, "path") == "token"))
+                throw new InvalidOperationException("Подключение ключа агента отличается от ожидаемого.");
+        }
+        if (mounts.Length == 1 && (Text(mounts[0], "mountPath") != "/var/run/secrets/taskforge-host-node" ||
+            Field(mounts[0], "readOnly").ValueKind != JsonValueKind.True))
+            throw new InvalidOperationException("Путь ключа агента отличается от ожидаемого.");
+        return volumes.Length == 0 || mounts.Length == 0;
     }
 
     private static bool ReplacePodImages(JsonObject podSpec, IReadOnlyDictionary<string, string> images)

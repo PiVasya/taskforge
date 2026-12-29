@@ -268,29 +268,38 @@ def ensure_firewalld_pod_mesh(c):
     permanent = run([firewall, "--permanent", "--get-policies"], capture=True, timeout=30).split()
     policy = ("taskforge-k3s-db" if "taskforge-k3s-db" in policies or "taskforge-k3s-db" in permanent
               else "taskforge-k3s-pod-mesh")
-    policy_changed = False
+    policy_needs_reload = False
     if policy not in permanent:
         run([firewall, "--permanent", "--new-policy=" + policy], timeout=30)
         zone = run([firewall, "--get-default-zone"], capture=True, timeout=30).strip()
         require(zone, "firewalld returned an empty default zone")
         run([firewall, "--permanent", "--policy=" + policy, "--add-ingress-zone=" + zone], timeout=30)
         run([firewall, "--permanent", "--policy=" + policy, "--add-egress-zone=" + zone], timeout=30)
-        policy_changed = True
+        policy_needs_reload = True
     elif policy not in policies:
-        policy_changed = True
-    rule = (f'rule family="ipv4" source address="{c["podCIDR"]}" '
-            f'destination address="{c["podCIDR"]}" accept')
+        policy_needs_reload = True
+    rules = [(f'rule family="ipv4" source address="{c["podCIDR"]}" '
+              f'destination address="{c["podCIDR"]}" accept')]
+    # The per-Pod NetworkPolicy narrows these host firewall exceptions to the
+    # node agent. Enumerate configured control-plane nodes without a size cap.
+    for node in c["nodes"]:
+        if node.get("enabled", True) and node["roles"]["controlPlane"]:
+            for port in (2379, 6443):
+                rules.append(f'rule family="ipv4" source address="{c["podCIDR"]}" '
+                             f'destination address="{node["vpnAddress"]}/32" '
+                             f'port port="{port}" protocol="tcp" accept')
     permanent_rules = run([firewall, "--permanent", "--policy=" + policy, "--list-rich-rules"],
                           capture=True, timeout=30).splitlines()
-    if rule not in permanent_rules:
-        run([firewall, "--permanent", "--policy=" + policy, "--add-rich-rule=" + rule], timeout=30)
-        policy_changed = True
-    if policy_changed:
+    for rule in rules:
+        if rule not in permanent_rules:
+            run([firewall, "--permanent", "--policy=" + policy, "--add-rich-rule=" + rule], timeout=30)
+    if policy_needs_reload:
         run([firewall, "--reload"], timeout=30)
     runtime_rules = run([firewall, "--policy=" + policy, "--list-rich-rules"],
                         capture=True, timeout=30).splitlines()
-    if rule not in runtime_rules:
-        run([firewall, "--policy=" + policy, "--add-rich-rule=" + rule], timeout=30)
+    for rule in rules:
+        if rule not in runtime_rules:
+            run([firewall, "--policy=" + policy, "--add-rich-rule=" + rule], timeout=30)
 
 
 def k3s_wireguard_dropin(vpn_interface):

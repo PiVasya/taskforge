@@ -6,12 +6,34 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cluster import (await_system, ensure_ufw_control_plane, k3s_wireguard_dropin, reconcile_core_dns, reconcile_node_labels, require_ready_control_planes,
+from cluster import (await_system, ensure_firewalld_pod_mesh, ensure_ufw_control_plane, k3s_wireguard_dropin, reconcile_core_dns, reconcile_node_labels, require_ready_control_planes,
                      wait_ready, write_k3s_config)
 from kube import Kube
 
 
 class ClusterTests(unittest.TestCase):
+    def test_firewalld_allows_agent_control_ports_without_reload(self):
+        c = {'podCIDR': '10.52.0.0/16', 'nodes': [
+            {'name': 'a', 'vpnAddress': '10.80.0.1', 'roles': {'controlPlane': True}},
+            {'name': 'b', 'vpnAddress': '10.80.0.2', 'roles': {'controlPlane': True}},
+            {'name': 'worker', 'vpnAddress': '10.80.0.3', 'roles': {'controlPlane': False}},
+        ]}
+        calls = []
+        def firewall(args, **kwargs):
+            calls.append(args)
+            if '--get-policies' in args: return 'taskforge-k3s-db'
+            return ''
+        with patch('cluster.shutil.which', return_value='/usr/bin/firewall-cmd'), \
+             patch('cluster.subprocess.run', return_value=Mock(returncode=0, stdout='running')), \
+             patch('cluster.run', side_effect=firewall):
+            ensure_firewalld_pod_mesh(c)
+        rules = [item for call in calls for item in call if item.startswith('--add-rich-rule=')]
+        self.assertEqual(len(rules), 10)
+        self.assertTrue(any('10.80.0.2/32' in rule and 'port="2379"' in rule for rule in rules))
+        self.assertTrue(any('10.80.0.1/32' in rule and 'port="6443"' in rule for rule in rules))
+        self.assertFalse(any('10.80.0.3/32' in rule for rule in rules))
+        self.assertFalse(any('--reload' in call for call in calls))
+
     def test_control_plane_firewall_allows_only_configured_peers(self):
         nodes = [{'name': name, 'vpnAddress': ip, 'roles': {'controlPlane': cp}}
                  for name, ip, cp in [('a', '10.80.0.1', True), ('b', '10.80.0.2', True),

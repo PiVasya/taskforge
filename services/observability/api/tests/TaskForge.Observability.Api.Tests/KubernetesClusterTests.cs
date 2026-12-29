@@ -8,6 +8,17 @@ namespace TaskForge.Observability.Api.Tests;
 public sealed class KubernetesClusterTests
 {
     [Fact]
+    public void UpdaterAddsMissingAgentCredentialWithoutAdoptingAnotherSecret()
+    {
+        using var missing = JsonDocument.Parse("""{"containers":[{"name":"observability-api"}]}""");
+        using var valid = JsonDocument.Parse("""{"containers":[{"name":"observability-api","volumeMounts":[{"name":"host-node-metrics-token","mountPath":"/var/run/secrets/taskforge-host-node","readOnly":true}]}],"volumes":[{"name":"host-node-metrics-token","secret":{"secretName":"taskforge-host-node-metrics","optional":true,"items":[{"key":"token","path":"token"}]}}]}""");
+        using var foreign = JsonDocument.Parse("""{"containers":[{"name":"observability-api"}],"volumes":[{"name":"host-node-metrics-token","secret":{"secretName":"other","optional":true}}]}""");
+        Assert.True(KubernetesClusterService.ObservabilityNeedsNodeAgentToken(missing.RootElement));
+        Assert.False(KubernetesClusterService.ObservabilityNeedsNodeAgentToken(valid.RootElement));
+        Assert.Throws<InvalidOperationException>(() => KubernetesClusterService.ObservabilityNeedsNodeAgentToken(foreign.RootElement));
+    }
+
+    [Fact]
     public async Task HostNodeMetricsTokenCanAppearAfterApiStartup()
     {
         var directory = Path.Combine(Path.GetTempPath(), "taskforge-host-metrics-" + Guid.NewGuid().ToString("N"));
