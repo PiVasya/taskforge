@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cluster import (await_system, ensure_ufw_control_plane, k3s_wireguard_dropin, reconcile_core_dns, require_ready_control_planes,
+from cluster import (await_system, ensure_ufw_control_plane, k3s_wireguard_dropin, reconcile_core_dns, reconcile_node_labels, require_ready_control_planes,
                      wait_ready, write_k3s_config)
 from kube import Kube
 
@@ -145,6 +145,26 @@ class ClusterTests(unittest.TestCase):
         self.assertNotIn("cluster-init", agent_config)
         self.assertNotIn("bind-address", agent_config)
         self.assertNotIn("secrets-encryption", agent_config)
+        for config in (bootstrap, joined, agent_config):
+            self.assertNotIn('taskforge.io/full-api=', config)
+            self.assertNotIn('taskforge.io/compute=', config)
+            self.assertNotIn('taskforge.io/database=', config)
+            self.assertIn('taskforge.io/member=true', config)
+
+    def test_existing_mutable_node_roles_are_not_reset_by_deployment(self):
+        root = Path(__file__).resolve().parents[2]
+        c = json.loads((root / 'deploy/cluster.example.json').read_text())
+        n = c['nodes'][0]
+        from config import labels
+        live_labels = labels(c, n)
+        live_labels['taskforge.io/full-api'] = 'false' if live_labels['taskforge.io/full-api'] == 'true' else 'true'
+        del live_labels['taskforge.io/compute']
+        kube = Mock()
+        kube.run.return_value = json.dumps({'items': [{'metadata': {'name': n['name'], 'labels': live_labels}}]})
+        reconcile_node_labels(c, kube)
+        args = kube.run.call_args_list[-1].args
+        self.assertIn('taskforge.io/compute=' + labels(c, n)['taskforge.io/compute'], args)
+        self.assertFalse(any(arg.startswith('taskforge.io/full-api=') for arg in args))
 
     def test_system_allowlist_waits_for_initial_k3s_convergence(self):
         with patch("cluster.audit_system", side_effect=[ValueError("not ready"), None]) as audit, \

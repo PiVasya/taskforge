@@ -1,0 +1,8 @@
+# Standalone host container; it must run under a runtime independent of K3s.
+FROM golang:1.26.8-bookworm AS build
+WORKDIR /src
+COPY go.mod *.go ./
+RUN CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags='-s -w' -o /taskforge-node .
+FROM docker.io/rancher/k3s:v1.37.2-k3s1@sha256:bc340b84540f351ae23a1cef63b93d05bab20e12318d8186d60ce127c10d2124
+COPY --from=build /taskforge-node /usr/local/bin/taskforge-node
+ENTRYPOINT ["/usr/local/bin/taskforge-node", "host-node"]

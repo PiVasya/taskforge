@@ -138,6 +138,8 @@ class Secrets:
             "SQL_SANDBOX_MARKER": raw["sqlMarker"],
             "SQL_POSTGRES_RUNTIME_DIGEST": self.c["sqlImages"]["postgres"].split("@")[1],
             "SQL_MYSQL_RUNTIME_DIGEST": self.c["sqlImages"]["mysql"].split("@")[1]})
+        host_node_metrics = self.one_password("host-node-metrics-credentials.json", "taskforge-host-node-metrics")
+        self.ensure("taskforge-host-node-metrics", {"token": host_node_metrics})
         energy = self.one_password("energy-redis-credentials.json", "taskforge-energy-redis")
         self.ensure("taskforge-energy-redis", {"password": energy})
         cache = self.one_password("node-cache-redis-credentials.json", "taskforge-node-cache-redis")

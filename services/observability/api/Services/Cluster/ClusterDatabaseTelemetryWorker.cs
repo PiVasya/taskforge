@@ -49,12 +49,29 @@ internal sealed class ClusterDatabaseTelemetryWorker(IServiceScopeFactory scopes
         }
     }
 
+    internal static async Task<DatabaseReport> SampleRemoteAsync(IConfiguration configuration, string nodeId, CancellationToken ct)
+    {
+        var prefix = configuration["KubernetesTelemetry:DatabaseClusterPrefix"] ?? "taskforge-pg";
+        var databaseNamespace = configuration["KubernetesTelemetry:DatabaseNamespace"] ?? "taskforge-v2-db";
+        if (!ClusterControlModel.ValidId(nodeId) || !ClusterControlModel.ValidId(prefix) || !ClusterControlModel.ValidId(databaseNamespace))
+            throw new InvalidOperationException("Invalid database service identity.");
+        var settings = new NpgsqlConnectionStringBuilder(configuration.GetConnectionString("DefaultConnection"))
+        {
+            Host = $"{prefix}-{nodeId}-rw.{databaseNamespace}.svc.cluster.local",
+            Pooling = false,
+            Timeout = 3,
+            CommandTimeout = 5,
+        };
+        await using var source = NpgsqlDataSource.Create(settings.ConnectionString);
+        return await SampleAsync(source, nodeId, DateTimeOffset.UtcNow, ct);
+    }
+
     private static async Task<DatabaseReport> SampleAsync(NpgsqlDataSource source, string nodeId,
         DateTimeOffset now, CancellationToken ct)
     {
         await using var connection = await source.OpenConnectionAsync(ct);
         await using var command = connection.CreateCommand();
-        command.CommandTimeout = 8;
+        command.CommandTimeout = 5;
         command.CommandText = """
             SELECT current_setting('server_version'), pg_is_in_recovery(), current_database(),
                    (SELECT count(*) FROM spock.node),

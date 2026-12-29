@@ -463,6 +463,10 @@ export function buildClusterManifests(config,imageMap){
    spec:{podSelector:{matchLabels:{app:'minecraft-api'}},policyTypes:['Egress'],egress:[{
     to:[{ipBlock:{cidr:`${minecraftNode.vpnAddress}/32`}}],ports:[{protocol:'TCP',port:25566}]}]}});
  }
+ // Host-node metrics are reachable only at configured VPN addresses.
+ const hostMetricsRules=config.nodes.filter(n=>isIP(n.vpnAddress)===4 && /^(?:10\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|192\.168\.)/.test(n.vpnAddress)).map(n=>
+  ({to:[{ipBlock:{cidr:`${n.vpnAddress}/32`}}],ports:[{protocol:'TCP',port:9100}]}));
+ files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'observability-host-node-metrics',namespace:config.namespace},spec:{podSelector:{matchLabels:{app:'observability-api'}},policyTypes:['Egress'],egress:hostMetricsRules}});
  const nodeExporter=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
  if(nodeExporter)nodeExporter.spec.template.spec.nodeSelector={...(nodeExporter.spec.template.spec.nodeSelector||{}),[member]:'true','taskforge.io/cluster-id':config.clusterId};
  const appConfigHash=createHash('sha256').update(JSON.stringify(appConfig.data)).digest('hex');

@@ -465,3 +465,18 @@ test('only changed image or effective startup configuration rolls API pods',()=>
  const configChange=buildClusterManifests({...config(),minecraftEnabled:false},images);
  assert.notEqual(revision(item(first,'identity-api')),revision(item(configChange,'identity-api')));
 });
+
+test('host node metrics egress is limited to configured private node addresses',()=>{
+ const c=config();c.nodes[1].vpnAddress='10.80.0.2';c.nodes[2].vpnAddress='10.80.0.4';
+ const m=buildClusterManifests(c,images);
+ const policy=m.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='observability-host-node-metrics');
+ assert.ok(policy);
+ assert.deepEqual(policy.spec.egress.map(r=>r.to[0].ipBlock.cidr),['10.80.0.1/32','10.80.0.2/32','10.80.0.4/32']);
+ assert.ok(policy.spec.egress.every(r=>r.ports.length===1&&r.ports[0].port===9100));
+ const api=m.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='observability-api');
+ const pod=api.spec.template.spec;
+ const token=pod.volumes.find(v=>v.name==='host-node-metrics-token');
+ assert.deepEqual(token.secret,{secretName:'taskforge-host-node-metrics',optional:true,items:[{key:'token',path:'token'}]});
+ assert.ok(pod.containers[0].volumeMounts.some(v=>v.name==='host-node-metrics-token'&&v.mountPath==='/var/run/secrets/taskforge-host-node'&&v.readOnly));
+ assert.ok(!pod.containers[0].env.some(e=>e.name==='KubernetesTelemetry__HostNodeMetricsToken'));
+});

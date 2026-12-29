@@ -8,6 +8,61 @@ namespace TaskForge.Observability.Api.Tests;
 public sealed class KubernetesClusterTests
 {
     [Fact]
+    public async Task HostNodeMetricsTokenCanAppearAfterApiStartup()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "taskforge-host-metrics-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var path = Path.Combine(directory, "token");
+        const string token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        try
+        {
+            Assert.Null(await KubernetesClusterService.ReadHostNodeMetricsTokenAsync(path, null, CancellationToken.None));
+            await File.WriteAllTextAsync(path, token + "\n");
+            Assert.Equal(token, await KubernetesClusterService.ReadHostNodeMetricsTokenAsync(path, null, CancellationToken.None));
+            await File.WriteAllTextAsync(path, "not-a-token\n");
+            Assert.Null(await KubernetesClusterService.ReadHostNodeMetricsTokenAsync(path, null, CancellationToken.None));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void HostNodeMetricsUsesOnlyPrivateInternalNodeAddresses()
+    {
+        using var a = JsonDocument.Parse("""{"metadata":{"name":"one","labels":{"taskforge.io/host-node":"true"}},"status":{"addresses":[{"type":"ExternalIP","address":"10.80.0.4"},{"type":"InternalIP","address":"10.80.0.1"}]}}""");
+        using var b = JsonDocument.Parse("""{"metadata":{"name":"two","labels":{"taskforge.io/host-node":"true"}},"status":{"addresses":[{"type":"InternalIP","address":"8.8.8.8"}]}}""");
+        using var c = JsonDocument.Parse("""{"metadata":{"name":"three","labels":{"taskforge.io/host-node":"true"}},"status":{"addresses":[{"type":"InternalIP","address":"127.0.0.1"},{"type":"InternalIP","address":"192.168.10.2"}]}}""");
+        using var d = JsonDocument.Parse("""{"metadata":{"name":"not-enrolled"},"status":{"addresses":[{"type":"InternalIP","address":"10.80.0.5"}]}}""");
+        var addresses = KubernetesClusterService.ReadHostNodeAddresses([a.RootElement, b.RootElement, c.RootElement, d.RootElement]);
+        Assert.Equal("10.80.0.1", addresses["one"]);
+        Assert.False(addresses.ContainsKey("two"));
+        Assert.False(addresses.ContainsKey("not-enrolled"));
+        Assert.Equal("192.168.10.2", addresses["three"]);
+    }
+
+    [Fact]
+    public void HostNodeReportsMemoryDiskAndUptime()
+    {
+        const string metrics = """
+            node_cpu_seconds_total{cpu="0",mode="idle"} 10
+            node_memory_MemTotal_bytes 102400
+            node_memory_MemAvailable_bytes 51200
+            node_filesystem_size_bytes{mountpoint="/"} 500000
+            node_filesystem_free_bytes{mountpoint="/"} 300000
+            taskforge_node_uptime_seconds 120.5
+            """;
+        var parsed = KubernetesClusterService.ParseNodeExporterMetrics(metrics);
+        Assert.NotNull(parsed);
+        Assert.Equal(102400, parsed.MemoryTotalBytes);
+        Assert.Equal(51200, parsed.MemoryAvailableBytes);
+        Assert.Equal(500000, parsed.DiskTotalBytes);
+        Assert.Equal(300000, parsed.DiskFreeBytes);
+        Assert.Equal(120.5, parsed.UptimeSeconds);
+    }
+
+    [Fact]
     public void NodeCapacityQuantitiesAreConvertedToHostUnits()
     {
         Assert.Equal(0.5, KubernetesClusterService.ParseCpuCapacity("500m"));
@@ -106,6 +161,22 @@ public sealed class KubernetesClusterTests
         var invalid = KubernetesClusterService.CalculateHostCpuPercent(12, 14, 1, 5, 4);
         Assert.Null(invalid.CpuPercent);
         Assert.Null(invalid.CpuStealPercent);
+    }
+
+    [Fact]
+    public void HostCpuUsageTreatsIoWaitAsIdleAndReportsStealSeparately()
+    {
+        const string metrics = "node_cpu_seconds_total{cpu=\"0\",mode=\"user\"} 10\n" +
+            "node_cpu_seconds_total{cpu=\"0\",mode=\"idle\"} 80\n" +
+            "node_cpu_seconds_total{cpu=\"0\",mode=\"iowait\"} 5\n" +
+            "node_cpu_seconds_total{cpu=\"0\",mode=\"steal\"} 5\n";
+        var parsed = KubernetesClusterService.ParseNodeExporterMetrics(metrics);
+        Assert.NotNull(parsed);
+        Assert.Equal(85, parsed.IdleCpuSeconds);
+        Assert.Equal(5, parsed.StealCpuSeconds);
+        var rates = KubernetesClusterService.CalculateHostCpuPercent(100, parsed.IdleCpuSeconds!.Value, parsed.StealCpuSeconds!.Value, 100, 1);
+        Assert.Equal(10, rates.CpuPercent);
+        Assert.Equal(5, rates.CpuStealPercent);
     }
 
     [Fact]

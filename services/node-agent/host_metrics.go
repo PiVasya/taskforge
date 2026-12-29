@@ -1,0 +1,189 @@
+package main
+
+import (
+	"bufio"
+	"crypto/subtle"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var metricSafeLabel = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,96}$`)
+
+// writeHostMetrics reads live host counters at scrape time. No sampler runs in
+// the background; CPU usage is calculated from counter deltas by observability.
+func writeHostMetrics(w io.Writer, procRoot, sysRoot string, ticks float64) error {
+	if ticks <= 0 {
+		return fmt.Errorf("invalid clock ticks")
+	}
+	f, err := os.Open(filepath.Join(procRoot, "stat"))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	modes := []string{"user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"}
+	scanner := bufio.NewScanner(io.LimitReader(f, 4<<20))
+	count := 0
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 0 || !strings.HasPrefix(fields[0], "cpu") || fields[0] == "cpu" {
+			continue
+		}
+		cpu := strings.TrimPrefix(fields[0], "cpu")
+		if cpu == "" {
+			continue
+		}
+		if _, e := strconv.ParseUint(cpu, 10, 32); e != nil {
+			continue
+		}
+		if len(fields) < 5 {
+			return fmt.Errorf("invalid cpu counters")
+		}
+		for i, mode := range modes {
+			if i+1 >= len(fields) {
+				break
+			}
+			n, e := strconv.ParseUint(fields[i+1], 10, 64)
+			if e != nil {
+				return fmt.Errorf("invalid cpu counter")
+			}
+			if _, e = fmt.Fprintf(w, "node_cpu_seconds_total{cpu=\"%s\",mode=\"%s\"} %.9f\n", cpu, mode, float64(n)/ticks); e != nil {
+				return e
+			}
+		}
+		count++
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if count == 0 {
+		return fmt.Errorf("no cpu counters")
+	}
+	if b, e := os.ReadFile(filepath.Join(procRoot, "meminfo")); e == nil {
+		allowed := map[string]bool{"MemTotal": true, "MemAvailable": true, "MemFree": true, "SwapTotal": true, "SwapFree": true}
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) != 3 || f[2] != "kB" {
+				continue
+			}
+			name := strings.TrimSuffix(f[0], ":")
+			if !allowed[name] {
+				continue
+			}
+			value, e := strconv.ParseUint(f[1], 10, 54)
+			if e != nil {
+				continue
+			}
+			fmt.Fprintf(w, "node_memory_%s_bytes %d\n", name, value*1024)
+		}
+	}
+	if b, e := os.ReadFile(filepath.Join(procRoot, "uptime")); e == nil {
+		if f := strings.Fields(string(b)); len(f) > 0 {
+			if n, e := strconv.ParseFloat(f[0], 64); e == nil && !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 {
+				fmt.Fprintf(w, "taskforge_node_uptime_seconds %.2f\n", n)
+			}
+		}
+	}
+	// The host root must be explicitly mounted; absent mount means no disk sample.
+	root := os.Getenv("TASKFORGE_HOST_ROOT")
+	if root == "" {
+		root = "/host/root"
+	}
+	var disk syscall.Statfs_t
+	if e := syscall.Statfs(root, &disk); e == nil && disk.Bsize > 0 {
+		fmt.Fprintf(w, "node_filesystem_size_bytes{mountpoint=\"/\"} %d\n", disk.Blocks*uint64(disk.Bsize))
+		fmt.Fprintf(w, "node_filesystem_avail_bytes{mountpoint=\"/\"} %d\n", disk.Bavail*uint64(disk.Bsize))
+		fmt.Fprintf(w, "node_filesystem_free_bytes{mountpoint=\"/\"} %d\n", disk.Bfree*uint64(disk.Bsize))
+	}
+	paths, _ := filepath.Glob(filepath.Join(sysRoot, "class/thermal/thermal_zone*/temp"))
+	for _, path := range paths {
+		b, e := os.ReadFile(path)
+		if e != nil {
+			continue
+		}
+		n, e := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
+		if e != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < -100000 || n > 200000 {
+			continue
+		}
+		label, _ := os.ReadFile(filepath.Join(filepath.Dir(path), "type"))
+		kind := strings.TrimSpace(string(label))
+		if !metricSafeLabel.MatchString(kind) {
+			kind = filepath.Base(filepath.Dir(path))
+		}
+		fmt.Fprintf(w, "node_thermalzone_temp_celsius{type=\"%s\"} %.3f\n", kind, n/1000)
+	}
+	paths, _ = filepath.Glob(filepath.Join(sysRoot, "class/hwmon/hwmon*/temp*_input"))
+	for _, path := range paths {
+		b, e := os.ReadFile(path)
+		if e != nil {
+			continue
+		}
+		n, e := strconv.ParseFloat(strings.TrimSpace(string(b)), 64)
+		if e != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < -100000 || n > 200000 {
+			continue
+		}
+		stem := strings.TrimSuffix(filepath.Base(path), "_input")
+		label, _ := os.ReadFile(filepath.Join(filepath.Dir(path), stem+"_label"))
+		kind := strings.TrimSpace(string(label))
+		if !metricSafeLabel.MatchString(kind) {
+			kind = stem
+		}
+		chip := filepath.Base(filepath.Dir(path))
+		fmt.Fprintf(w, "node_hwmon_temp_celsius{chip=\"%s\",sensor=\"%s\",label=\"%s\"} %.3f\n", chip, stem, kind, n/1000)
+	}
+	return nil
+}
+
+func hostMetricsHandler(procRoot, sysRoot string, ticks float64) http.Handler {
+	return hostMetricsHandlerWithToken(procRoot, sysRoot, ticks, "")
+}
+
+func hostMetricsHandlerWithToken(procRoot, sysRoot string, ticks float64, tokenFile string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		if tokenFile != "" {
+			token, err := os.ReadFile(tokenFile)
+			if err != nil || len(token) > 256 {
+				http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			expected := strings.TrimSpace(string(token))
+			header := r.Header.Get("Authorization")
+			given := strings.TrimPrefix(header, "Bearer ")
+			if !strings.HasPrefix(header, "Bearer ") || len(expected) < 32 || subtle.ConstantTimeCompare([]byte(expected), []byte(given)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		// Buffer before writing so failed scrapes return an error rather than a partial 200.
+		var b strings.Builder
+		if err := writeHostMetrics(&b, procRoot, sysRoot, ticks); err != nil {
+			http.Error(w, "host metrics unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = io.WriteString(w, b.String())
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	return mux
+}
+func runHostMetrics() error {
+	proc := os.Getenv("TASKFORGE_HOST_PROC")
+	if proc == "" {
+		proc = "/host/proc"
+	}
+	sys := os.Getenv("TASKFORGE_HOST_SYS")
+	if sys == "" {
+		sys = "/host/sys"
+	}
+	s := &http.Server{Addr: ":9100", Handler: hostMetricsHandler(proc, sys, 100), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
+	return s.ListenAndServe()
+}

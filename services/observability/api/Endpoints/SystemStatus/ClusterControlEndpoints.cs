@@ -43,6 +43,13 @@ internal static partial class ObservabilityApiEndpoints
         var databases = await db.ClusterDatabaseObservations.AsNoTracking().ToDictionaryAsync(x => x.NodeId, ct);
         var audits = await db.ClusterControlAudits.AsNoTracking().OrderByDescending(x => x.Revision).Take(50).ToArrayAsync(ct);
         var now = DateTimeOffset.UtcNow;
+        // A database-only node has no local API to write observations. Probe it
+        // directly, without writing another node's replicated observation row.
+        var probes = await Task.WhenAll(actual.Values.Where(n => n.DatabaseReady &&
+                (!databases.TryGetValue(n.Id, out var observation) || ClusterControlModel.DatabaseHealth(observation, now) == "Unknown"))
+            .Select(async n => (n.Id, Report: await ProbeDatabaseAsync(cfg, n.Id, ct))));
+        var freshProbes = probes.Where(x => x.Report is not null).ToDictionary(x => x.Id, x => x.Report!, StringComparer.Ordinal);
+        now = DateTimeOffset.UtcNow;
         return Results.Ok(new
         {
             revision = state?.Revision ?? 0, controllerNodeId = state?.ControllerNodeId, dnsMode = state?.DnsMode ?? "Off",
@@ -52,6 +59,7 @@ internal static partial class ObservabilityApiEndpoints
             {
                 observations.TryGetValue(x.Id, out var observation);
                 databases.TryGetValue(x.Id, out var database);
+                if (freshProbes.TryGetValue(x.Id, out var probe)) database = ObservationFromProbe(x.Id, probe);
                 var databaseHealth = ClusterControlModel.DatabaseHealth(database, now);
                 var databaseReady = actual.TryGetValue(x.Id, out var physical) && physical.DatabaseReady && databaseHealth == "Healthy";
                 return new
@@ -83,6 +91,18 @@ internal static partial class ObservabilityApiEndpoints
 
     private static bool IsSuperAdmin(HttpContext http, IConfiguration cfg) =>
         TaskForgeRequestSecurity.ValidateUser(http, cfg) is { } principal && TaskForgeRequestSecurity.HasAnyRole(principal, "SuperAdmin");
+
+    private static ClusterDatabaseObservation ObservationFromProbe(string nodeId, DatabaseReport report) => new()
+    {
+        NodeId = nodeId, ReportedAt = report.ObservedAt,
+        ReportJson = JsonSerializer.Serialize(report, ClusterControlModel.Json)
+    };
+
+    private static async Task<DatabaseReport?> ProbeDatabaseAsync(IConfiguration cfg, string nodeId, CancellationToken ct)
+    {
+        try { return await ClusterDatabaseTelemetryWorker.SampleRemoteAsync(cfg, nodeId, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested) { return null; }
+    }
 
     private static async Task<ClusterControlState> EnsureTopologyStateAsync(ObservabilityDbContext db,
         KubernetesClusterService kubernetes, CancellationToken ct)
@@ -127,6 +147,11 @@ internal static partial class ObservabilityApiEndpoints
             var databaseObservation = await db.ClusterDatabaseObservations.AsNoTracking()
                 .SingleOrDefaultAsync(x => x.NodeId == nodeId, ct);
             var databaseHealth = ClusterControlModel.DatabaseHealth(databaseObservation, DateTimeOffset.UtcNow);
+            if (physical.DatabaseReady && databaseHealth == "Unknown")
+            {
+                var report = await ProbeDatabaseAsync(cfg, nodeId, ct);
+                if (report is not null) databaseHealth = ClusterControlModel.DatabaseHealth(ObservationFromProbe(nodeId, report), DateTimeOffset.UtcNow);
+            }
             if (!physical.DatabaseReady || databaseHealth != "Healthy")
                 return Results.Conflict(new { code = "LOCAL_DATABASE_NOT_READY", nodeId, databaseHealth });
         }

@@ -142,7 +142,10 @@ def write_k3s_config(c, n, mode):
     values = {
         "node-name": n["name"], "node-ip": n["vpnAddress"], "flannel-iface": c["vpnInterface"],
         "flannel-backend": "vxlan", "token-file": str(token), "write-kubeconfig-mode": "0600",
-        "node-label": [f"{k}={v}" for k, v in sorted(labels(c, n).items())],
+        # Mutable roles are managed through the Kubernetes API. Keeping them in
+        # the kubelet config makes a restart restore stale bootstrap values.
+        "node-label": [f"{k}={v}" for k, v in sorted(labels(c, n).items())
+                       if k not in {"taskforge.io/full-api", "taskforge.io/compute", "taskforge.io/database"}],
     }
     if mode == "server":
         values.update({"bind-address": n["vpnAddress"], "advertise-address": n["vpnAddress"],
@@ -395,8 +398,10 @@ def reconcile_node_labels(c, kube):
             continue
         desired = labels(c, n)
         actual = current["metadata"].get("labels", {})
-        if any(actual.get(k) != v for k, v in desired.items()):
-            args = ["label", "node", n["name"], "--overwrite", *[f"{k}={v}" for k, v in sorted(desired.items())]]
+        mutable = {"taskforge.io/full-api", "taskforge.io/compute", "taskforge.io/database"}
+        changes = {k: v for k, v in desired.items() if actual.get(k) != v and (k not in mutable or k not in actual)}
+        if changes:
+            args = ["label", "node", n["name"], "--overwrite", *[f"{k}={v}" for k, v in sorted(changes.items())]]
             kube.run(*args)
 
 
@@ -675,11 +680,19 @@ def command_join(args):
             ready = any(item.get("type") == "Ready" and item.get("status") == "True" for item in conditions)
             has_expected_ip = any(item.get("type") == "InternalIP" and item.get("address") == n["vpnAddress"]
                                   for item in current.get("status", {}).get("addresses", []))
-            labels = current.get("metadata", {}).get("labels", {})
+            node_labels = current.get("metadata", {}).get("labels", {})
             roles_ready = (mode != "server" or
-                           labels.get("node-role.kubernetes.io/control-plane") == "true" and
-                           labels.get("node-role.kubernetes.io/etcd") == "true")
+                           node_labels.get("node-role.kubernetes.io/control-plane") == "true" and
+                           node_labels.get("node-role.kubernetes.io/etcd") == "true")
             if ready and has_expected_ip and roles_ready:
+                # Set initial roles only once; subsequent role changes belong to
+                # cluster management and must survive joining or restarting.
+                initial = {k: v for k, v in labels(c, n).items()
+                           if k in {"taskforge.io/full-api", "taskforge.io/compute", "taskforge.io/database"} and k not in node_labels}
+                if initial:
+                    run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-p",
+                         str(args.coordinator_port), coordinator, "sudo", "-n", "k3s", "kubectl", "label",
+                         "node", n["name"], *[f"{k}={v}" for k, v in sorted(initial.items())]], timeout=30)
                 role = "embedded-etcd control-plane server" if mode == "server" else "agent"
                 print("PASS: K3s " + role + " joined and the Kubernetes Node is Ready. "
                       "No TaskForge workload was applied by this node.")

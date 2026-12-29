@@ -583,8 +583,8 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
   pod.volumes=[...(pod.volumes||[]),{name:'kube-api-access',projected:{sources:[
    {serviceAccountToken:{path:'token',expirationSeconds:3600}},
    {configMap:{name:'kube-root-ca.crt',items:[{key:'ca.crt',path:'ca.crt'}]}}
-  ]}}];
-  pod.containers[0].volumeMounts=[...(pod.containers[0].volumeMounts||[]),{name:'kube-api-access',mountPath:'/var/run/secrets/taskforge-kube-api',readOnly:true}];
+  ]}},{name:'host-node-metrics-token',secret:{secretName:'taskforge-host-node-metrics',optional:true,items:[{key:'token',path:'token'}]}}];
+  pod.containers[0].volumeMounts=[...(pod.containers[0].volumeMounts||[]),{name:'kube-api-access',mountPath:'/var/run/secrets/taskforge-kube-api',readOnly:true},{name:'host-node-metrics-token',mountPath:'/var/run/secrets/taskforge-host-node',readOnly:true}];
   pod.containers[0].env.push({name:'KubernetesTelemetry__Enabled',value:'true'},{name:'ClusterControl__Enabled',value:'true'});
  }
  apps.push(nodeExporterDaemonSet());

@@ -31,6 +31,16 @@ func main() {
 func run() error {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
+		case "host-node":
+			if len(os.Args) != 2 {
+				return errors.New("unexpected arguments")
+			}
+			return runHostNode()
+		case "host-metrics":
+			if len(os.Args) != 2 {
+				return errors.New("unexpected arguments")
+			}
+			return runHostMetrics()
 		case "probe", "status", "alive":
 			path := "/ready"
 			if os.Args[1] == "alive" {
