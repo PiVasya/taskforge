@@ -23,6 +23,34 @@ internal static partial class ObservabilityApiEndpoints
             }
             app.MapGet("/api/admin/system-status", Snapshot);
             app.MapGet("/api/admin/cluster", Snapshot);
+            app.MapGet("/api/admin/cluster/etcd/{node}", async (string node, KubernetesClusterService service, HttpContext http, IConfiguration cfg, CancellationToken ct) =>
+            {
+                http.Response.Headers.CacheControl = "no-store";
+                if (!IsSuperAdmin(http, cfg)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+                try { return Results.Ok(await service.EtcdAgentRequestAsync(node, null, ct)); }
+                catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or JsonException)
+                { return Results.Json(new { code = "ETCD_STATUS_UNAVAILABLE", message = "Не удалось получить состояние etcd через агент узла." }, statusCode: 503); }
+            });
+            app.MapPost("/api/admin/cluster/etcd/{node}/leader", async (string node, KubernetesClusterService service, HttpContext http, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
+            {
+                http.Response.Headers.CacheControl = "no-store";
+                if (!IsSuperAdmin(http, cfg) || TaskForgeRequestSecurity.UserId(http, cfg) is not Guid actor) return Results.StatusCode(StatusCodes.Status403Forbidden);
+                if (http.Request.ContentLength is > 4096) return Results.BadRequest();
+                try
+                {
+                    var input = await http.Request.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
+                    var target = input.ValueKind == JsonValueKind.Object && input.TryGetProperty("target", out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(target)) return Results.BadRequest();
+                    logs.CreateLogger("EtcdControl").LogInformation("Etcd leader transfer requested by {Actor} via {Node} to {Target}", actor, node, target);
+                    var result = await service.EtcdAgentRequestAsync(node, target, ct);
+                    logs.CreateLogger("EtcdControl").LogInformation("Etcd leader transfer confirmed for {Actor} to {Target}", actor, target);
+                    return Results.Ok(result);
+                }
+                catch (KubernetesClusterService.RolloutConflictException ex) when (!ct.IsCancellationRequested)
+                { return Results.Json(new { code = "ETCD_CONTROL_BLOCKED", message = ex.Message }, statusCode: 409); }
+                catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or InvalidOperationException or IOException or OperationCanceledException or JsonException)
+                { return Results.Json(new { code = "ETCD_CONTROL_UNAVAILABLE", message = "Не удалось выполнить или подтвердить операцию. Обновите состояние перед повтором." }, statusCode: 503); }
+            });
             app.MapPost("/api/admin/cluster/update", async (KubernetesClusterService service, HttpContext http, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
             {
                 http.Response.Headers.CacheControl = "no-store";

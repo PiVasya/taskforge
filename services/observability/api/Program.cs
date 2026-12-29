@@ -54,6 +54,10 @@ if (builder.Configuration.GetValue("KubernetesTelemetry:Enabled", false))
     {
         client.Timeout = TimeSpan.FromSeconds(2);
     }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+    builder.Services.AddHttpClient(KubernetesClusterService.NodeControlClientName, client =>
+    {
+        client.Timeout = TimeSpan.FromSeconds(50);
+    }).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
     builder.Services.AddSingleton<KubernetesClusterService>();
 }
 builder.Services.AddSingleton<NpgsqlDataSource>(_ => PersistentDatabasePool.Create(builder.Configuration, 1));

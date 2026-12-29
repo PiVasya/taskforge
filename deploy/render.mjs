@@ -468,7 +468,24 @@ export function buildClusterManifests(config,imageMap){
   ({to:[{ipBlock:{cidr:`${n.vpnAddress}/32`}}],ports:[{protocol:'TCP',port:9100}]}));
  files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'observability-host-node-metrics',namespace:config.namespace},spec:{podSelector:{matchLabels:{app:'observability-api'}},policyTypes:['Egress'],egress:hostMetricsRules}});
  const nodeExporter=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
- if(nodeExporter)nodeExporter.spec.template.spec.nodeSelector={...(nodeExporter.spec.template.spec.nodeSelector||{}),[member]:'true','taskforge.io/cluster-id':config.clusterId};
+ if(nodeExporter){
+  const templatePath=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../services/observability/api/Services/Cluster/node-agent-pod.json');
+  const raw=fs.readFileSync(templatePath,'utf8'), expected=JSON.parse(raw), pod=podOf(nodeExporter);
+  const actual=Object.fromEntries(Object.keys(expected).map(key=>[key,pod[key]]));
+  assert(JSON.stringify(actual)===JSON.stringify(expected),'Node agent updater template differs from rendered Pod');
+  nodeExporter.spec.template.metadata.annotations={...(nodeExporter.spec.template.metadata.annotations||{}),
+   'taskforge.io/node-agent-template':createHash('sha256').update(raw).digest('hex')};
+ }
+ const nodeAgentPolicy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='node-exporter-isolation');
+ if(nodeAgentPolicy){
+  const apiPolicy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='observability-local-kube-api');
+  nodeAgentPolicy.spec.egress=[
+   ...config.nodes.filter(n=>n.enabled!==false&&n.roles.controlPlane&&isIP(n.vpnAddress)===4)
+    .map(n=>({to:[{ipBlock:{cidr:`${n.vpnAddress}/32`}}],ports:[{protocol:'TCP',port:2379}]})),
+   ...(apiPolicy?clone(apiPolicy.spec.egress):[]),
+   {to:[{namespaceSelector:{matchLabels:{'kubernetes.io/metadata.name':'kube-system'}}}],ports:[{protocol:'UDP',port:53},{protocol:'TCP',port:53}]}
+  ];
+ }
  const appConfigHash=createHash('sha256').update(JSON.stringify(appConfig.data)).digest('hex');
  for(const obj of files.apps.filter(item=>['Deployment','DaemonSet'].includes(item.kind))){
   obj.spec.template.metadata.annotations={...(obj.spec.template.metadata.annotations||{}),
@@ -592,9 +609,21 @@ export function buildClusterManifests(config,imageMap){
   {apiVersion:'rbac.authorization.k8s.io/v1',kind:'Role',metadata:{name:updaterRole,namespace:config.namespace},rules:[
    {apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],verbs:['get','list']},
    ...(rolloutWorkloadNames.length?[{apiGroups:['apps'],resources:['deployments','statefulsets','daemonsets'],resourceNames:rolloutWorkloadNames,verbs:['patch']}]:[]),
-   {apiGroups:['batch'],resources:['jobs'],verbs:['get','list','create','patch']}
+   {apiGroups:['batch'],resources:['jobs'],verbs:['get','list','create','patch']},
+   {apiGroups:[''],resources:['serviceaccounts'],resourceNames:['taskforge-node-agent'],verbs:['get']},
+   {apiGroups:[''],resources:['secrets'],resourceNames:['taskforge-host-node-metrics'],verbs:['get']},
+   {apiGroups:['rbac.authorization.k8s.io'],resources:['roles','rolebindings'],resourceNames:['taskforge-node-agent-etcd'],verbs:['get']},
+   {apiGroups:['coordination.k8s.io'],resources:['leases'],resourceNames:['taskforge-etcd-operation'],verbs:['get']},
+   {apiGroups:['networking.k8s.io'],resources:['networkpolicies'],resourceNames:['node-exporter-isolation'],verbs:['get']},
+   {apiGroups:['networking.k8s.io'],resources:['networkpolicies'],resourceNames:['node-exporter-isolation'],verbs:['patch']}
   ]},
   {apiVersion:'rbac.authorization.k8s.io/v1',kind:'RoleBinding',metadata:{name:updaterRole,namespace:config.namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name:updaterRole},subjects:[{kind:'ServiceAccount',name:updaterAccount,namespace:config.namespace}]},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'ClusterRole',metadata:{name:`${config.namespace}-updater-nodes`},
+   rules:[{apiGroups:[''],resources:['nodes'],verbs:['get','list']},
+    {apiGroups:['rbac.authorization.k8s.io'],resources:['clusterroles','clusterrolebindings'],resourceNames:['taskforge-node-agent-nodes'],verbs:['get']}]},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'ClusterRoleBinding',metadata:{name:`${config.namespace}-updater-nodes`},
+   roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'ClusterRole',name:`${config.namespace}-updater-nodes`},
+   subjects:[{kind:'ServiceAccount',name:updaterAccount,namespace:config.namespace}]},
   {apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'cluster-updater-local-kube-api',namespace:config.namespace},
    spec:{podSelector:{matchLabels:{'taskforge.io/cluster-update':'true'}},policyTypes:['Egress'],egress:clone(observabilityApiPolicy.spec.egress)}}
  );
@@ -606,7 +635,8 @@ export function buildClusterManifests(config,imageMap){
   object.metadata.labels={...(object.metadata.labels||{}),'taskforge.io/cluster':config.clusterName};
   if(object.metadata.labels['taskforge.io/release'])object.metadata.labels['taskforge.io/release']=config.releaseId;
   const pod=podOf(object);if(!pod)continue;
-  pod.nodeSelector={...(pod.nodeSelector||{}),'taskforge.io/cluster-id':config.clusterId};
+  if(!(object.kind==='DaemonSet'&&object.metadata.name==='node-exporter'))
+   pod.nodeSelector={...(pod.nodeSelector||{}),'taskforge.io/cluster-id':config.clusterId};
   if(config.imagePullSecret)pod.imagePullSecrets=[{name:config.imagePullSecret}];
   object.spec.template.metadata.labels[workload]=object.metadata.name;
   // Secret-backed environment variables are read only at Pod startup. Roll

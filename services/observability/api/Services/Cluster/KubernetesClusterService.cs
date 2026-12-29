@@ -6,6 +6,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Cryptography;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
@@ -22,6 +23,7 @@ internal sealed class KubernetesClusterService
 {
     internal const string ClientName = "taskforge-kubernetes-api";
     internal const string HostMetricsClientName = "taskforge-node-exporter";
+    internal const string NodeControlClientName = "taskforge-node-control";
     internal const string CredentialDirectory = "/var/run/secrets/taskforge-kube-api";
     internal const string HostMetricsTokenFile = "/var/run/secrets/taskforge-host-node/token";
     internal const string AppNamespace = "taskforge-k3s-lab";
@@ -332,6 +334,15 @@ internal sealed class KubernetesClusterService
     private static readonly ConcurrentDictionary<string, byte> LocalRollouts = new(StringComparer.Ordinal);
 
     private const string ReleaseUpdateLabel = "taskforge.io/cluster-update";
+    private const string NodeAgentTemplateAnnotation = "taskforge.io/node-agent-template";
+    private static readonly Lazy<string> NodeAgentTemplate = new(() =>
+    {
+        using var stream = typeof(KubernetesClusterService).Assembly.GetManifestResourceStream("TaskForge.Observability.Api.Services.Cluster.node-agent-pod.json")
+            ?? throw new InvalidOperationException("Node agent release template is missing.");
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return reader.ReadToEnd();
+    });
+    private static string NodeAgentTemplateRevision => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(NodeAgentTemplate.Value))).ToLowerInvariant();
     private const string ReleaseUpdateStateAnnotation = "taskforge.io/cluster-update-state";
     private static readonly HashSet<string> ReleaseImageNames = new(StringComparer.Ordinal)
     {
@@ -424,8 +435,16 @@ internal sealed class KubernetesClusterService
                 if (!IsWorkloadReady(item.Item, item.Kind, out var desired) && desired > 0)
                     throw new RolloutConflictException($"{item.Kind}/{name} не готов; сначала восстановите его, затем повторите обновление.");
                 var template = Field(Field(item.Item, "spec"), "template");
-                if (PodImagesNeedUpdate(Field(template, "spec"), release.Images))
+                if (PodImagesNeedUpdate(Field(template, "spec"), release.Images) ||
+                    (item.Kind == "DaemonSet" && name == "node-exporter" && NodeAgentNeedsUpdate(template, release.Images)))
                     changedWorkloads.Add((item.Resource, item.Kind, name, desired));
+            }
+
+            if (workloads.Any(item => item.Kind == "DaemonSet" && Text(Field(item.Item, "metadata"), "name") == "node-exporter"))
+            {
+                await CheckNodeAgentPrerequisitesAsync(false, ct);
+                await ReconcileNodeAgentEtcdEgressAsync(ct);
+                await CheckNodeAgentPrerequisitesAsync(true, ct);
             }
 
             var migrationTargets = await FindChangedMigrationJobsAsync(release, updateId, ct);
@@ -526,6 +545,10 @@ internal sealed class KubernetesClusterService
         if (tokenVolume is null) throw new InvalidOperationException("Kubernetes API token volume is missing.");
 
         sourceContainer["name"] = "cluster-update";
+        // Run the updater from the requested release: its code must understand
+        // that release's workload migrations before the observer is rolled.
+        sourceContainer["image"] = release.Images["observability-api"];
+        sourceContainer["imagePullPolicy"] = "IfNotPresent";
         sourceContainer["command"] = JsonSerializer.SerializeToNode(new[] { "dotnet" });
         sourceContainer["args"] = JsonSerializer.SerializeToNode(new[] { "TaskForge.Observability.Api.dll", "--taskforge-cluster-update" });
         sourceContainer["ports"] = null;
@@ -679,6 +702,18 @@ internal sealed class KubernetesClusterService
             var updates = GetImagePatch(Field(podSpec, collectionName), release.Images);
             if (updates.Count > 0) patchSpec[collectionName] = updates;
         }
+        var migrateNodeAgent = path.EndsWith("/daemonsets/node-exporter", StringComparison.Ordinal) &&
+            NodeAgentNeedsUpdate(template, release.Images);
+        if (migrateNodeAgent)
+        {
+            patchSpec = JsonNode.Parse(NodeAgentTemplate.Value) as JsonObject
+                ?? throw new InvalidOperationException("Node agent release template is invalid.");
+            foreach (var collectionName in new[] { "containers", "initContainers" })
+            {
+                if (patchSpec[collectionName] is not JsonArray containers) throw new InvalidOperationException("Node agent container template is missing.");
+                foreach (var container in containers.OfType<JsonObject>()) container["image"] = release.Images["node-agent"];
+            }
+        }
         if (patchSpec.Count == 0) return;
         var patch = new JsonObject
         {
@@ -694,12 +729,141 @@ internal sealed class KubernetesClusterService
                 }
             }
         };
+        if (migrateNodeAgent)
+            patch["spec"]!["template"]!["metadata"]!["annotations"]![NodeAgentTemplateAnnotation] = NodeAgentTemplateRevision;
         using var content = JsonContent.Create(patch, mediaType: new MediaTypeHeaderValue("application/strategic-merge-patch+json"));
         using var client = clients.CreateClient(ClientName);
         using var request = await RequestAsync(path, ct, HttpMethod.Patch, content);
         using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException($"Kubernetes rejected image update with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+    }
+
+    private async Task CheckNodeAgentPrerequisitesAsync(bool requireEtcdEgress, CancellationToken ct)
+    {
+        var ns = Uri.EscapeDataString(_namespaces[0]);
+        try
+        {
+            var account = await GetObjectAsync($"api/v1/namespaces/{ns}/serviceaccounts/taskforge-node-agent", ct);
+            var role = await GetObjectAsync($"apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/roles/taskforge-node-agent-etcd", ct);
+            var binding = await GetObjectAsync($"apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings/taskforge-node-agent-etcd", ct);
+            var nodesRole = await GetObjectAsync("apis/rbac.authorization.k8s.io/v1/clusterroles/taskforge-node-agent-nodes", ct);
+            var nodesBinding = await GetObjectAsync("apis/rbac.authorization.k8s.io/v1/clusterrolebindings/taskforge-node-agent-nodes", ct);
+            var lease = await GetObjectAsync($"apis/coordination.k8s.io/v1/namespaces/{ns}/leases/taskforge-etcd-operation", ct);
+            var secret = await GetObjectAsync($"api/v1/namespaces/{ns}/secrets/taskforge-host-node-metrics", ct);
+            var policy = await GetObjectAsync($"apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/node-exporter-isolation", ct);
+            foreach (var item in new[] { account, role, binding, nodesRole, nodesBinding, lease, policy })
+                if (Text(Field(Field(item, "metadata"), "labels"), "taskforge.io/cluster") != _clusterName)
+                    throw new InvalidOperationException("node-agent prerequisite ownership differs");
+            if (Text(Field(Field(secret, "metadata"), "annotations"), "taskforge.io/cluster-id") != _clusterId)
+                throw new InvalidOperationException("node-agent secret ownership differs");
+            var encoded = Text(Field(secret, "data"), "token") ?? "";
+            var token = Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+            if (!Regex.IsMatch(token, @"\A[a-f0-9]{64}\z", RegexOptions.CultureInvariant))
+                throw new InvalidOperationException("node-agent credential is invalid");
+            if (Text(Field(binding, "roleRef"), "name") != "taskforge-node-agent-etcd" ||
+                !Items(binding, "subjects").Any(subject => Text(subject, "kind") == "ServiceAccount" && Text(subject, "name") == "taskforge-node-agent" && Text(subject, "namespace") == _namespaces[0]))
+                throw new InvalidOperationException("node-agent binding differs");
+            if (Text(Field(nodesBinding, "roleRef"), "name") != "taskforge-node-agent-nodes" ||
+                !Items(nodesBinding, "subjects").Any(subject => Text(subject, "kind") == "ServiceAccount" && Text(subject, "name") == "taskforge-node-agent" && Text(subject, "namespace") == _namespaces[0]))
+                throw new InvalidOperationException("node-agent nodes binding differs");
+            var rules = Items(role, "rules");
+            bool RuleIs(JsonElement rule, string group, string resource, string name) =>
+                Items(rule, "apiGroups").Select(x => x.GetString()).ToHashSet(StringComparer.Ordinal).SetEquals([group]) &&
+                Items(rule, "resources").Select(x => x.GetString()).ToHashSet(StringComparer.Ordinal).SetEquals([resource]) &&
+                Items(rule, "resourceNames").Select(x => x.GetString()).ToHashSet(StringComparer.Ordinal).SetEquals([name]) &&
+                Items(rule, "verbs").Select(x => x.GetString()).ToHashSet(StringComparer.Ordinal).SetEquals(["get", "patch"]);
+            if (rules.Length != 2 || !rules.Any(r => RuleIs(r, "coordination.k8s.io", "leases", "taskforge-etcd-operation")) ||
+                !rules.Any(r => RuleIs(r, "networking.k8s.io", "networkpolicies", "node-exporter-isolation")))
+                throw new InvalidOperationException("node-agent role differs");
+            var nodeRules = Items(nodesRole, "rules");
+            if (nodeRules.Length != 1 || !Items(nodeRules[0], "apiGroups").Select(x => x.GetString()).ToHashSet(StringComparer.Ordinal).SetEquals([""]) ||
+                !Items(nodeRules[0], "resources").Select(x => x.GetString()).ToHashSet(StringComparer.Ordinal).SetEquals(["nodes"]) ||
+                !Items(nodeRules[0], "verbs").Select(x => x.GetString()).ToHashSet(StringComparer.Ordinal).SetEquals(["get", "list"]))
+                throw new InvalidOperationException("node-agent node read role differs");
+            var policySpec = Field(policy, "spec");
+            if (Text(Field(Field(policySpec, "podSelector"), "matchLabels"), "app") != "node-exporter")
+                throw new InvalidOperationException("node-agent policy selector differs");
+            var egress = Items(policySpec, "egress");
+            bool Allows(string cidr, int port) => egress.Any(rule =>
+                Items(rule, "to").Any(to => Text(Field(to, "ipBlock"), "cidr") == cidr) &&
+                Items(rule, "ports").Any(p => Int(p, "port") == port && Text(p, "protocol") == "TCP"));
+            if (!egress.Any(rule => Items(rule, "ports").Any(p => Int(p, "port") == 443 && Text(p, "protocol") == "TCP")) ||
+                !egress.Any(rule => Items(rule, "ports").Any(p => Int(p, "port") == 53 && Text(p, "protocol") == "UDP")))
+                throw new InvalidOperationException("node-agent API or DNS egress is missing");
+            var nodes = await ListAsync("api/v1/nodes", ct);
+            var controlNodes = nodes.Where(n => Field(Field(Field(n, "metadata"), "labels"), "node-role.kubernetes.io/etcd").ValueKind != JsonValueKind.Undefined).ToArray();
+            if (controlNodes.Length == 0) throw new InvalidOperationException("no etcd members available");
+            foreach (var node in controlNodes)
+            {
+                var ip = Items(Field(node, "status"), "addresses").FirstOrDefault(a => Text(a, "type") == "InternalIP");
+                var address = Text(ip, "address");
+                if (!IPAddress.TryParse(address, out var parsed) || parsed.AddressFamily != AddressFamily.InterNetwork ||
+                    (requireEtcdEgress && !Allows($"{parsed}/32", 2379)))
+                    throw new InvalidOperationException("node-agent policy does not allow every etcd node");
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or InvalidOperationException or FormatException or JsonException)
+        {
+            logger.LogWarning("Node agent preflight failed: {Type}", ex.GetType().Name);
+            throw new RolloutConflictException("Узловой агент ещё не подготовлен: нужны его права, Lease, ключ и сетевая политика. Обновление остановлено до замены Pod.");
+        }
+    }
+
+    private async Task ReconcileNodeAgentEtcdEgressAsync(CancellationToken ct)
+    {
+        var ns = Uri.EscapeDataString(_namespaces[0]);
+        var path = $"apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/node-exporter-isolation";
+        var policy = await GetObjectAsync(path, ct);
+        var metadata = Field(policy, "metadata");
+        var resourceVersion = Text(metadata, "resourceVersion");
+        if (string.IsNullOrWhiteSpace(resourceVersion) || Text(Field(metadata, "labels"), "taskforge.io/cluster") != _clusterName ||
+            Text(Field(Field(Field(policy, "spec"), "podSelector"), "matchLabels"), "app") != "node-exporter")
+            throw new RolloutConflictException("Сетевая политика агента не принадлежит кластеру.");
+        var nodes = await ListAsync("api/v1/nodes", ct);
+        var addresses = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var node in nodes.Where(n => Field(Field(Field(n, "metadata"), "labels"), "node-role.kubernetes.io/etcd").ValueKind != JsonValueKind.Undefined))
+        {
+            var raw = Text(Items(Field(node, "status"), "addresses").FirstOrDefault(a => Text(a, "type") == "InternalIP"), "address");
+            if (!IPAddress.TryParse(raw, out var address) || address.AddressFamily != AddressFamily.InterNetwork)
+                throw new RolloutConflictException("Не удалось определить VPN-адрес участника etcd.");
+            var octets = address.GetAddressBytes();
+            if (!(octets[0] == 10 || octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31 || octets[0] == 192 && octets[1] == 168))
+                throw new RolloutConflictException("Участник etcd имеет непредусмотренный адрес.");
+            addresses.Add(address + "/32");
+        }
+        if (addresses.Count == 0) throw new RolloutConflictException("Не найдены узлы etcd для сетевой политики.");
+        var previousAddresses = new HashSet<string>(StringComparer.Ordinal);
+        var preserved = new List<JsonNode>();
+        foreach (var rule in Items(Field(policy, "spec"), "egress"))
+        {
+            var ports = Items(rule, "ports");
+            if (!ports.Any(p => Int(p, "port") == 2379))
+            {
+                preserved.Add(JsonNode.Parse(rule.GetRawText()) ?? throw new InvalidOperationException("Invalid network policy rule."));
+                continue;
+            }
+            var destinations = Items(rule, "to");
+            if (ports.Length != 1 || Text(ports[0], "protocol") != "TCP" || destinations.Length != 1 ||
+                Field(ports[0], "endPort").ValueKind != JsonValueKind.Undefined ||
+                Field(Field(destinations[0], "ipBlock"), "except").ValueKind != JsonValueKind.Undefined ||
+                Text(Field(destinations[0], "ipBlock"), "cidr") is not { } cidr || !cidr.EndsWith("/32", StringComparison.Ordinal))
+                throw new RolloutConflictException("Неожиданное правило etcd в политике агента; обновление остановлено.");
+            previousAddresses.Add(cidr);
+        }
+        if (previousAddresses.SetEquals(addresses)) return;
+        var egress = new JsonArray();
+        foreach (var address in addresses)
+            egress.Add(new JsonObject { ["to"] = new JsonArray(new JsonObject { ["ipBlock"] = new JsonObject { ["cidr"] = address } }),
+                ["ports"] = new JsonArray(new JsonObject { ["protocol"] = "TCP", ["port"] = 2379 }) });
+        foreach (var rule in preserved) egress.Add(rule);
+        var patch = new JsonObject { ["metadata"] = new JsonObject { ["resourceVersion"] = resourceVersion },
+            ["spec"] = new JsonObject { ["egress"] = egress } };
+        using var content = JsonContent.Create(patch, mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, content);
+        using var response = await client.SendAsync(request, ct);
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Node-agent network policy update returned HTTP {(int)response.StatusCode}.");
     }
 
     private static JsonArray GetImagePatch(JsonElement containers, IReadOnlyDictionary<string, string> images)
@@ -722,6 +886,24 @@ internal sealed class KubernetesClusterService
     private static bool PodImagesNeedUpdate(JsonElement podSpec, IReadOnlyDictionary<string, string> images) =>
         GetImagePatch(Field(podSpec, "containers"), images).Count > 0 ||
         GetImagePatch(Field(podSpec, "initContainers"), images).Count > 0;
+
+    private static bool NodeAgentNeedsUpdate(JsonElement template, IReadOnlyDictionary<string, string> images)
+    {
+        var podSpec = Field(template, "spec");
+        var allContainers = ItemsFrom(Field(podSpec, "containers")).ToArray();
+        var matches = ItemsFrom(Field(podSpec, "containers")).Where(c => Text(c, "name") == "node-exporter").ToArray();
+        if (allContainers.Length != 1 || matches.Length != 1 || !images.TryGetValue("node-agent", out var wanted))
+            throw new InvalidOperationException("Не удалось определить контейнер узлового агента.");
+        if (ItemsFrom(Field(podSpec, "initContainers")).Any(c => Text(c, "name") != "prepare-etcd-credentials"))
+            throw new InvalidOperationException("У узлового агента обнаружен неизвестный init-контейнер.");
+        var image = Text(matches[0], "image");
+        const string previous = "docker.io/prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe";
+        if (image != previous && (image is null || ImageKey(image) != "node-agent"))
+            throw new InvalidOperationException("Неизвестный образ node-exporter; автоматическая замена остановлена.");
+        var args = ItemsFrom(Field(matches[0], "args")).Select(x => x.GetString()).ToArray();
+        var revision = Text(Field(Field(template, "metadata"), "annotations"), NodeAgentTemplateAnnotation);
+        return image != wanted || args.Length != 1 || args[0] != "host-metrics" || revision != NodeAgentTemplateRevision;
+    }
 
     private static bool ReplacePodImages(JsonObject podSpec, IReadOnlyDictionary<string, string> images)
     {
@@ -1398,6 +1580,51 @@ internal sealed class KubernetesClusterService
             result[node] = ip;
         }
         return result;
+    }
+
+    internal async Task<JsonElement> EtcdAgentRequestAsync(string node, string? target, CancellationToken ct)
+    {
+        static bool ValidName(string value) => Regex.IsMatch(value, @"\A[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\z", RegexOptions.CultureInvariant) && !value.Contains("..", StringComparison.Ordinal);
+        if (!ValidName(node) || (target is not null && !ValidName(target)))
+            throw new InvalidOperationException("Некорректное имя узла или участника etcd.");
+        var token = await ReadHostNodeMetricsTokenAsync(_hostNodeMetricsTokenFile, _hostNodeMetricsToken, ct);
+        if (token is null) throw new InvalidOperationException("Ключ управления узлами не подготовлен.");
+        var ns = Uri.EscapeDataString(_namespaces[0]);
+        var daemon = await GetObjectAsync($"apis/apps/v1/namespaces/{ns}/daemonsets/node-exporter", ct);
+        var daemonMeta = Field(daemon, "metadata");
+        var uid = Text(daemonMeta, "uid");
+        if (string.IsNullOrWhiteSpace(uid) || Text(Field(daemonMeta, "labels"), "taskforge.io/cluster") != _clusterName)
+            throw new InvalidOperationException("Узловой агент не принадлежит этому кластеру.");
+        var pods = await ListAsync($"api/v1/namespaces/{ns}/pods", ct);
+        var owned = pods.Where(p => Items(Field(p, "metadata"), "ownerReferences").Any(o =>
+            Text(o, "kind") == "DaemonSet" && Text(o, "name") == "node-exporter" && Text(o, "uid") == uid &&
+            Field(o, "controller").ValueKind == JsonValueKind.True)).ToArray();
+        var addresses = ReadNodeExporterPods(owned, _namespaces[0]);
+        if (!addresses.TryGetValue(node, out var raw) || !IPAddress.TryParse(raw, out var address))
+            throw new InvalidOperationException("Готовый агент выбранного узла не найден.");
+        var host = address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]" : address.ToString();
+        using var client = clients.CreateClient(NodeControlClientName);
+        using var request = new HttpRequestMessage(target is null ? HttpMethod.Get : HttpMethod.Post,
+            $"http://{host}:9100/etcd/{(target is null ? "status" : "transfer")}");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        if (target is not null) request.Content = JsonContent.Create(new { target });
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (response.StatusCode == HttpStatusCode.Conflict)
+            throw new RolloutConflictException("Операция etcd отклонена или её результат не удалось подтвердить. Обновите состояние перед повтором.");
+        if (!response.IsSuccessStatusCode) throw new HttpRequestException($"Агент узла вернул HTTP {(int)response.StatusCode}.");
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        using var output = new MemoryStream();
+        var buffer = new byte[8192];
+        while (true)
+        {
+            var read = await stream.ReadAsync(buffer, ct);
+            if (read == 0) break;
+            if (output.Length + read > 1024 * 1024) throw new InvalidOperationException("Ответ агента слишком велик.");
+            output.Write(buffer, 0, read);
+        }
+        output.Position = 0;
+        using var document = await JsonDocument.ParseAsync(output, cancellationToken: ct);
+        return document.RootElement.Clone();
     }
 
     internal static NodeExporterMetricSample? ParseNodeExporterMetrics(string text)

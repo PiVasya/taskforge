@@ -5,6 +5,16 @@ export async function getSystemStatus({ signal } = {}) {
   return data;
 }
 
+export async function getEtcdStatus(node, { signal } = {}) {
+  const { data } = await api.get(`/api/admin/cluster/etcd/${encodeURIComponent(node)}`, { signal, timeout: 30000 });
+  return data;
+}
+
+export async function transferEtcdLeader(node, target, { signal } = {}) {
+  const { data } = await api.post(`/api/admin/cluster/etcd/${encodeURIComponent(node)}/leader`, { target }, { signal, timeout: 50000 });
+  return data;
+}
+
 export async function updateKubernetesCluster({ signal } = {}) {
   const cacheBust = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const releaseResponse = await fetch(

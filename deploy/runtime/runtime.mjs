@@ -428,7 +428,7 @@ export function kubernetesTelemetryResources(apiAccess=null){
   ]},{apiVersion:rbac,kind:'RoleBinding',metadata:{name,namespace},roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name},subjects:[subject]});
  }
  if(apiAccess!==null){
-  if(!Array.isArray(apiAccess)||apiAccess.length<1||apiAccess.length>10)throw new Error('Invalid local API access inventory');
+  if(!Array.isArray(apiAccess)||apiAccess.length<1)throw new Error('Invalid local API access inventory');
   const rules=apiAccess.map(({ip,port})=>{
    const version=isIP(ip);if(!version||!Number.isInteger(port)||port<1||port>65535||ip==='0.0.0.0'||ip==='::')throw new Error('Invalid exact local API address');
    return {to:[{ipBlock:{cidr:`${ip}/${version===4?32:128}`}}],ports:[{protocol:'TCP',port}]};
@@ -443,19 +443,42 @@ function nodeExporterDaemonSet(){
  return {apiVersion:'apps/v1',kind:'DaemonSet',metadata:{name:'node-exporter',namespace:LOCAL_NAMESPACE},
   spec:{selector:{matchLabels:{app:'node-exporter'}},updateStrategy:{type:'RollingUpdate',rollingUpdate:{maxUnavailable:1}},
    template:{metadata:{labels:{app:'node-exporter','taskforge.io/node-control':'true'}},spec:{
-    automountServiceAccountToken:false,terminationGracePeriodSeconds:10,
+    nodeSelector:null,affinity:{nodeAffinity:{requiredDuringSchedulingIgnoredDuringExecution:{nodeSelectorTerms:[{
+     matchExpressions:[{key:'node-role.kubernetes.io/etcd',operator:'Exists'}]}]}}},
+    automountServiceAccountToken:false,serviceAccountName:'taskforge-node-agent',terminationGracePeriodSeconds:10,
     tolerations:[{key:'node-role.kubernetes.io/control-plane',operator:'Exists',effect:'NoSchedule'},{key:'node-role.kubernetes.io/master',operator:'Exists',effect:'NoSchedule'}],
-    securityContext:{runAsNonRoot:true,runAsUser:65534,runAsGroup:65534,seccompProfile:{type:'RuntimeDefault'}},
-    containers:[{name:'node-exporter',image:NODE_EXPORTER_IMAGE,imagePullPolicy:'IfNotPresent',args:[
-     '--web.listen-address=:9100','--path.procfs=/host/proc','--path.sysfs=/host/sys','--collector.disable-defaults',
-     '--collector.cpu','--collector.hwmon','--collector.thermal_zone'],ports:[{name:'metrics',containerPort:9100,protocol:'TCP'}],
+    securityContext:{runAsNonRoot:true,runAsUser:65534,runAsGroup:65534,fsGroup:65534,seccompProfile:{type:'RuntimeDefault'}},
+    initContainers:[{name:'prepare-etcd-credentials',image:execImage('node-agent'),imagePullPolicy:'IfNotPresent',args:['etcd-stage'],
+     securityContext:{runAsNonRoot:false,runAsUser:0,runAsGroup:65534,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,capabilities:{drop:['ALL']},seccompProfile:{type:'RuntimeDefault'}},
+     resources:{requests:{cpu:'10m',memory:'32Mi'},limits:{cpu:'200m',memory:'128Mi'}},
+     volumeMounts:[{name:'etcd-ca',mountPath:'/run/taskforge-etcd-source/server-ca.crt',readOnly:true},
+      {name:'etcd-client-cert',mountPath:'/run/taskforge-etcd-source/client.crt',readOnly:true},
+      {name:'etcd-client-key',mountPath:'/run/taskforge-etcd-source/client.key',readOnly:true},
+      {name:'etcd-credentials',mountPath:'/run/taskforge-etcd'}]}],
+    containers:[{name:'node-exporter',image:execImage('node-agent'),imagePullPolicy:'IfNotPresent',args:['host-metrics'],ports:[{name:'metrics',containerPort:9100,protocol:'TCP'}],
+     env:[{name:'TASKFORGE_NODE_IP',valueFrom:{fieldRef:{fieldPath:'status.hostIP'}}},
+      {name:'TASKFORGE_ETCD_ENDPOINT',value:'https://$(TASKFORGE_NODE_IP):2379'},
+      {name:'TASKFORGE_ETCD_CA',value:'/run/taskforge-etcd/server-ca.crt'},
+      {name:'TASKFORGE_ETCD_CERT',value:'/run/taskforge-etcd/client.crt'},
+      {name:'TASKFORGE_ETCD_KEY',value:'/run/taskforge-etcd/client.key'},
+      {name:'TASKFORGE_ETCD_CONTROL_TOKEN_FILE',value:'/run/taskforge-node-control/token'},
+      {name:'TASKFORGE_CONTROL_NAMESPACE',valueFrom:{fieldRef:{fieldPath:'metadata.namespace'}}}],
      readinessProbe:{tcpSocket:{port:'metrics'},periodSeconds:15,timeoutSeconds:4,failureThreshold:2},
      livenessProbe:{tcpSocket:{port:'metrics'},periodSeconds:30,timeoutSeconds:5,failureThreshold:3},
      resources:{requests:{cpu:'10m',memory:'32Mi'},limits:{cpu:'200m',memory:'128Mi'}},
      securityContext:{runAsNonRoot:true,runAsUser:65534,runAsGroup:65534,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,
       capabilities:{drop:['ALL']},seccompProfile:{type:'RuntimeDefault'}},
-     volumeMounts:[{name:'host-proc',mountPath:'/host/proc',readOnly:true},{name:'host-sys',mountPath:'/host/sys',readOnly:true}]}],
-    volumes:[{name:'host-proc',hostPath:{path:'/proc',type:'Directory'}},{name:'host-sys',hostPath:{path:'/sys',type:'Directory'}}]}}}};
+     volumeMounts:[{name:'host-proc',mountPath:'/host/proc',readOnly:true},{name:'host-sys',mountPath:'/host/sys',readOnly:true},
+      {name:'host-root',mountPath:'/host/root',readOnly:true,recursiveReadOnly:'Enabled',mountPropagation:'None'},{name:'etcd-credentials',mountPath:'/run/taskforge-etcd',readOnly:true},{name:'node-control-token',mountPath:'/run/taskforge-node-control',readOnly:true},
+      {name:'node-kube-api',mountPath:'/var/run/secrets/taskforge-kube-api',readOnly:true}]}],
+    volumes:[{name:'host-proc',hostPath:{path:'/proc',type:'Directory'}},{name:'host-sys',hostPath:{path:'/sys',type:'Directory'}},{name:'host-root',hostPath:{path:'/',type:'Directory'}},
+     {name:'etcd-ca',hostPath:{path:'/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt',type:'File'}},
+     {name:'etcd-client-cert',hostPath:{path:'/var/lib/rancher/k3s/server/tls/etcd/client.crt',type:'File'}},
+     {name:'etcd-client-key',hostPath:{path:'/var/lib/rancher/k3s/server/tls/etcd/client.key',type:'File'}},
+     {name:'etcd-credentials',emptyDir:{medium:'Memory',sizeLimit:'1Mi'}},
+     {name:'node-control-token',secret:{secretName:'taskforge-host-node-metrics',optional:true,defaultMode:288,items:[{key:'token',path:'token'}]}},
+     {name:'node-kube-api',projected:{sources:[{serviceAccountToken:{path:'token',expirationSeconds:3600}},
+      {configMap:{name:'kube-root-ca.crt',items:[{key:'ca.crt',path:'ca.crt'}]}}]}}]}}}};
 }
 
 // The release selection applies to every pod using a TaskForge image, including
@@ -627,7 +650,22 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
  const sqlPolicy={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-isolation'},spec:{podSelector:sqlSelector,policyTypes:['Ingress','Egress'],ingress:[],egress:[{to:[{podSelector:sqlApiSelector}],ports:[{protocol:'TCP',port:8080}]},{to:[{podSelector:sqlRabbitSelector}],ports:[{protocol:'TCP',port:5672}]},{to:[{podSelector:pgSelector}],ports:[{protocol:'TCP',port:5432}]},{to:[{podSelector:mySelector}],ports:[{protocol:'TCP',port:3306}]},isolation.spec.egress[2]]}};
  const sqlApiIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-api-ingress'},spec:{podSelector:sqlApiSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:8080}]}]}};
  const sqlRabbitIngress={apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{namespace:LOCAL_NAMESPACE,name:'sqlite-worker-rabbit-ingress'},spec:{podSelector:sqlRabbitSelector,policyTypes:['Ingress'],ingress:[{from:[{podSelector:sqlSelector}],ports:[{protocol:'TCP',port:5672}]}]}};
- const infra=[ns,isolation,nodeExporterPolicy,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,providerPolicy,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api'),AdminDirectory__MinecraftEnabled:String(profile==='all-api')}),
+ const nodeAgentRBAC=[
+  {apiVersion:'v1',kind:'ServiceAccount',metadata:{name:'taskforge-node-agent',namespace:LOCAL_NAMESPACE},automountServiceAccountToken:false},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'Role',metadata:{name:'taskforge-node-agent-etcd',namespace:LOCAL_NAMESPACE},
+   rules:[{apiGroups:['coordination.k8s.io'],resources:['leases'],resourceNames:['taskforge-etcd-operation'],verbs:['get','patch']},
+    {apiGroups:['networking.k8s.io'],resources:['networkpolicies'],resourceNames:['node-exporter-isolation'],verbs:['get','patch']}]},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'RoleBinding',metadata:{name:'taskforge-node-agent-etcd',namespace:LOCAL_NAMESPACE},
+   roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'Role',name:'taskforge-node-agent-etcd'},
+   subjects:[{kind:'ServiceAccount',name:'taskforge-node-agent',namespace:LOCAL_NAMESPACE}]},
+  {apiVersion:'coordination.k8s.io/v1',kind:'Lease',metadata:{name:'taskforge-etcd-operation',namespace:LOCAL_NAMESPACE}},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'ClusterRole',metadata:{name:'taskforge-node-agent-nodes'},
+   rules:[{apiGroups:[''],resources:['nodes'],verbs:['get','list']}]},
+  {apiVersion:'rbac.authorization.k8s.io/v1',kind:'ClusterRoleBinding',metadata:{name:'taskforge-node-agent-nodes'},
+   roleRef:{apiGroup:'rbac.authorization.k8s.io',kind:'ClusterRole',name:'taskforge-node-agent-nodes'},
+   subjects:[{kind:'ServiceAccount',name:'taskforge-node-agent',namespace:LOCAL_NAMESPACE}]}
+ ];
+ const infra=[ns,isolation,nodeExporterPolicy,...nodeAgentRBAC,storageIngress,appIngress,runtimePolicy,sqlPolicy,sqlApiIngress,sqlRabbitIngress,providerPolicy,configMap('taskforge-app-config',{...configEnv,CodeAnalyzer__Enabled:String(profile==='all-api'),AdminDirectory__MinecraftEnabled:String(profile==='all-api')}),
   ...(observability?kubernetesTelemetryResources(apiAccess):[]),
   pvc('redis','2Gi'),pvc('rabbitmq','2Gi'),pvc('seaweedfs','5Gi'),
   dep('redis','redis:7.4-alpine',6379,{mount:'/data',memory:'256Mi',command:['sh','-ec'],args:['exec redis-server --appendonly yes --appendfsync always --requirepass "$REDIS_PASSWORD"'],env:[envSecret('REDIS_PASSWORD','REDIS_PASSWORD')]}),

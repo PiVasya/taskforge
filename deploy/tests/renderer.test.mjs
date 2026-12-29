@@ -34,12 +34,13 @@ test('all APIs and public site run as a full group on every full-api node',()=>{
 test('host metrics run on every member with read-only mounts and observability-only access',()=>{
  const m=buildClusterManifests(config(),images),exporter=m.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
  assert.ok(exporter);
- assert.deepEqual(pod(exporter).nodeSelector,{'taskforge.io/member':'true','taskforge.io/cluster-id':config().clusterId});
- assert.deepEqual(pod(exporter).volumes.map(v=>[v.hostPath.path,v.hostPath.type]),[['/proc','Directory'],['/sys','Directory']]);
+ assert.equal(pod(exporter).nodeSelector,null);
+ assert.deepEqual(pod(exporter).affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions,[{key:'node-role.kubernetes.io/etcd',operator:'Exists'}]);
+ assert.deepEqual(pod(exporter).volumes.filter(v=>v.hostPath).map(v=>[v.hostPath.path,v.hostPath.type]),[['/proc','Directory'],['/sys','Directory'],['/','Directory'],['/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt','File'],['/var/lib/rancher/k3s/server/tls/etcd/client.crt','File'],['/var/lib/rancher/k3s/server/tls/etcd/client.key','File']]);
  assert.ok(pod(exporter).containers[0].volumeMounts.every(v=>v.readOnly));
  assert.equal(pod(exporter).containers[0].securityContext.readOnlyRootFilesystem,true);
  const policy=m.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='node-exporter-isolation');
- assert.deepEqual(policy.spec.egress,[]);
+ assert.ok(policy.spec.egress.some(rule=>rule.ports?.some(port=>port.port===443)));
  assert.deepEqual(policy.spec.ingress,[{from:[{podSelector:{matchLabels:{app:'observability-api'}}}],ports:[{protocol:'TCP',port:9100}]}]);
 });
 test('draining removes effective workloads without rejecting preserved computeReplicas',()=>{
@@ -220,9 +221,9 @@ test('replicated APIs and runtimes prefer the same node while retaining remote f
   assert.equal(service.spec.trafficDistribution,undefined,service.metadata.name);
  assert.throws(()=>buildClusterManifests({...config(),k3sVersion:'v1.34.0+k3s1'},images),/K3s v1.35/);
 });
-test('no Node Agent is rendered and only the dedicated app updater gets rollout patch access',()=>{
+test('node agent is rendered and only the dedicated app updater gets rollout patch access',()=>{
  const m=buildClusterManifests(config(),images);
- assert.ok(!JSON.stringify(all(m)).includes('taskforge-node-agent'));
+ assert.ok(all(m).some(o=>o.kind==='ServiceAccount'&&o.metadata.name==='taskforge-node-agent'));
  const roles=all(m).filter(o=>o.kind==='Role'&&o.metadata.name.endsWith('observability-read'));
  const appRole=roles.find(o=>o.metadata.namespace===config().namespace);
  const dbRole=roles.find(o=>o.metadata.namespace===config().dbNamespace);

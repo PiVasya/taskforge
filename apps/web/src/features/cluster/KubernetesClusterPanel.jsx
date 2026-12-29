@@ -9,6 +9,7 @@ import ClusterResourceCharts from './ClusterResourceCharts';
 import KubernetesNodeDetails from './KubernetesNodeDetails';
 import ClusterTopologyPanel, { useClusterTopology } from './ClusterTopologyPanel';
 import DatabaseReplicationFlow from './DatabaseReplicationFlow';
+import EtcdPanel from './EtcdPanel';
 import { bytes, cpuStealPercent, dateTime, nodeShortCode } from './clusterModel';
 
 const hasNumber = value => value !== null && value !== undefined && Number.isFinite(Number(value));
@@ -29,6 +30,7 @@ const clusterSections = [
   { id: 'overview', label: 'Обзор', icon: Activity },
   { id: 'nodes', label: 'Узлы', icon: Server },
   { id: 'database', label: 'Базы данных', icon: Database },
+  { id: 'etcd', label: 'etcd', icon: Box },
   { id: 'events', label: 'События', icon: AlertTriangle },
 ];
 
@@ -159,6 +161,7 @@ export default function KubernetesClusterPanel({ section = 'overview', data, loa
         <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} />
       </div>}
       {section === 'database' && <div className="tf-cluster-main-content"><DatabaseSection auto={auto} /></div>}
+      {section === 'etcd' && <div className="tf-cluster-main-content"><EtcdPanel nodes={nodes} auto={auto} canManage={canUpdate} /></div>}
       {section === 'events' && <div className="tf-cluster-main-content">
         <section className="tf-cluster-panel">
           <div className="tf-cluster-panel-head"><h2>Последние события Kubernetes</h2><Tag>{events.length}</Tag></div>

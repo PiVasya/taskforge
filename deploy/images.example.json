@@ -13,6 +13,7 @@
   "java-runner": "ghcr.io/pivasya/taskforge-k3s-lab/java-runner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "javascript-runner": "ghcr.io/pivasya/taskforge-k3s-lab/javascript-runner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "minecraft-api": "ghcr.io/pivasya/taskforge-k3s-lab/minecraft-api:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "node-agent": "ghcr.io/pivasya/taskforge-k3s-lab/node-agent:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "notifications-api": "ghcr.io/pivasya/taskforge-k3s-lab/notifications-api:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "observability-api": "ghcr.io/pivasya/taskforge-k3s-lab/observability-api:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "pascal-runner": "ghcr.io/pivasya/taskforge-k3s-lab/pascal-runner:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

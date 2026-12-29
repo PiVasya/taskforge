@@ -1,0 +1,305 @@
+{
+  "nodeSelector": null,
+  "affinity": {
+    "nodeAffinity": {
+      "requiredDuringSchedulingIgnoredDuringExecution": {
+        "nodeSelectorTerms": [
+          {
+            "matchExpressions": [
+              {
+                "key": "node-role.kubernetes.io/etcd",
+                "operator": "Exists"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "serviceAccountName": "taskforge-node-agent",
+  "automountServiceAccountToken": false,
+  "securityContext": {
+    "runAsNonRoot": true,
+    "runAsUser": 65534,
+    "runAsGroup": 65534,
+    "fsGroup": 65534,
+    "seccompProfile": {
+      "type": "RuntimeDefault"
+    }
+  },
+  "initContainers": [
+    {
+      "name": "prepare-etcd-credentials",
+      "image": "ghcr.io/pivasya/taskforge-k3s-lab/node-agent:lab-local-v1",
+      "imagePullPolicy": "IfNotPresent",
+      "args": [
+        "etcd-stage"
+      ],
+      "securityContext": {
+        "runAsNonRoot": false,
+        "runAsUser": 0,
+        "runAsGroup": 65534,
+        "allowPrivilegeEscalation": false,
+        "readOnlyRootFilesystem": true,
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        },
+        "seccompProfile": {
+          "type": "RuntimeDefault"
+        }
+      },
+      "resources": {
+        "requests": {
+          "cpu": "10m",
+          "memory": "32Mi"
+        },
+        "limits": {
+          "cpu": "200m",
+          "memory": "128Mi"
+        }
+      },
+      "volumeMounts": [
+        {
+          "name": "etcd-ca",
+          "mountPath": "/run/taskforge-etcd-source/server-ca.crt",
+          "readOnly": true
+        },
+        {
+          "name": "etcd-client-cert",
+          "mountPath": "/run/taskforge-etcd-source/client.crt",
+          "readOnly": true
+        },
+        {
+          "name": "etcd-client-key",
+          "mountPath": "/run/taskforge-etcd-source/client.key",
+          "readOnly": true
+        },
+        {
+          "name": "etcd-credentials",
+          "mountPath": "/run/taskforge-etcd"
+        }
+      ]
+    }
+  ],
+  "containers": [
+    {
+      "name": "node-exporter",
+      "image": "ghcr.io/pivasya/taskforge-k3s-lab/node-agent:lab-local-v1",
+      "imagePullPolicy": "IfNotPresent",
+      "args": [
+        "host-metrics"
+      ],
+      "ports": [
+        {
+          "name": "metrics",
+          "containerPort": 9100,
+          "protocol": "TCP"
+        }
+      ],
+      "env": [
+        {
+          "name": "TASKFORGE_NODE_IP",
+          "valueFrom": {
+            "fieldRef": {
+              "fieldPath": "status.hostIP"
+            }
+          }
+        },
+        {
+          "name": "TASKFORGE_ETCD_ENDPOINT",
+          "value": "https://$(TASKFORGE_NODE_IP):2379"
+        },
+        {
+          "name": "TASKFORGE_ETCD_CA",
+          "value": "/run/taskforge-etcd/server-ca.crt"
+        },
+        {
+          "name": "TASKFORGE_ETCD_CERT",
+          "value": "/run/taskforge-etcd/client.crt"
+        },
+        {
+          "name": "TASKFORGE_ETCD_KEY",
+          "value": "/run/taskforge-etcd/client.key"
+        },
+        {
+          "name": "TASKFORGE_ETCD_CONTROL_TOKEN_FILE",
+          "value": "/run/taskforge-node-control/token"
+        },
+        {
+          "name": "TASKFORGE_CONTROL_NAMESPACE",
+          "valueFrom": {
+            "fieldRef": {
+              "fieldPath": "metadata.namespace"
+            }
+          }
+        }
+      ],
+      "readinessProbe": {
+        "tcpSocket": {
+          "port": "metrics"
+        },
+        "periodSeconds": 15,
+        "timeoutSeconds": 4,
+        "failureThreshold": 2
+      },
+      "livenessProbe": {
+        "tcpSocket": {
+          "port": "metrics"
+        },
+        "periodSeconds": 30,
+        "timeoutSeconds": 5,
+        "failureThreshold": 3
+      },
+      "resources": {
+        "requests": {
+          "cpu": "10m",
+          "memory": "32Mi"
+        },
+        "limits": {
+          "cpu": "200m",
+          "memory": "128Mi"
+        }
+      },
+      "securityContext": {
+        "runAsNonRoot": true,
+        "runAsUser": 65534,
+        "runAsGroup": 65534,
+        "allowPrivilegeEscalation": false,
+        "readOnlyRootFilesystem": true,
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        },
+        "seccompProfile": {
+          "type": "RuntimeDefault"
+        }
+      },
+      "volumeMounts": [
+        {
+          "name": "host-proc",
+          "mountPath": "/host/proc",
+          "readOnly": true
+        },
+        {
+          "name": "host-sys",
+          "mountPath": "/host/sys",
+          "readOnly": true
+        },
+        {
+          "name": "host-root",
+          "mountPath": "/host/root",
+          "readOnly": true,
+          "recursiveReadOnly": "Enabled",
+          "mountPropagation": "None"
+        },
+        {
+          "name": "etcd-credentials",
+          "mountPath": "/run/taskforge-etcd",
+          "readOnly": true
+        },
+        {
+          "name": "node-control-token",
+          "mountPath": "/run/taskforge-node-control",
+          "readOnly": true
+        },
+        {
+          "name": "node-kube-api",
+          "mountPath": "/var/run/secrets/taskforge-kube-api",
+          "readOnly": true
+        }
+      ]
+    }
+  ],
+  "volumes": [
+    {
+      "name": "host-proc",
+      "hostPath": {
+        "path": "/proc",
+        "type": "Directory"
+      }
+    },
+    {
+      "name": "host-sys",
+      "hostPath": {
+        "path": "/sys",
+        "type": "Directory"
+      }
+    },
+    {
+      "name": "host-root",
+      "hostPath": {
+        "path": "/",
+        "type": "Directory"
+      }
+    },
+    {
+      "name": "etcd-ca",
+      "hostPath": {
+        "path": "/var/lib/rancher/k3s/server/tls/etcd/server-ca.crt",
+        "type": "File"
+      }
+    },
+    {
+      "name": "etcd-client-cert",
+      "hostPath": {
+        "path": "/var/lib/rancher/k3s/server/tls/etcd/client.crt",
+        "type": "File"
+      }
+    },
+    {
+      "name": "etcd-client-key",
+      "hostPath": {
+        "path": "/var/lib/rancher/k3s/server/tls/etcd/client.key",
+        "type": "File"
+      }
+    },
+    {
+      "name": "etcd-credentials",
+      "emptyDir": {
+        "medium": "Memory",
+        "sizeLimit": "1Mi"
+      }
+    },
+    {
+      "name": "node-control-token",
+      "secret": {
+        "secretName": "taskforge-host-node-metrics",
+        "optional": true,
+        "defaultMode": 288,
+        "items": [
+          {
+            "key": "token",
+            "path": "token"
+          }
+        ]
+      }
+    },
+    {
+      "name": "node-kube-api",
+      "projected": {
+        "sources": [
+          {
+            "serviceAccountToken": {
+              "path": "token",
+              "expirationSeconds": 3600
+            }
+          },
+          {
+            "configMap": {
+              "name": "kube-root-ca.crt",
+              "items": [
+                {
+                  "key": "ca.crt",
+                  "path": "ca.crt"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

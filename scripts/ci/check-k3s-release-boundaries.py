@@ -44,7 +44,6 @@ def check():
         require(item["kind"] != "Namespace" or metadata["name"] == "taskforge-v2", "Unexpected Namespace")
         if metadata.get("namespace"):
             require(metadata["namespace"] in ("taskforge-v2", "taskforge-v2-db"), "Desired object escapes TaskForge namespaces")
-        require("taskforge-node-agent" not in json.dumps(item), "Node Agent returned")
         if item["kind"] == "Service":
             require(item["spec"].get("type", "ClusterIP") == "ClusterIP" and not item["spec"].get("externalIPs"),
                     "Public Service in default desired")

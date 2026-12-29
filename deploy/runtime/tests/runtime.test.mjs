@@ -13,9 +13,9 @@ test('runtime inventory keeps all eleven database owners and migration Jobs',()=
  assert.ok(files.jobs.every(j=>j.spec.template.spec.automountServiceAccountToken===false));
 });
 
-test('no Node Agent, public Service or host namespace is rendered',()=>{
+test('no public Service or host namespace is rendered',()=>{
  const files=buildLocalManifests('all-api'),objects=all(files);
- assert.ok(!JSON.stringify(objects).includes('taskforge-node-agent'));
+ assert.ok(objects.some(o=>o.kind==='ServiceAccount'&&o.metadata.name==='taskforge-node-agent'));
  assert.ok(!objects.some(o=>o.kind==='Service'&&['NodePort','LoadBalancer'].includes(o.spec.type)));
  for(const item of objects.filter(pod)){
   assert.equal(pod(item).hostNetwork,undefined);
@@ -40,10 +40,10 @@ test('student runtimes remain isolated and receive neither API nor application c
  assert.deepEqual(policy.spec.egress,[]);
 });
 
-test('application image inventory is complete and contains no Node Agent',()=>{
+test('application image inventory includes the node agent',()=>{
  const names=localImageNames('all-api');
- assert.equal(names.length,24);
- assert.ok(!names.includes('node-agent'));
+ assert.equal(names.length,25);
+ assert.ok(names.includes('node-agent'));
  assert.ok(names.includes('front')&&names.includes('identity-api')&&names.includes('sql-worker'));
 });
 
@@ -61,8 +61,10 @@ test('host metrics only read cpu and temperature files and are restricted to obs
  assert.equal(p.hostPID,undefined);
  assert.deepEqual(p.tolerations.map(t=>t.key),['node-role.kubernetes.io/control-plane','node-role.kubernetes.io/master']);
  assert.equal(container.securityContext.readOnlyRootFilesystem,true);
- assert.deepEqual(container.args.slice(-3),['--collector.cpu','--collector.hwmon','--collector.thermal_zone']);
- assert.deepEqual(container.volumeMounts.map(v=>[v.mountPath,v.readOnly]),[['/host/proc',true],['/host/sys',true]]);
+ assert.deepEqual(container.args,['host-metrics']);
+ assert.match(container.image,/\/node-agent:/);
+ assert.deepEqual(container.volumeMounts.map(v=>[v.mountPath,v.readOnly]),[['/host/proc',true],['/host/sys',true],['/host/root',true],['/run/taskforge-etcd',true],['/run/taskforge-node-control',true],['/var/run/secrets/taskforge-kube-api',true]]);
+ assert.deepEqual(p.initContainers.map(c=>c.args),[['etcd-stage']]);
  const policy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='node-exporter-isolation');
  assert.deepEqual(policy.spec.egress,[]);
  assert.deepEqual(policy.spec.ingress[0].from,[{podSelector:{matchLabels:{app:'observability-api'}}}]);

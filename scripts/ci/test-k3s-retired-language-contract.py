@@ -28,7 +28,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual({r['connection'] for r in data},{'DefaultConnection'})
         self.assertEqual(set(json.loads(read('tools/database-splitter/table-ownership-map.json'))),expected)
         rendered = json.loads(node("import {localImageNames} from './deploy/runtime/runtime.mjs'; console.log(JSON.stringify(localImageNames('all-api')));"))
-        self.assertNotIn('node-agent', rendered)
+        self.assertIn('node-agent', rendered)
         migration_targets=re.findall(r'^\s*"([a-z-]+)\|services/',read('scripts/generate-migrations.sh'),re.M)
         self.assertCountEqual([('tasks' if name=='assignment' else name) for name in migration_targets],expected)
 

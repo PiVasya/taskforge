@@ -2,9 +2,13 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/subtle"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -184,6 +188,77 @@ func runHostMetrics() error {
 	if sys == "" {
 		sys = "/host/sys"
 	}
-	s := &http.Server{Addr: ":9100", Handler: hostMetricsHandler(proc, sys, 100), ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
+	if err := writeHostMetrics(io.Discard, proc, sys, 100); err != nil {
+		return fmt.Errorf("host metrics unavailable: %w", err)
+	}
+	log.Print("node agent host metrics listening on :9100")
+	mux := http.NewServeMux()
+	mux.Handle("/", hostMetricsHandler(proc, sys, 100))
+	// This endpoint is opt-in. The token must be provisioned separately from
+	// application secrets and the etcd credential must only be mounted here.
+	if tokenPath := os.Getenv("TASKFORGE_ETCD_CONTROL_TOKEN_FILE"); tokenPath != "" {
+		if !filepath.IsAbs(tokenPath) {
+			return errors.New("etcd control token path must be absolute")
+		}
+		go runEtcdPolicyReconciler()
+		authorized := func(r *http.Request) bool {
+			token, err := os.ReadFile(tokenPath)
+			expected := strings.TrimSpace(string(token))
+			header := r.Header.Get("Authorization")
+			given := strings.TrimPrefix(header, "Bearer ")
+			return err == nil && len(token) <= 256 && len(expected) >= 32 && strings.HasPrefix(header, "Bearer ") && subtle.ConstantTimeCompare([]byte(expected), []byte(given)) == 1
+		}
+		mux.HandleFunc("GET /etcd/status", func(w http.ResponseWriter, r *http.Request) {
+			if !authorized(r) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			defer cancel()
+			status, err := inspectEtcd(ctx, os.Getenv("TASKFORGE_ETCD_ENDPOINT"))
+			if err != nil {
+				log.Printf("etcd status unavailable: %v", err)
+				http.Error(w, "etcd status unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if lease, leaseErr := newOperationLeaseClient(); leaseErr == nil {
+				leaseState, _, readErr := lease.request(ctx, http.MethodGet, nil)
+				lease.client.CloseIdleConnections()
+				if readErr == nil {
+					status.ControlAvailable = true
+					status.OperationLocked = leaseState.Spec.HolderIdentity != ""
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(status)
+		})
+		mux.HandleFunc("POST /etcd/transfer", func(w http.ResponseWriter, r *http.Request) {
+			if !authorized(r) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			var input struct {
+				Target string `json:"target"`
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 4096)
+			if err := decodeStrict(r.Body, &input); err != nil || !validID(input.Target) {
+				http.Error(w, "invalid target", http.StatusBadRequest)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 43*time.Second)
+			defer cancel()
+			status, err := guardedEtcdTransfer(ctx, os.Getenv("TASKFORGE_ETCD_ENDPOINT"), input.Target)
+			if err != nil {
+				log.Printf("etcd transfer unavailable: %v", err)
+				http.Error(w, "etcd transfer failed or could not be verified", http.StatusConflict)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(status)
+		})
+	}
+	s := &http.Server{Addr: ":9100", Handler: mux, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192}
 	return s.ListenAndServe()
 }

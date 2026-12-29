@@ -194,7 +194,7 @@ export default function AdminSystemStatusPage() {
     };
   }, [load, auto]);
 
-  if (routeSection === 'overview' || (routeSection && !['nodes', 'database', 'events'].includes(routeSection))) return <Navigate to="/admin/cluster" replace />;
+  if (routeSection === 'overview' || (routeSection && !['nodes', 'database', 'etcd', 'events'].includes(routeSection))) return <Navigate to="/admin/cluster" replace />;
 
   return <KubernetesClusterPanel section={section} data={data} loading={loading} updating={updating} error={error} auto={auto}
     rolloutProgress={rolloutProgress} rolloutNotice={rolloutNotice} canUpdate={String(user?.role || '').toLowerCase() === 'superadmin'}

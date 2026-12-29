@@ -31,11 +31,21 @@ func main() {
 func run() error {
 	if len(os.Args) > 1 {
 		switch os.Args[1] {
-		case "host-node":
+		case "etcd-stage":
 			if len(os.Args) != 2 {
 				return errors.New("unexpected arguments")
 			}
-			return runHostNode()
+			return stageEtcdCredentials()
+		case "etcd-transfer-leader":
+			if len(os.Args) != 3 {
+				return errors.New("expected target member name")
+			}
+			return runEtcdTransferLeader(os.Args[2])
+		case "etcd-status":
+			if len(os.Args) != 2 {
+				return errors.New("unexpected arguments")
+			}
+			return runEtcdStatus()
 		case "host-metrics":
 			if len(os.Args) != 2 {
 				return errors.New("unexpected arguments")
