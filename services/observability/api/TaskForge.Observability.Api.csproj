@@ -37,6 +37,6 @@
     <Compile Include="../../shared/Security/NodeSessionValidation.cs" Link="Shared/Security/NodeSessionValidation.cs" />
   </ItemGroup>
   <ItemGroup>
-    <EmbeddedResource Include="Services/Cluster/node-agent-pod.json" />
+    <EmbeddedResource Include="../../../deploy/runtime/node-agent-pod.json" LogicalName="TaskForge.Observability.Api.Services.Cluster.node-agent-pod.json" />
   </ItemGroup>
 </Project>

@@ -3,6 +3,7 @@ WORKDIR /src
 COPY services/observability/api/TaskForge.Observability.Api.csproj services/observability/api/
 RUN dotnet restore services/observability/api/TaskForge.Observability.Api.csproj
 COPY services/observability/api services/observability/api
+COPY deploy/runtime/node-agent-pod.json deploy/runtime/node-agent-pod.json
 COPY services/shared/Security services/shared/Security
 COPY services/shared/Diagnostics services/shared/Diagnostics
 COPY services/shared/Database services/shared/Database

@@ -469,7 +469,7 @@ export function buildClusterManifests(config,imageMap){
  files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'observability-host-node-metrics',namespace:config.namespace},spec:{podSelector:{matchLabels:{app:'observability-api'}},policyTypes:['Egress'],egress:hostMetricsRules}});
  const nodeExporter=files.apps.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='node-exporter');
  if(nodeExporter){
-  const templatePath=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../services/observability/api/Services/Cluster/node-agent-pod.json');
+  const templatePath=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'runtime/node-agent-pod.json');
   const raw=fs.readFileSync(templatePath,'utf8'), expected=JSON.parse(raw), pod=podOf(nodeExporter);
   const actual=Object.fromEntries(Object.keys(expected).map(key=>[key,pod[key]]));
   assert(JSON.stringify(actual)===JSON.stringify(expected),'Node agent updater template differs from rendered Pod');

@@ -63,6 +63,7 @@ class K3sImageImpactTests(unittest.TestCase):
         self.assertEqual(affected('services/solutions/rating-worker/Worker.cs'), {'rating-worker'})
         self.assertEqual(affected('services/browser/api/Dockerfile'), {'browser-api'})
         self.assertEqual(affected('services/ai/api/Program.cs'), {'ai-api'})
+        self.assertEqual(affected('deploy/runtime/node-agent-pod.json'), {'observability-api'})
 
     def test_shared_sources_rebuild_only_real_copy_consumers(self):
         self.assertEqual(affected('services/shared/Realtime/AdminSolutionFeedSse.cs'),
