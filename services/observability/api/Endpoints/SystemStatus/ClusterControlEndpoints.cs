@@ -156,6 +156,7 @@ internal static partial class ObservabilityApiEndpoints
                 return Results.Conflict(new { code = "LOCAL_DATABASE_NOT_READY", nodeId, databaseHealth });
         }
         var oldConfig = ClusterControlModel.Nodes(current).SingleOrDefault(x => x.Id == nodeId);
+        var applyComputeConfiguration = request.ComputeReplicas is not null;
         request = request with
         {
             Database = physical.Database || request.FullApi,
@@ -189,7 +190,7 @@ internal static partial class ObservabilityApiEndpoints
             return null;
         }, null, new { request.FullApi, request.Compute, request.Database, request.Enabled, request.Draining, request.Priority, request.ComputeReplicas },
             () => kubernetes.ApplyClusterNodeRolesAsync(nodeId, request.FullApi, request.Compute, request.Enabled,
-                request.Draining, request.ComputeReplicas, ct));
+                request.Draining, request.ComputeReplicas, ct, applyComputeConfiguration));
     }
 
     private static Task<IResult> UpdateComputeAsync(string nodeId, string workload, ClusterComputeUpdate request, HttpContext http,

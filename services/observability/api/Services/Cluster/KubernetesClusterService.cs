@@ -169,7 +169,8 @@ internal sealed class KubernetesClusterService
         int WorkloadCount, string? CurrentWorkload, string? FailedWorkload, string? Error,
         DateTimeOffset StartedAt, DateTimeOffset UpdatedAt, string? ReleaseCommit = null);
     internal sealed record ClusterImageRelease(int SchemaVersion, string Repository, string Branch, string Commit,
-        string WorkflowRunId, DateTimeOffset CreatedAt, Dictionary<string, string> Images);
+        string WorkflowRunId, DateTimeOffset CreatedAt, Dictionary<string, string> Images,
+        Dictionary<string, string>? MigrationFingerprints = null);
     internal sealed record ClusterUpdateState(string UpdateId, string ReleaseCommit, string Phase, int Completed,
         int WorkloadCount, string? CurrentWorkload, string? FailedWorkload, string? Error,
         DateTimeOffset StartedAt, DateTimeOffset UpdatedAt);
@@ -221,7 +222,8 @@ internal sealed class KubernetesClusterService
     }
 
     internal async Task ApplyClusterNodeRolesAsync(string nodeId, bool fullApi, bool compute, bool enabled,
-        bool draining, IReadOnlyDictionary<string, int>? computeReplicas, CancellationToken ct)
+        bool draining, IReadOnlyDictionary<string, int>? computeReplicas, CancellationToken ct,
+        bool applyComputeConfiguration = false)
     {
         var inventory = await ReadClusterNodeRolesAsync(ct);
         var node = inventory.SingleOrDefault(x => x.Id == nodeId)
@@ -231,7 +233,9 @@ internal sealed class KubernetesClusterService
 
         var effectiveFullApi = fullApi && enabled && !draining;
         var effectiveCompute = compute && enabled && !draining;
-        await ApplyComputeReplicasAsync(nodeId, effectiveCompute, computeReplicas, ct);
+        // Changing Full API must not reset unrelated worker replica counts.
+        if (effectiveCompute != node.Compute || applyComputeConfiguration)
+            await ApplyComputeReplicasAsync(nodeId, effectiveCompute, computeReplicas, ct);
 
         var path = $"api/v1/nodes/{Uri.EscapeDataString(nodeId)}";
         var current = await GetObjectAsync(path, ct);
@@ -334,6 +338,12 @@ internal sealed class KubernetesClusterService
     private static readonly ConcurrentDictionary<string, byte> LocalRollouts = new(StringComparer.Ordinal);
 
     private const string ReleaseUpdateLabel = "taskforge.io/cluster-update";
+    private const string MigrationFingerprintAnnotation = "taskforge.io/migration-fingerprint";
+    private static readonly HashSet<string> MigrationServiceNames = new(StringComparer.Ordinal)
+    {
+        "identity-api", "education-api", "tasks-api", "solutions-api", "execution-api", "ai-api",
+        "support-api", "minecraft-api", "files-api", "notifications-api", "observability-api"
+    };
     private const string NodeAgentTemplateAnnotation = "taskforge.io/node-agent-template";
     private static readonly Lazy<string> NodeAgentTemplate = new(() =>
     {
@@ -463,6 +473,8 @@ internal sealed class KubernetesClusterService
                 await SaveReleaseUpdateStateAsync(jobName, current, ct);
                 await CreateJobAsync(migration.Job, ct);
                 await WaitForMigrationJobAsync(migration.Name, migration.Service, ct);
+                if (migration.Fingerprint is not null)
+                    await SaveMigrationCheckpointAsync(migration.Service, migration.Fingerprint, ct);
                 current = current with { Completed = current.Completed + 1, CurrentWorkload = null, UpdatedAt = DateTimeOffset.UtcNow };
                 await SaveReleaseUpdateStateAsync(jobName, current, ct);
             }
@@ -520,10 +532,15 @@ internal sealed class KubernetesClusterService
                 !Regex.IsMatch(image[prefix.Length..], @"\A[0-9a-f]{40}\z", RegexOptions.CultureInvariant))
                 throw new InvalidOperationException($"CI release manifest has an invalid immutable image for {name}.");
         }
+        if (release.MigrationFingerprints is not null &&
+            (!MigrationServiceNames.SetEquals(release.MigrationFingerprints.Keys) ||
+             release.MigrationFingerprints.Values.Any(value => value is null ||
+                !Regex.IsMatch(value, @"\A[a-f0-9]{64}\z", RegexOptions.CultureInvariant))))
+            throw new InvalidOperationException("CI release migration fingerprints are incomplete or invalid.");
         return release;
     }
 
-    private JsonObject BuildReleaseUpdateJob(JsonElement observer, ClusterImageRelease release, ClusterUpdateState state, string jobName)
+    internal JsonObject BuildReleaseUpdateJob(JsonElement observer, ClusterImageRelease release, ClusterUpdateState state, string jobName)
     {
         var templateNode = JsonNode.Parse(Field(Field(observer, "spec"), "template").GetRawText()) as JsonObject
             ?? throw new InvalidOperationException("observability-api Pod template is invalid.");
@@ -566,6 +583,7 @@ internal sealed class KubernetesClusterService
             new { name = "KubernetesTelemetry__Namespace", value = _namespaces[0] },
             new { name = "KubernetesTelemetry__DatabaseNamespace", value = _namespaces[1] },
             new { name = "KubernetesTelemetry__ClusterName", value = _clusterName },
+            new { name = "KubernetesTelemetry__ClusterId", value = _clusterId },
             new { name = "TASKFORGE_UPDATE_ID", value = state.UpdateId },
             new { name = "TASKFORGE_UPDATE_JOB", value = jobName },
             new { name = "TASKFORGE_RELEASE_MANIFEST_B64", value = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(release, JsonOptions))) }
@@ -623,7 +641,7 @@ internal sealed class KubernetesClusterService
         throw new HttpRequestException($"Kubernetes rejected Job {name} with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
     }
 
-    private async Task<List<(string Name, string Service, JsonObject Job)>> FindChangedMigrationJobsAsync(
+    internal async Task<List<(string Name, string Service, JsonObject Job, string? Fingerprint)>> FindChangedMigrationJobsAsync(
         ClusterImageRelease release, string updateId, CancellationToken ct)
     {
         var path = $"apis/batch/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/jobs";
@@ -632,18 +650,41 @@ internal sealed class KubernetesClusterService
             .Where(job => Text(Field(Field(job, "metadata"), "labels"), "taskforge.io/cluster") == _clusterName)
             .Where(job => Text(Field(Field(Field(Field(job, "spec"), "template"), "metadata"), "labels"), "taskforge.io/role") == "migration")
             .ToArray();
-        var results = new List<(string Name, string Service, JsonObject Job)>();
+        var results = new List<(string Name, string Service, JsonObject Job, string? Fingerprint)>();
+        if (release.MigrationFingerprints is not null)
+        {
+            var available = templates.Select(job => Text(Field(Field(job, "metadata"), "labels"), "app"))
+                .OfType<string>().ToHashSet(StringComparer.Ordinal);
+            if (!MigrationServiceNames.IsSubsetOf(available))
+                throw new RolloutConflictException("Не найдены шаблоны всех миграций; обновление остановлено.");
+        }
 
         foreach (var group in templates
             .GroupBy(job => Text(Field(Field(job, "metadata"), "labels"), "app"), StringComparer.Ordinal)
             .Where(group => !string.IsNullOrWhiteSpace(group.Key) && ReleaseImageNames.Contains(group.Key!)))
         {
             var source = group.OrderByDescending(job => Text(Field(job, "metadata"), "creationTimestamp"), StringComparer.Ordinal).First();
+            var service = group.Key!;
+            string? fingerprint = null;
+            if (release.MigrationFingerprints is not null && release.MigrationFingerprints.TryGetValue(service, out fingerprint))
+            {
+                var workload = await GetObjectAsync($"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/daemonsets/{Uri.EscapeDataString(service)}", ct);
+                if (Text(Field(Field(workload, "metadata"), "labels"), "taskforge.io/cluster") != _clusterName)
+                    throw new RolloutConflictException($"Не найден управляемый сервис {service} для миграции.");
+                var recorded = Text(Field(Field(workload, "metadata"), "annotations"), MigrationFingerprintAnnotation);
+                if (recorded == fingerprint) continue;
+                var completed = group.Any(job => HasSuccessfulMigrationEvidence(job, service, release.Images[service], fingerprint));
+                if (completed)
+                {
+                    await SaveMigrationCheckpointAsync(service, fingerprint, ct);
+                    continue;
+                }
+            }
             var sourceNode = JsonNode.Parse(source.GetRawText()) as JsonObject ?? throw new InvalidOperationException("Migration Job template is invalid.");
             var spec = sourceNode["spec"] as JsonObject ?? throw new InvalidOperationException("Migration Job spec is missing.");
             var pod = spec["template"]?["spec"] as JsonObject ?? throw new InvalidOperationException("Migration Pod spec is missing.");
-            if (!ReplacePodImages(pod, release.Images)) continue;
-            var service = group.Key!;
+            var imageChanged = ReplacePodImages(pod, release.Images);
+            if (fingerprint is null && !imageChanged) continue;
             var name = $"migrate-{service}-{updateId[..8]}";
             spec.Remove("selector");
             spec.Remove("manualSelector");
@@ -659,7 +700,8 @@ internal sealed class KubernetesClusterService
             {
                 ["name"] = name,
                 ["namespace"] = _namespaces[0],
-                ["labels"] = labels
+                ["labels"] = labels,
+                ["annotations"] = fingerprint is null ? null : new Dictionary<string, string> { [MigrationFingerprintAnnotation] = fingerprint }
             });
             sourceNode.Remove("status");
             var templateMetadata = (JsonObject)spec["template"]!["metadata"]!;
@@ -670,9 +712,39 @@ internal sealed class KubernetesClusterService
                 ["taskforge.io/role"] = "migration",
                 ["taskforge.io/release"] = release.Commit
             });
-            results.Add((name, service, sourceNode));
+            results.Add((name, service, sourceNode, fingerprint));
         }
         return results;
+    }
+
+    internal static bool HasSuccessfulMigrationEvidence(JsonElement job, string service, string targetImage, string fingerprint)
+    {
+        var status = Field(job, "status");
+        if (!Condition(status, "Complete") || Condition(status, "Failed") || Condition(status, "FailureTarget")) return false;
+        var recorded = Text(Field(Field(job, "metadata"), "annotations"), MigrationFingerprintAnnotation);
+        if (recorded == fingerprint) return true;
+        var pod = Field(Field(Field(job, "spec"), "template"), "spec");
+        return Items(pod, "containers").Any(container => Text(container, "name") == service && Text(container, "image") == targetImage);
+    }
+
+    private async Task SaveMigrationCheckpointAsync(string service, string fingerprint, CancellationToken ct)
+    {
+        if (!MigrationServiceNames.Contains(service) || !Regex.IsMatch(fingerprint, @"\A[a-f0-9]{64}\z", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException("Invalid migration checkpoint.");
+        var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/daemonsets/{Uri.EscapeDataString(service)}";
+        var workload = await GetObjectAsync(path, ct);
+        var metadata = Field(workload, "metadata");
+        if (Text(Field(metadata, "labels"), "taskforge.io/cluster") != _clusterName)
+            throw new RolloutConflictException($"Сервис {service} не принадлежит кластеру.");
+        var version = Text(metadata, "resourceVersion") ?? throw new InvalidOperationException("Missing workload resource version.");
+        using var content = JsonContent.Create(new { metadata = new { resourceVersion = version,
+            annotations = new Dictionary<string, string> { [MigrationFingerprintAnnotation] = fingerprint } } },
+            mediaType: new MediaTypeHeaderValue("application/merge-patch+json"));
+        using var client = clients.CreateClient(ClientName);
+        using var request = await RequestAsync(path, ct, HttpMethod.Patch, content);
+        using var response = await client.SendAsync(request, ct);
+        if (!response.IsSuccessStatusCode)
+            throw new HttpRequestException($"Could not save migration checkpoint for {service}: HTTP {(int)response.StatusCode}.");
     }
 
     private async Task WaitForMigrationJobAsync(string name, string service, CancellationToken ct)

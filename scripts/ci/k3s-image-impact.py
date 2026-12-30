@@ -73,7 +73,7 @@ IMAGES: tuple[Image, ...] = (
     root_dotnet("minecraft-api", "services/minecraft/api", "services/shared/Cluster/", "services/shared/Database/", "services/shared/Security/", "services/shared/Diagnostics/"),
     root_dotnet("files-api", "services/files/api", "services/shared/Diagnostics/", "services/shared/Database/", "services/shared/Security/"),
     root_dotnet("notifications-api", "services/notifications/api", "services/shared/Diagnostics/", "services/shared/Database/", "services/shared/Security/"),
-    root_dotnet("observability-api", "services/observability/api", "services/shared/Diagnostics/", "services/shared/Database/", "services/shared/Security/", "deploy/runtime/node-agent-pod.json"),
+    root_dotnet("observability-api", "services/observability/api", "services/shared/Diagnostics/", "services/shared/Database/", "services/shared/Security/", "deploy/runtime/node-agent-pod.json", "scripts/ci/k3s-migration-fingerprints.py"),
     root_dotnet("browser-api", "services/browser/api"),
 )
 

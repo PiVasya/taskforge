@@ -568,6 +568,11 @@ jobs:
           if set(images) != expected:
               raise SystemExit('Release manifest is incomplete after applying the successful image matrix.')
 
+          image_inputs = Path(os.environ['RUNNER_TEMP'], 'k3s-migration-image-inputs.json')
+          image_inputs.write_text(json.dumps(images))
+          migration_fingerprints = json.loads(subprocess.check_output(
+              [sys.executable, 'scripts/ci/k3s-migration-fingerprints.py', '--images-json', str(image_inputs)], text=True))
+
           manifest = {
               'schemaVersion': 1,
               'repository': os.environ['GITHUB_REPOSITORY'],
@@ -576,6 +581,7 @@ jobs:
               'workflowRunId': os.environ['GITHUB_RUN_ID'],
               'createdAt': datetime.now(timezone.utc).isoformat(),
               'images': dict(sorted(images.items())),
+              'migrationFingerprints': migration_fingerprints,
           }
           Path(os.environ['RUNNER_TEMP'], 'k3s-release-images.json').write_text(
               json.dumps(manifest, separators=(',', ':')) + '\n')

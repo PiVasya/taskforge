@@ -34,6 +34,7 @@ python3 -m unittest discover -s deploy/tests -p 'test_*.py' -v
 node --test deploy/runtime/tests/runtime.test.mjs deploy/tests/renderer.test.mjs
 python3 scripts/ci/test-pgedge-render.py
 python3 scripts/ci/test-k3s-retired-language-contract.py
+python3 scripts/ci/test-k3s-migration-fingerprints.py
 bash scripts/tests/sql-engine-gate-readiness.sh
 for f in deploy/init-master.sh deploy/join-node.sh deploy/runtime/*.sh scripts/generate-migrations.sh; do
   bash -n "$f"
