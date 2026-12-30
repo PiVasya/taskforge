@@ -99,13 +99,14 @@ class ConfigTests(unittest.TestCase):
     def test_minimum_three_primaries_and_no_mutable_installer_pin(self):
         value = copy.deepcopy(self.base)
         value["nodes"][2]["roles"]["database"] = False
-        with self.assertRaisesRegex(ValueError, "At least three PostgreSQL primary nodes"):
+        with self.assertRaisesRegex(ValueError, "enabled exactly on configured Full API"):
             self.write(value)
         value = copy.deepcopy(self.base)
         for ordinal in range(4, 9):
             value["nodes"].append({"name": f"database-{ordinal}", "vpnAddress": f"10.80.1.{ordinal}",
-                                   "roles": {"controlPlane": False, "fullApi": False,
+                                   "roles": {"controlPlane": False, "fullApi": True,
                                              "compute": False, "database": True}})
+            value["fileStoreNodes"].append(f"database-{ordinal}")
         c = self.write(value)
         self.assertEqual(sum(n["roles"]["database"] for n in c["nodes"]), 8)
         value = copy.deepcopy(self.base)

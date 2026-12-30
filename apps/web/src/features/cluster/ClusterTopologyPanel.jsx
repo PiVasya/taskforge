@@ -12,6 +12,7 @@ const describeError = e => {
   const code = e?.response?.data?.code;
   const message = e?.response?.data?.message;
   if (code === 'CLUSTER_REVISION_CONFLICT') return 'Конфигурация изменилась. Список обновлён; проверьте введённые значения и повторите действие.';
+  if (code === 'DATABASE_REQUIRES_TOPOLOGY_OPERATION') return 'Сначала выведите PostgreSQL этого сервера из pgEdge через развёртывание конфигурации кластера. Роль Full API пока не изменена.';
   return [code, message].filter(Boolean).join(': ') || `Не удалось выполнить запрос (${e?.response?.status || 'сеть'})`;
 };
 const healthTone = value => value === 'Healthy' || value === 'Bound' ? 'good' : value === 'Unhealthy' || value === 'Lost' ? 'bad' : 'warn';
@@ -163,12 +164,12 @@ export default function ClusterTopologyPanel({ auto, snapshot, selectedNodeId, o
           {!nodes.length && <p className="tf-cluster-muted">Ноды этого кластера не найдены.</p>}
           {form && data.canManage && <form className="grid gap-3" onSubmit={e => { e.preventDefault(); const { id, originalId, expectedRevision, ...values } = form; const { fullApi, compute, database, enabled, draining, priority, originIp } = values; change('put', `${path}/nodes/${encodeURIComponent(id)}`, { fullApi, compute, database, enabled, draining, priority: Number(priority), originIp }, expectedRevision); }}>
             <h3>Роли сервера {form.id}</h3>
-            <label><input type="checkbox" checked={!!form.fullApi} disabled={busy || (!form.databaseReady && !form.fullApi)} onChange={e => setForm({ ...form, fullApi: e.target.checked, database: e.target.checked || form.database })} /> Full API</label>
+            <label><input type="checkbox" checked={!!form.fullApi} disabled={busy || (!form.databaseReady && !form.fullApi)} onChange={e => setForm({ ...form, fullApi: e.target.checked, database: e.target.checked })} /> Full API</label>
             {!form.databaseReady && <p className="tf-cluster-muted">Для Full API требуется подтверждение состояния локальной БД и Spock: {databaseStatus(form)}.</p>}
             <label><input type="checkbox" checked={!!form.compute} disabled={busy} onChange={e => setForm({ ...form, compute: e.target.checked })} /> Вычислительные воркеры</label>
             <label><input type="checkbox" checked={!!form.enabled} disabled={busy} onChange={e => setForm({ ...form, enabled: e.target.checked })} /> Узел включён</label>
             <label><input type="checkbox" checked={!!form.draining} disabled={busy} onChange={e => setForm({ ...form, draining: e.target.checked })} /> Запретить новые Pods (cordon)</label>
-            <p className="tf-cluster-muted">Cordon не выселяет уже работающие Pods и не удаляет базу. PostgreSQL: {databaseStatus(form)}.</p>
+            <p className="tf-cluster-muted">PostgreSQL включается вместе с Full API. Cordon оставляет БД и существующие Pods на месте. PostgreSQL: {databaseStatus(form)}.</p>
             <div className="flex gap-2"><button className="tf-cluster-button is-primary" type="submit" disabled={busy}>Применить в K3s</button><button className="tf-cluster-button" type="button" disabled={busy} onClick={() => setForm(null)}>Отмена</button></div>
           </form>}
         </>}

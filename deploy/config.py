@@ -67,10 +67,8 @@ def load(path):
         require(isinstance(roles, dict) and set(roles) == {"controlPlane", "fullApi", "compute", "database"} and
                 all(type(v) is bool for v in roles.values()),
                 "Each node needs explicit controlPlane/fullApi/compute/database roles")
-        # A Full API node always owns its PostgreSQL primary. Keep this invariant
-        # here so every deployment entry point gets the same effective topology.
-        if roles["fullApi"]:
-            roles["database"] = True
+        require(roles["database"] == roles["fullApi"],
+                "PostgreSQL must be enabled exactly on configured Full API nodes")
         require(type(node.get("enabled", True)) is bool and type(node.get("draining", False)) is bool,
                 "enabled/draining must be boolean")
         replicas = node.get("computeReplicas", {})
@@ -109,7 +107,8 @@ def load(path):
         require(c.get("minecraftServerNode") in names,
                 "minecraftServerNode must name an existing node when Minecraft is enabled")
     storage = next(n for n in nodes if n["name"] == c["storageNode"])
-    require(storage["roles"]["database"], "storageNode must own a PostgreSQL primary")
+    require(storage["roles"]["fullApi"] and storage["roles"]["database"],
+            "storageNode must be a Full API node with a PostgreSQL primary")
     endpoint = urlsplit(c.get("apiEndpoint", ""))
     require(endpoint.scheme == "https" and endpoint.port == 6443 and not endpoint.username and
             not endpoint.password and endpoint.path in ("", "/") and not endpoint.query and not endpoint.fragment,
@@ -150,6 +149,7 @@ def effective(c):
     """Runtime roles disappear when disabled/draining; configured replicas remain intact."""
     result = copy.deepcopy(c)
     for node in result["nodes"]:
+        node["configuredFullApi"] = node["roles"]["fullApi"]
         active = node.get("enabled", True) and not node.get("draining", False)
         node["roles"]["fullApi"] = node["roles"]["fullApi"] and active
         node["roles"]["compute"] = node["roles"]["compute"] and active

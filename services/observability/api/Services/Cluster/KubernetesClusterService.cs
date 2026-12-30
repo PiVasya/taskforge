@@ -228,6 +228,8 @@ internal sealed class KubernetesClusterService
         var inventory = await ReadClusterNodeRolesAsync(ct);
         var node = inventory.SingleOrDefault(x => x.Id == nodeId)
             ?? throw new InvalidOperationException("The selected node is not a member of this TaskForge cluster.");
+        if (node.Database != fullApi)
+            throw new InvalidOperationException("PostgreSQL topology must be reconciled before changing this node's Full API role.");
         if (fullApi && !node.DatabaseReady)
             throw new InvalidOperationException("Full API requires a healthy local PostgreSQL primary on this node.");
 

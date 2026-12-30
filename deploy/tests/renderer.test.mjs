@@ -13,7 +13,7 @@ function config(){return {schemaVersion:2,clusterId:'11111111-2222-3333-4444-555
  sqlImages:{postgres:`postgres@sha256:${'b'.repeat(64)}`,mysql:`mysql@sha256:${'c'.repeat(64)}`},
  nodes:[{name:'node-a',vpnAddress:'10.80.0.1',roles:{fullApi:true,compute:true,database:true}},
  {name:'node-b',roles:{fullApi:true,compute:true,database:true},computeReplicas:{'cpp-runner':4}},
- {name:'node-c',roles:{fullApi:false,compute:true,database:true}}]};}
+ {name:'node-c',roles:{fullApi:true,compute:true,database:true}}]};}
 const all=f=>[...f.infra,...f.jobs,...f.apps,...f.web];
 const pod=o=>o.spec?.template?.spec;
 const onlyNode=o=>pod(o).affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchFields[0].values;
@@ -180,12 +180,11 @@ test('API readiness retains DB check with 15-second steady-state period',()=>{
   assert.equal(c.startupProbe.periodSeconds,5);
  }
 });
-test('full API nodes automatically retain a local primary and storage requires one',()=>{
+test('database role is coupled to Full API and storage requires a local primary',()=>{
  const c=config();c.nodes[1].roles.database=false;
- buildClusterManifests(c,images);
- assert.equal(c.nodes[1].roles.database,true);
- const s=config();s.nodes[2].roles.database=false;s.storageNode='node-c';
- assert.throws(()=>buildClusterManifests(s,images),/storageNode requires/);
+ assert.throws(()=>buildClusterManifests(c,images),/exactly on configured Full API nodes/);
+ const s=config();s.nodes[2].roles.fullApi=false;s.nodes[2].roles.database=false;s.storageNode='node-c';
+ assert.throws(()=>buildClusterManifests(s,images),/storageNode must be a Full API node/);
 });
 test('compute-only nodes join the same queues and headless pool; slot ownership is per physical node',()=>{
  const m=buildClusterManifests(config(),images);

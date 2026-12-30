@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import hashlib
 import ipaddress
 import json
@@ -82,11 +83,12 @@ def load_config(path):
     require(isinstance(d.get('storage'), str) and re.fullmatch(r'[1-9][0-9]*(?:Mi|Gi|Ti)', d['storage']),
             'Invalid PostgreSQL storage size')
     require(isinstance(c.get('nodes'), list), 'Missing node inventory')
-    # Full API and database placement are one local-node role by design.
+    # Full API and PostgreSQL placement are the same configured node role.
     for node in c['nodes']:
         roles = node.get('roles', {})
-        if roles.get('fullApi') is True:
-            roles['database'] = True
+        require(type(roles.get('fullApi')) is bool and type(roles.get('database')) is bool
+                and roles['database'] == roles['fullApi'],
+                f'PostgreSQL must be enabled exactly on configured Full API nodes ({node.get("name", "unknown")})')
     nodes = [n for n in c['nodes'] if n.get('roles', {}).get('database') is True]
     require(len(nodes) >= 3 and len({n['name'] for n in nodes}) == len(nodes),
             'pgEdge requires at least three distinct PostgreSQL primary nodes')
@@ -95,9 +97,9 @@ def load_config(path):
                 'Invalid PostgreSQL node name')
         require(len(d['appName']) + len(node['name']) + 4 <= 63,
                 'pgEdge appName and node name exceed the PostgreSQL Service DNS label limit')
-    require(all(n.get('roles', {}).get('database') is True for n in c['nodes']
-                if n.get('roles', {}).get('fullApi') is True),
-            'Every full-API node must own a local PostgreSQL primary')
+    require(all(n.get('roles', {}).get('database') == n.get('roles', {}).get('fullApi')
+                for n in c['nodes']),
+            'PostgreSQL must be enabled exactly on configured Full API nodes')
     require(isinstance(c.get('dbNamespace'), str) and NAME.fullmatch(c['dbNamespace']), 'Invalid database namespace')
     require(isinstance(c.get('namespace'), str) and NAME.fullmatch(c['namespace']), 'Invalid application namespace')
     require(isinstance(c.get('clusterDomain'), str) and re.fullmatch(r'[a-z0-9][a-z0-9.-]*', c['clusterDomain']), 'Invalid cluster domain')
@@ -405,6 +407,121 @@ def validate_additive_database_change(existing, desired):
     return added
 
 
+def retirement_subscription(provider, subscriber):
+    return 'sub_' + '_'.join((provider, subscriber)).replace('-', '_')
+
+
+def retire_database_node(c, previous_nodes, retired_name):
+    """Remove one synchronized primary and hibernate it while retaining its PVC."""
+    desired_nodes = {node['name'] for node in c['databaseNodes']}
+    previous_by_name = {node['name']: node for node in previous_nodes}
+    require(retired_name in previous_by_name and retired_name not in desired_nodes
+            and len(desired_nodes) >= 3 and set(previous_by_name) - {retired_name} == desired_nodes,
+            'Database retirement must remove exactly one primary and leave at least three')
+    retired = previous_by_name[retired_name]
+    cluster = cluster_name(c, retired)
+    cluster_json = kubectl(c, '-n', c['dbNamespace'], 'get', 'clusters.postgresql.cnpg.io', cluster,
+                           '--ignore-not-found', '-o', 'json')
+    cluster_obj = json.loads(cluster_json) if cluster_json else None
+    hibernated = bool(cluster_obj and any(
+        condition.get('type') == 'cnpg.io/hibernation' and condition.get('status') == 'True'
+        and condition.get('reason') == 'Hibernated'
+        for condition in cluster_obj.get('status', {}).get('conditions', [])))
+
+    if cluster_obj and not hibernated:
+        # All subscriptions in both directions are removed before the old
+        # primary is stopped. This path is idempotent after a partial retry.
+        all_nodes = list(previous_nodes)
+        for subscriber in all_nodes:
+            for provider in all_nodes:
+                if subscriber['name'] == provider['name'] or retired_name not in (subscriber['name'], provider['name']):
+                    continue
+                sub = retirement_subscription(provider['name'], subscriber['name'])
+                for service in SERVICES:
+                    database = db_name(service)
+                    present = psql(c, subscriber, database,
+                                   'SELECT count(*) FROM spock.subscription WHERE sub_name=' + sql_lit(sub) + ';')
+                    require(present in ('0', '1'),
+                            f'Invalid retiring subscription inventory for {sub} on {subscriber["name"]}/{database}')
+                    if present == '1':
+                        psql(c, subscriber, database, f'SELECT spock.sub_drop({sql_lit(sub)});')
+
+    # A prior run may already have hibernated the retired primary. In that
+    # case its own subscriptions are offline, but survivor-side subscriptions
+    # can still be removed before its PVC is detached.
+    for node in c['databaseNodes']:
+        for service in SERVICES:
+            database = db_name(service)
+            subscriptions = psql(c, node, database,
+                                 'SELECT s.sub_name FROM spock.subscription s '
+                                 'JOIN spock.node o ON o.node_id=s.sub_origin '
+                                 'JOIN spock.node t ON t.node_id=s.sub_target '
+                                 'WHERE o.node_name=' + sql_lit(retired_name) +
+                                 ' OR t.node_name=' + sql_lit(retired_name) + ';')
+            for sub in subscriptions.splitlines():
+                if sub:
+                    psql(c, node, database, f'SELECT spock.sub_drop({sql_lit(sub)});')
+            references = psql(c, node, database,
+                              'SELECT count(*) FROM spock.subscription s '
+                              'JOIN spock.node o ON o.node_id=s.sub_origin '
+                              'JOIN spock.node t ON t.node_id=s.sub_target '
+                              'WHERE o.node_name=' + sql_lit(retired_name) +
+                              ' OR t.node_name=' + sql_lit(retired_name) + ';')
+            require(references == '0',
+                    f'Spock subscriptions still reference {retired_name} on {node["name"]}/{database}')
+            present = psql(c, node, database,
+                           'SELECT count(*) FROM spock.node WHERE node_name=' + sql_lit(retired_name) + ';')
+            require(present in ('0', '1'),
+                    f'Invalid retiring node catalog on {node["name"]}/{database}')
+            if present == '1':
+                psql(c, node, database, f'SELECT spock.node_drop({sql_lit(retired_name)});')
+            count = psql(c, node, database, 'SELECT count(*) FROM spock.node;')
+            require(count == str(len(desired_nodes)),
+                    f'Spock node catalog did not settle to the desired mesh on {node["name"]}/{database}')
+
+    if cluster_obj and not hibernated:
+        kubectl(c, '-n', c['dbNamespace'], 'annotate', 'clusters.postgresql.cnpg.io', cluster,
+                'cnpg.io/hibernation=on', '--overwrite', label='Stop retired PostgreSQL and preserve its PVC')
+    if cluster_obj:
+        deadline = time.monotonic() + 600
+        while True:
+            current_json = kubectl(c, '-n', c['dbNamespace'], 'get', 'clusters.postgresql.cnpg.io', cluster,
+                                   '--ignore-not-found', '-o', 'json')
+            pods = kubectl(c, '-n', c['dbNamespace'], 'get', 'pods', '-l', f'cnpg.io/cluster={cluster}', '-o', 'name')
+            current = json.loads(current_json) if current_json else None
+            ready = bool(current and any(
+                condition.get('type') == 'cnpg.io/hibernation' and condition.get('status') == 'True'
+                and condition.get('reason') == 'Hibernated'
+                for condition in current.get('status', {}).get('conditions', [])))
+            if not current or (ready and not pods):
+                break
+            require(time.monotonic() < deadline,
+                    f'CloudNativePG did not hibernate {cluster}; the remaining pgEdge mesh is already isolated')
+            time.sleep(2)
+
+    pvc = cluster + '-1'
+    pvc_json = kubectl(c, '-n', c['dbNamespace'], 'get', 'pvc', pvc, '--ignore-not-found', '-o', 'json')
+    require(pvc_json, f'Retired PostgreSQL PVC {pvc} was not retained')
+    pvc_obj = json.loads(pvc_json)
+    require(pvc_obj.get('status', {}).get('phase') == 'Bound',
+            f'Retired PostgreSQL PVC {pvc} is not Bound after hibernation')
+    owners = pvc_obj.get('metadata', {}).get('ownerReferences', [])
+    require(all(owner.get('kind') == 'Cluster' and owner.get('name') == cluster
+                and owner.get('apiVersion', '').startswith('postgresql.cnpg.io/') for owner in owners),
+            f'Retired PostgreSQL PVC {pvc} has an unexpected owner; refusing cluster removal')
+    if owners or pvc_obj.get('metadata', {}).get('labels', {}).get('cnpg.io/pvcStatus') != 'detached':
+        labels = dict(pvc_obj.get('metadata', {}).get('labels', {}))
+        labels['cnpg.io/pvcStatus'] = 'detached'
+        kubectl(c, '-n', c['dbNamespace'], 'patch', 'pvc', pvc, '--type=merge', '-p',
+                json.dumps({'metadata': {'ownerReferences': [], 'labels': labels}}),
+                label='Detach retained PostgreSQL PVC before removing its Cluster')
+    retained = json.loads(kubectl(c, '-n', c['dbNamespace'], 'get', 'pvc', pvc, '-o', 'json'))
+    require(retained.get('status', {}).get('phase') == 'Bound'
+            and not retained.get('metadata', {}).get('ownerReferences', [])
+            and retained.get('metadata', {}).get('labels', {}).get('cnpg.io/pvcStatus') == 'detached',
+            f'Retired PostgreSQL PVC {pvc} could not be safely detached and retained')
+
+
 def install_operators(c):
     helm = shutil.which('helm')
     require(helm is not None, 'Helm is required for pgEdge installation')
@@ -453,7 +570,7 @@ def preflight_operator_ownership(c):
         require(not existing, 'Operator namespace already exists; refusing to adopt it: ' + namespace)
 
 
-def install_pgedge(c, credentials, pending_database_nodes=()):
+def install_pgedge(c, credentials, pending_database_nodes=(), retiring_database_nodes=()):
     helm = shutil.which('helm')
     require(helm is not None, 'Helm is required for pgEdge installation')
     for service in SERVICES:
@@ -467,7 +584,13 @@ def install_pgedge(c, credentials, pending_database_nodes=()):
     desired_nodes = [node['name'] for node in c['databaseNodes']]
     if current['data'].get('pgEdgeReady') == 'true':
         require(helm_release_exists(c, c['database']['release'], c['dbNamespace']), 'Recorded pgEdge release is missing')
-        additions = validate_additive_database_change(installed_nodes, desired_nodes)
+        removed = sorted(set(installed_nodes) - set(desired_nodes))
+        additions = sorted(set(desired_nodes) - set(installed_nodes))
+        if removed:
+            require(not additions and set(removed) == set(retiring_database_nodes) and len(desired_nodes) >= 3,
+                    'PostgreSQL primary removal requires a verified single-node retirement operation')
+        else:
+            additions = validate_additive_database_change(installed_nodes, desired_nodes)
         release_status = helm_release_status(c, c['database']['release'], c['dbNamespace'])
         desired_values = values(c)
         installed_values = helm_pgedge_values(c)
@@ -498,7 +621,8 @@ def install_pgedge(c, credentials, pending_database_nodes=()):
                 run([helm, '--kubeconfig', c['kubeconfig'], 'upgrade', '--install', c['database']['release'],
                      'pgedge/pgedge', '--version', c['database']['chartVersion'], '--namespace', c['dbNamespace'],
                      '--values', str(values_path), '--wait', '--timeout', '30m'], timeout=1860,
-                    label='Add one pinned pgEdge primary without removing existing primaries', env=operator_env(c))
+                    label=('Remove verified retired pgEdge primary' if removed else
+                           'Add one pinned pgEdge primary without removing existing primaries'), env=operator_env(c))
             require(set(helm_pgedge_node_names(c)) == set(desired_nodes),
                     'pgEdge Helm release did not converge to the requested additive topology')
     else:
@@ -785,34 +909,79 @@ def ensure(c, credential_file):
         'nodes': [n['name'] for n in c['databaseNodes']],
     }, sort_keys=True).encode()).hexdigest()
     pending_database_nodes = []
+    retiring_database_nodes = []
     if current:
         current_data = current.get('data', {})
         phase = current_data.get('phase')
-        require(phase in ('installing', 'adding', 'ready'), 'Unknown pgEdge state')
+        require(phase in ('installing', 'adding', 'ready', 'retiring-preflight', 'retiring'),
+                'Unknown pgEdge state')
         if current_data.get('pgEdgeReady') == 'true':
             installed_nodes = helm_pgedge_node_names(c)
             desired_nodes = [n['name'] for n in c['databaseNodes']]
-            additions = validate_additive_database_change(installed_nodes, desired_nodes)
-            if current_data.get('configHash') != config_hash:
-                require(phase == 'ready' and len(additions) == 1,
-                        'pgEdge configuration changed; only one additive PostgreSQL primary change can be resumed automatically')
-                pending_database_nodes = additions
-                current_data = dict(current_data, phase='adding', configHash=config_hash,
-                                    pendingDatabaseNodes=json.dumps(additions),
-                                    previousDatabaseNodes=json.dumps(installed_nodes),
-                                    primaryCount=str(len(desired_nodes)))
-                save_state(c, current_data, current)
-                current = state(c)
+            if phase in ('retiring-preflight', 'retiring'):
+                previous_nodes = json.loads(current_data.get('previousDatabaseNodes', '[]'))
+                retiring_database_nodes = json.loads(current_data.get('retiringDatabaseNodes', '[]'))
+                require(current_data.get('configHash') == config_hash and len(retiring_database_nodes) == 1
+                        and set(previous_nodes) - set(retiring_database_nodes) == set(desired_nodes),
+                        'In-progress pgEdge retirement does not match the desired database inventory')
+                require(set(installed_nodes) in (set(previous_nodes), set(desired_nodes)),
+                        'In-progress pgEdge retirement found an unexpected Helm node inventory')
+                if phase == 'retiring-preflight':
+                    by_name = {node['name']: node for node in c['nodes']}
+                    old_config = copy.deepcopy(c)
+                    old_config['databaseNodes'] = [by_name[name] for name in previous_nodes]
+                    verify(old_config, credentials)
+                    current_data = dict(current_data, phase='retiring')
+                    save_state(c, current_data, current)
+                    current = state(c)
+                if set(installed_nodes) == set(previous_nodes):
+                    previous_by_name = {node['name']: node for node in c['nodes']}
+                    retire_database_node(c, [previous_by_name[name] for name in previous_nodes],
+                                         retiring_database_nodes[0])
             else:
-                pending_database_nodes = json.loads(current_data.get('pendingDatabaseNodes', '[]'))
-                require(isinstance(pending_database_nodes, list) and
-                        all(isinstance(name, str) and name in desired_nodes for name in pending_database_nodes),
-                        'Invalid in-progress PostgreSQL primary inventory')
-                require(phase != 'ready' or not additions,
-                        'The pinned pgEdge topology differs from ready state')
-                if phase == 'adding':
-                    require(set(installed_nodes).issubset(set(desired_nodes)) and pending_database_nodes,
-                            'In-progress pgEdge addition lost its primary inventory')
+                additions = sorted(set(desired_nodes) - set(installed_nodes))
+                removals = sorted(set(installed_nodes) - set(desired_nodes))
+                if current_data.get('configHash') != config_hash and removals:
+                    require(phase == 'ready' and len(removals) == 1 and not additions and len(desired_nodes) >= 3,
+                            'pgEdge can retire exactly one primary per reviewed change and must retain at least three')
+                    retiring_database_nodes = removals
+                    current_data = dict(current_data, phase='retiring-preflight', configHash=config_hash,
+                                        previousDatabaseNodes=json.dumps(installed_nodes),
+                                        retiringDatabaseNodes=json.dumps(removals),
+                                        primaryCount=str(len(desired_nodes)))
+                    save_state(c, current_data, current)
+                    current = state(c)
+                    previous_by_name = {node['name']: node for node in c['nodes']}
+                    old_config = copy.deepcopy(c)
+                    old_config['databaseNodes'] = [previous_by_name[name] for name in installed_nodes]
+                    verify(old_config, credentials)
+                    current_data = dict(current['data'], phase='retiring')
+                    save_state(c, current_data, current)
+                    current = state(c)
+                    retire_database_node(c, [previous_by_name[name] for name in installed_nodes], removals[0])
+                elif current_data.get('configHash') != config_hash:
+                    require(phase == 'ready' and len(additions) == 1 and not removals,
+                            'pgEdge configuration changed; one additive or one verified retirement change is supported')
+                    pending_database_nodes = additions
+                    current_data = dict(current_data, phase='adding', configHash=config_hash,
+                                        pendingDatabaseNodes=json.dumps(additions),
+                                        previousDatabaseNodes=json.dumps(installed_nodes),
+                                        primaryCount=str(len(desired_nodes)))
+                    save_state(c, current_data, current)
+                    current = state(c)
+                else:
+                    pending_database_nodes = json.loads(current_data.get('pendingDatabaseNodes', '[]'))
+                    require(isinstance(pending_database_nodes, list) and
+                            all(isinstance(name, str) and name in desired_nodes for name in pending_database_nodes),
+                            'Invalid in-progress PostgreSQL primary inventory')
+                    require(set(installed_nodes).issubset(set(desired_nodes)),
+                            'The pinned pgEdge topology differs from the desired database inventory')
+                    if phase == 'ready':
+                        require(not additions and not removals and set(installed_nodes) == set(desired_nodes),
+                                'The pinned pgEdge topology differs from ready state')
+                    if phase == 'adding':
+                        require(pending_database_nodes,
+                                'In-progress pgEdge addition lost its primary inventory')
         else:
             require(current_data.get('configHash') == config_hash,
                     'pgEdge configuration changed before primary installation; refusing implicit replacement')
@@ -838,16 +1007,20 @@ def ensure(c, credential_file):
         current = state(c)
     if current and current.get('data', {}).get('phase') == 'adding':
         pending_database_nodes = json.loads(current['data'].get('pendingDatabaseNodes', '[]'))
-    current = install_pgedge(c, credentials, pending_database_nodes)
+    if current and current.get('data', {}).get('phase') == 'retiring':
+        retiring_database_nodes = json.loads(current['data'].get('retiringDatabaseNodes', '[]'))
+    current = install_pgedge(c, credentials, pending_database_nodes, retiring_database_nodes)
     ensure_replication_settings_config(c)
     create_service_databases(c, pending_database_nodes)
     verify(c, credentials)
-    repair_database_telemetry_mesh(c)
+    repair_database_telemetry_mesh(c, retiring_database_nodes)
     publish_connections(c, credentials)
     ready_state = dict(current['data'], phase='ready', configHash=config_hash,
                        chartVersion=c['database']['chartVersion'], primaryCount=str(len(c['databaseNodes'])),
                        pendingDatabaseNodes='[]',
                        databaseNodes=json.dumps([n['name'] for n in c['databaseNodes']]))
+    ready_state.pop('previousDatabaseNodes', None)
+    ready_state.pop('retiringDatabaseNodes', None)
     save_state(c, ready_state, current)
 
 
@@ -1023,7 +1196,7 @@ def verify(c, credentials=None):
           f'{len(c["databaseNodes"]) - 1} active peer subscriptions and matching schema/history.')
 
 
-def repair_database_telemetry_mesh(c):
+def repair_database_telemetry_mesh(c, retired_nodes=()):
     database = db_name('observability')
     relation = 'public."ClusterDatabaseObservations"'
     expected = {node['name'] for node in c['databaseNodes']}
@@ -1038,6 +1211,13 @@ def repair_database_telemetry_mesh(c):
         return
     require(all(existence.values()),
             'Cluster database telemetry relation exists on only part of the pgEdge mesh')
+
+    retired = sorted(set(retired_nodes))
+    if retired:
+        retired_sql = ', '.join(sql_lit(name) for name in retired)
+        for node in c['databaseNodes']:
+            psql(c, node, database,
+                 f'DELETE FROM {relation} WHERE "NodeId" IN ({retired_sql});')
 
     rows_by_node = {}
     for node in c['databaseNodes']:

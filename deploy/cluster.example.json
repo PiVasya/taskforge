@@ -59,7 +59,7 @@
       "sshHost": "pivasya@10.80.0.4",
       "roles": {
         "controlPlane": true,
-        "fullApi": false,
+        "fullApi": true,
         "compute": true,
         "database": true
       },
@@ -75,9 +75,9 @@
       "sshHost": "pivasya@10.80.0.6",
       "roles": {
         "controlPlane": true,
-        "fullApi": true,
+        "fullApi": false,
         "compute": true,
-        "database": true
+        "database": false
       },
       "computeReplicas": {
         "cpp-runner": 1,

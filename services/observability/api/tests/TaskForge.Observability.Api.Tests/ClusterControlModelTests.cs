@@ -78,10 +78,10 @@ public sealed class ClusterControlModelTests
         var a = new ClusterNodeConfig("a", true, true, true, true, false, 1, "192.0.2.1", ClusterControlModel.HashToken(token), 1);
         Assert.True(ClusterControlModel.Authenticated(a, token));
         Assert.False(ClusterControlModel.Authenticated(a, ClusterControlModel.NewToken()));
-        var config = new ClusterNodeUpdate(1, true, true, false, true, false, 2, "192.0.2.1");
+        var config = new ClusterNodeUpdate(1, true, true, true, true, false, 2, "192.0.2.1");
         Assert.False(ClusterControlModel.ValidNode("b", config, [a]));
         Assert.False(ClusterControlModel.ValidNode("b", config with { OriginIp = "10.0.0.1" }, [a]));
         Assert.True(ClusterControlModel.ValidNode("b", config with { OriginIp = "192.0.2.2" }, [a]));
-        Assert.True(ClusterControlModel.ValidNode("b", config with { FullApi = false, OriginIp = null }, [a]));
+        Assert.True(ClusterControlModel.ValidNode("b", config with { FullApi = false, Database = false, OriginIp = null }, [a]));
     }
 }

@@ -35,7 +35,7 @@ internal static partial class ObservabilityApiEndpoints
         foreach (var physical in actual.Values.OrderBy(x => x.Id, StringComparer.Ordinal))
         {
             if (nodes.Any(node => node.Id == physical.Id)) continue;
-            nodes.Add(new(physical.Id, physical.FullApi, physical.Compute, physical.Database, true, false,
+            nodes.Add(new(physical.Id, physical.FullApi, physical.Compute, physical.FullApi, true, false,
                 priority++, physical.OriginIp, "", state?.Revision ?? 0,
                 new Dictionary<string, int>(), new Dictionary<string, string>()));
         }
@@ -64,7 +64,7 @@ internal static partial class ObservabilityApiEndpoints
                 var databaseReady = actual.TryGetValue(x.Id, out var physical) && physical.DatabaseReady && databaseHealth == "Healthy";
                 return new
                 {
-                    x.Id, x.FullApi, x.Compute, x.Database, x.Enabled, x.Draining, x.Priority, x.OriginIp,
+                    x.Id, x.FullApi, x.Compute, database = x.FullApi, x.Enabled, x.Draining, x.Priority, x.OriginIp,
                     x.Generation, computeReplicas = x.ComputeReplicas ?? new(), databaseReady,
                     databasePodReady = actual.TryGetValue(x.Id, out var databaseNode) && databaseNode.DatabaseReady,
                     appliedRoles = actual.TryGetValue(x.Id, out var actualNode) ? new
@@ -112,7 +112,7 @@ internal static partial class ObservabilityApiEndpoints
         var inventory = await kubernetes.ReadClusterNodeRolesAsync(ct);
         if (inventory.Length == 0) throw new InvalidOperationException("В Kubernetes не найдены ноды этого кластера.");
         var rows = inventory.Select((node, index) => new ClusterNodeConfig(node.Id, node.FullApi, node.Compute,
-            node.Database, true, false, 100 + index, node.OriginIp, "", state?.Revision ?? 0,
+            node.FullApi, true, false, 100 + index, node.OriginIp, "", state?.Revision ?? 0,
             new Dictionary<string, int>(), new Dictionary<string, string>())).ToArray();
         if (state is null)
         {
@@ -159,7 +159,7 @@ internal static partial class ObservabilityApiEndpoints
         var applyComputeConfiguration = request.ComputeReplicas is not null;
         request = request with
         {
-            Database = physical.Database || request.FullApi,
+            Database = request.FullApi,
             OriginIp = request.OriginIp ?? oldConfig?.OriginIp,
             ComputeReplicas = request.ComputeReplicas ?? oldConfig?.ComputeReplicas
         };
@@ -181,7 +181,7 @@ internal static partial class ObservabilityApiEndpoints
             }
             if (old?.Compute == true && old.Enabled && !old.Draining && (!request.Compute || !request.Enabled || request.Draining)
                 && !nodes.Any(x => x.Id != nodeId && x.Compute && x.Enabled && !x.Draining)) return "LAST_COMPUTE_NODE_FENCE";
-            if (old?.Database == true && !request.Database) return "DATABASE_REQUIRES_TOPOLOGY_OPERATION";
+            if (physical.Database && !request.Database) return "DATABASE_REQUIRES_TOPOLOGY_OPERATION";
             var digest = old?.AgentTokenHash ?? "";
             if (old is not null) nodes.Remove(old);
             nodes.Add(new(nodeId, request.FullApi, request.Compute, request.Database, request.Enabled, request.Draining,

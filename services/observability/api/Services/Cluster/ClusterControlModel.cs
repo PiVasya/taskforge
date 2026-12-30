@@ -84,6 +84,7 @@ internal static partial class ClusterControlModel
         values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && RestartRegex().IsMatch(x.Value));
     internal static bool ValidNode(string id, ClusterNodeUpdate request, IReadOnlyList<ClusterNodeConfig> nodes)
         => ValidId(id) && request.ExpectedRevision >= 0 && request.Priority >= 0
+            && request.Database == request.FullApi
             && (request.FullApi || request.Compute || request.Database || !request.Enabled || request.Draining)
             && ValidComputeReplicas(request.ComputeReplicas)
             && (string.IsNullOrEmpty(request.OriginIp) || ValidOrigin(request.OriginIp))

@@ -59,7 +59,8 @@ export function validateClusterOptions(c,images){
   assert(dns(n.name)&&!names.has(n.name),'Node names must be distinct DNS labels');names.add(n.name);
   if(c.gatewayVpnPort!==undefined)assert(isIP(n.vpnAddress)===4 && /^(?:10\.|172\.(?:1[6-9]|2[0-9]|3[01])\.|192\.168\.)/.test(n.vpnAddress),'VPN access needs a private IPv4 address on every node');
   assert(n.roles && ['fullApi','compute','database'].every(k=>typeof n.roles[k]==='boolean'),'Each node needs explicit boolean roles');
-  if(n.roles.fullApi)n.roles.database=true;
+  const configuredFullApi=n.configuredFullApi??n.roles.fullApi;
+  assert(n.roles.database===configuredFullApi,'PostgreSQL must be enabled exactly on configured Full API nodes');
   if(n.computeReplicas!==undefined){
    assert(n.computeReplicas && !Array.isArray(n.computeReplicas),'computeReplicas must be an object');
    for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=0&&count<=2147483647,'Invalid per-node compute replicas');
@@ -72,7 +73,7 @@ export function validateClusterOptions(c,images){
   'fileStoreNodes must be a unique list of configured nodes');
  assert(fileStoreNodes.includes(c.storageNode)&&c.nodes.filter(n=>n.roles.fullApi).every(n=>fileStoreNodes.includes(n.name)),
   'fileStoreNodes must include storageNode and every full-API node');
- assert(c.nodes.find(n=>n.name===c.storageNode).roles.database,'storageNode requires a local PostgreSQL primary for rating-worker');
+ assert(c.nodes.find(n=>n.name===c.storageNode).roles.database,'storageNode must be a Full API node with a local PostgreSQL primary for rating-worker');
  const fullApiNodes=c.nodes.filter(n=>n.roles.fullApi);
  const supportBotPrimary=c.supportBotPrimaryNode??(fullApiNodes.find(n=>n.name==='taskforge-176')?.name??fullApiNodes[0]?.name);
  assert(fullApiNodes.some(n=>n.name===supportBotPrimary),'supportBotPrimaryNode must be a configured full-API node');
@@ -82,6 +83,8 @@ export function validateClusterOptions(c,images){
   const databaseNodeCount=c.nodes.filter(n=>n.roles.database).length;
   assert(databaseNodeCount>=3,'pgEdge requires at least three PostgreSQL primary nodes');
   assert(fullApiNodes.every(n=>n.roles.database),'Every Full API node must own a local PostgreSQL primary');
+  assert(c.nodes.filter(n=>n.roles.database).every(n=>n.roles.fullApi||n.configuredFullApi===true),
+   'A compute-only or storage-only node cannot own a PostgreSQL primary');
   assert(dns(c.database.appName)&&c.database.appName.length<=26,'database.appName must be a DNS name up to 26 characters');
   assert(c.nodes.filter(n=>n.roles.database).every(n=>c.database.appName.length+n.name.length+4<=63),
    'pgEdge appName and node name exceed the PostgreSQL Service DNS label limit');
