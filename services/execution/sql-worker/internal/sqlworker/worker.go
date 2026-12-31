@@ -38,6 +38,7 @@ type Worker struct {
 	jobs             sync.WaitGroup
 	background       sync.WaitGroup
 	brokerReady      atomic.Bool
+	suspended        atomic.Bool
 	stopping         atomic.Bool
 }
 
@@ -157,7 +158,7 @@ func (w *Worker) maintain(ctx context.Context) {
 func (w *Worker) execute(ctx context.Context, job Job) bool {
 	slog.Info("sql_job_started", "job", job.ID, "worker", w.Config.WorkerID, "kind", job.Kind, "engine", job.Payload.Profile.Engine, "target", job.Payload.Profile.Fingerprint)
 	defer w.jobs.Done()
-	defer func() { <-w.slots }()
+	defer w.releaseSlot()
 	leaseCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	started := time.Now()
@@ -340,8 +341,33 @@ func (w *Worker) Run(parent context.Context) (err error) {
 	}
 }
 
+func (w *Worker) maySubscribe(ctx context.Context) bool {
+	client, ok := w.Client.(*InternalClient)
+	if !ok {
+		return false
+	}
+	return client.request(ctx, "execution", http.MethodPost, "/api/internal/execution/worker-access",
+		map[string]string{"workload": "sql-worker", "workerId": w.Config.WorkerID}, nil, 5*time.Second) == nil
+}
+
+func (w *Worker) releaseSlot() {
+	<-w.slots
+	if w.suspended.Load() && len(w.slots) == 0 {
+		w.signal()
+	}
+}
+
 func (w *Worker) consume(ctx context.Context) {
 	for ctx.Err() == nil {
+		if w.suspended.Load() {
+			if !sleep(ctx, 5*time.Second) {
+				return
+			}
+			if !w.maySubscribe(ctx) {
+				continue
+			}
+			w.suspended.Store(false)
+		}
 		targets := w.Registry.Targets()
 		if len(targets) == 0 {
 			select {
@@ -391,7 +417,7 @@ func (w *Worker) consume(ctx context.Context) {
 			case <-failed:
 				active = false
 			case <-w.wake:
-				if !slices.Equal(targets, w.Registry.Targets()) {
+				if (w.suspended.Load() && len(w.slots) == 0) || !slices.Equal(targets, w.Registry.Targets()) {
 					changed = true
 					active = false
 				}
@@ -415,9 +441,21 @@ func (w *Worker) delivery(ctx context.Context, target string, message compute.Me
 		return false
 	case w.slots <- struct{}{}:
 	}
+	if w.suspended.Load() {
+		w.releaseSlot()
+		return false
+	}
 	job, e := w.Client.Claim(ctx, w.Config.WorkerID, message.JobID, message.Generation, target)
 	if e != nil || job == nil {
-		<-w.slots
+		var failure *HTTPFailure
+		// SQL readiness requires live subscriptions. During startup only, keep
+		// them open if the node is eligible but the readiness probe is pending.
+		if errors.As(e, &failure) && (failure.Status == http.StatusServiceUnavailable ||
+			(failure.Status == http.StatusConflict && !w.maySubscribe(ctx))) {
+			w.suspended.Store(true)
+			slog.Warn("sql_worker_suspended", "worker", w.Config.WorkerID, "status", failure.Status)
+		}
+		w.releaseSlot()
 		return e == nil
 	}
 	w.jobs.Add(1)

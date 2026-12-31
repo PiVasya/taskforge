@@ -15,6 +15,28 @@ public sealed class SubmissionCompletionSignalTests
         { ["Cluster:Namespace"] = ns }).Build(), NullLogger<SubmissionCompletionSignal>.Instance);
 
     [Fact]
+    public async Task RemoteCommitAheadOfLocalRowTriggersBoundedRereadsOnlyForTheNotifiedSubmission()
+    {
+        using var services = new ServiceCollection().BuildServiceProvider();
+        using var signal = Signal(services);
+        var id = Guid.NewGuid();
+        using var reader = signal.Observe(id);
+        using var unrelated = signal.Observe(Guid.NewGuid());
+        var normal = TimeSpan.FromSeconds(5);
+        Assert.Equal(normal, reader.NextWait(normal));
+        signal.Publish(id);
+        Assert.True(await reader.WaitAsync(normal, CancellationToken.None));
+        Assert.Equal(TimeSpan.FromMilliseconds(10), reader.NextWait(TimeSpan.FromMilliseconds(10)));
+        Assert.Equal(normal, unrelated.NextWait(normal));
+        foreach (var delay in new[] { 50, 150, 400, 1000 })
+        {
+            Assert.Equal(TimeSpan.FromMilliseconds(delay), reader.NextWait(normal));
+            Assert.False(await reader.WaitAsync(TimeSpan.FromMilliseconds(1), CancellationToken.None));
+        }
+        Assert.Equal(normal, reader.NextWait(normal));
+    }
+
+    [Fact]
     public async Task CommitBetweenReadAndWaitIsRetainedAndDuplicateNotificationsAreCoalesced()
     {
         using var services = new ServiceCollection().BuildServiceProvider();

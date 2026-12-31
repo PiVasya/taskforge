@@ -40,3 +40,29 @@ test('invalid timestamps remain unknown', () => {
   for (const input of [null, undefined, '', 'not a date']) assert.equal(model.dateTime(input), model.DASH);
   assert.notEqual(model.dateTime('2026-12-08T09:00:00Z'), model.DASH);
 });
+
+test('compute status requires controller confirmation and matching live pods on the selected node', () => {
+  const node = { id: 'a', enabled: true, compute: true, appliedRoles: { ready: true, schedulable: true, compute: true } };
+  const dep = { namespace: 'tf', kind: 'Deployment', name: 'execution-worker--a', computeBase: 'execution-worker', nodeId: 'a', ready: 1, desired: 1, current: true };
+  const pod = { namespace: 'tf', nodeName: 'a', workloadName: dep.name, phase: 'Running', ready: true };
+  const snapshot = { appNamespace: 'tf', workloads: [dep, { ...dep, namespace: 'other' }], pods: [pod, { ...pod, nodeName: 'b' }] };
+  const status = () => model.nodeComputeStatus(node, snapshot)[0];
+  assert.equal(model.nodeComputeStatus(node, snapshot).length, 1);
+  assert.equal(status().settled, true);
+  assert.equal(status().ready, 1);
+  dep.current = false;
+  assert.equal(status().settled, false);
+  dep.current = true;
+  pod.deletionTimestamp = '2026-12-31T02:00:00Z';
+  assert.equal(status().ready, 0);
+  node.computeReplicas = { 'execution-worker': 0 };
+  dep.ready = dep.desired = 0;
+  assert.equal(status().status, 'Останавливается');
+  node.appliedRoles.ready = false;
+  snapshot.pods = [];
+  assert.equal(status().status, 'Остановка не подтверждена');
+  assert.equal(status().settled, false);
+  node.appliedRoles.ready = true;
+  assert.equal(status().status, 'Отключено');
+  assert.equal(status().settled, true);
+});

@@ -55,10 +55,17 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
             RequestedConnectionTimeout = TimeSpan.FromSeconds(5)
         };
         var hosts = (configuration["RabbitMq:Hosts"] ?? factory.HostName).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var suspended = false;
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
+                if (suspended && !await MayResubscribeAsync(stoppingToken))
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                    continue;
+                }
+                suspended = false;
                 await using var connection = await factory.CreateConnectionAsync(hosts, cancellationToken: stoppingToken);
                 await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
                 using var session = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -97,6 +104,14 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
                         // Duplicate/stale messages are safe to acknowledge; the DB owns expiry recovery.
                         await channel.BasicAckAsync(delivery.DeliveryTag, false, token);
                     }
+                    catch (WorkerNotAdmittedException)
+                    {
+                        // Closing this channel returns the unacknowledged message to a
+                        // different consumer. Never ACK a refusal as a duplicate job.
+                        suspended = true;
+                        logger.LogWarning("Compute worker {Worker} suspended until admitted by the cluster", _workerInstance);
+                        ended.TrySetResult();
+                    }
                     catch (OperationCanceledException) when (token.IsCancellationRequested) { }
                     catch (Exception ex)
                     {
@@ -116,6 +131,20 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         }
     }
 
+    private sealed class WorkerNotAdmittedException : Exception { }
+
+    private async Task<bool> MayResubscribeAsync(CancellationToken ct)
+    {
+        using var client = httpClientFactory.CreateClient();
+        client.Timeout = TimeSpan.FromSeconds(5);
+        using var request = new HttpRequestMessage(HttpMethod.Post,
+            $"{ServiceUrl("ExecutionApi", "http://execution-api:8080")}/api/internal/execution/worker-access")
+        { Content = JsonContent.Create(new { workload = "execution-worker", workerId = _workerInstance }) };
+        AddInternalKey(request);
+        using var response = await client.SendAsync(request, ct);
+        return response.StatusCode == System.Net.HttpStatusCode.NoContent;
+    }
+
     private async Task<ExecutionJobDto?> ClaimJobAsync(DispatchMessage message, CancellationToken ct)
     {
         var client = httpClientFactory.CreateClient();
@@ -127,6 +156,8 @@ public sealed partial class Worker(ILogger<Worker> logger, IHttpClientFactory ht
         AddInternalKey(request);
         AddWorkerHeaders(request);
         using var response = await client.SendAsync(request, ct);
+        if (response.StatusCode is System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.ServiceUnavailable)
+            throw new WorkerNotAdmittedException();
         response.EnsureSuccessStatusCode();
         var payload = await response.Content.ReadFromJsonAsync<ClaimResponse>(JsonOptions, ct);
         if (payload?.Job is not { } job) return null;

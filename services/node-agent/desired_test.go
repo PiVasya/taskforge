@@ -198,3 +198,14 @@ func TestRemovedComputeRoleScalesExistingWorkerAndIgnoresMissingInventory(t *tes
 		t.Fatalf("generation=%d patches=%d error=%v", generation, patches, err)
 	}
 }
+
+func TestDesiredAcceptsDisabledWorkload(t *testing.T) {
+	view := controlView{Generation: 1, ComputeReplicas: map[string]int{"image-analyzer": 0}}
+	if err := validateDesired(view); err != nil {
+		t.Fatalf("disabled workload rejected: %v", err)
+	}
+	view.ComputeReplicas["image-analyzer"] = -1
+	if err := validateDesired(view); err == nil {
+		t.Fatal("negative replicas accepted")
+	}
+}

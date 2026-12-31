@@ -33,6 +33,8 @@ builder.Services.AddHealthChecks();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddHttpClient();
+builder.Services.AddHttpClient("worker-admission").ConfigurePrimaryHttpMessageHandler(
+    () => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
 builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Compute.ComputeDispatchSignal>();
 builder.Services.AddHostedService<TaskForge.Execution.Api.Services.Compute.ComputePublisher>();
 builder.Services.AddSingleton<TaskForge.Execution.Api.Services.Results.ExecutionDeliveryLease>();

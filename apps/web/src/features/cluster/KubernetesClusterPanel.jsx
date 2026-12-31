@@ -158,7 +158,7 @@ export default function KubernetesClusterPanel({ section = 'overview', data, loa
           </div>
         </section>
         {selectedNode && <div ref={detailsRef}><KubernetesNodeDetails node={selectedNode} topologyNode={selectedAgentNode} pods={pods} canViewLogs={canUpdate} onClose={() => setSelectedNodeId(null)} /></div>}
-        <ClusterTopologyPanel auto={auto} snapshot={data} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} />
+        <ClusterTopologyPanel auto={auto} snapshot={data} onRefresh={onRefresh} selectedNodeId={selectedNode?.id} onSelectedNodeReport={setSelectedAgentNode} />
       </div>}
       {section === 'database' && <div className="tf-cluster-main-content"><DatabaseSection auto={auto} /></div>}
       {section === 'etcd' && <div className="tf-cluster-main-content"><EtcdPanel nodes={nodes} auto={auto} canManage={canUpdate} /></div>}

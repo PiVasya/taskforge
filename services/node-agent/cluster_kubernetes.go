@@ -237,7 +237,7 @@ func (a *agent) controlNode(ctx context.Context, r action) error {
 	if r.Operation != "scale" && r.Operation != "restart" {
 		return kubeError{status: 400}
 	}
-	if r.Operation == "scale" && (r.Replicas == nil || *r.Replicas < 1 || *r.Replicas > 16) || r.Operation == "restart" && r.Replicas != nil {
+	if r.Operation == "scale" && (r.Replicas == nil || *r.Replicas < 0 || *r.Replicas > 2147483647) || r.Operation == "restart" && r.Replicas != nil {
 		return kubeError{status: 400}
 	}
 	if _, err := a.localNode(ctx); err != nil {

@@ -45,6 +45,7 @@ test('host metrics run on every member with read-only mounts and observability-o
 });
 test('draining removes effective workloads without rejecting preserved computeReplicas',()=>{
  const c=config();
+ c.nodes[1].configuredFullApi=true;
  c.nodes[1].roles.fullApi=false;c.nodes[1].roles.compute=false;
  const m=buildClusterManifests(c,images);
  const disabled=m.apps.find(o=>o.metadata.name==='cpp-runner--node-b');
@@ -55,6 +56,20 @@ test('draining removes effective workloads without rejecting preserved computeRe
  assert.ok(preparedEnergyRedis);
  assert.deepEqual(onlyNode(preparedEnergyRedis),['node-b']);
  assert.equal(pod(preparedEnergyRedis).nodeSelector['taskforge.io/full-api'],'true');
+});
+
+test('zero replicas survive rendering on an active compute node without stopping other workers',()=>{
+ const c=config();
+ c.nodes[1].computeReplicas['execution-worker']=0;
+ c.nodes[1].computeReplicas['image-analyzer']=0;
+ const {apps}=buildClusterManifests(c,images);
+ const replicas=name=>apps.find(o=>o.kind==='Deployment'&&o.metadata.name===name).spec.replicas;
+ assert.equal(replicas('execution-worker--node-b'),0);
+ assert.equal(replicas('image-analyzer--node-b'),0);
+ assert.equal(replicas('cpp-runner--node-b'),4);
+ assert.equal(replicas('execution-worker--node-a'),1);
+ c.nodes[1].computeReplicas['execution-worker']=-1;
+ assert.throws(()=>buildClusterManifests(c,images),/Invalid per-node compute replicas/);
 });
 
 test('pgEdge release enables the local primary read policy',()=>{
@@ -286,7 +301,8 @@ test('optional ingress accepts traffic only through a local full-api gateway; de
  const s=m.web.find(o=>o.kind==='Service'&&o.metadata.name==='local-gateway');
  assert.equal(s.spec.externalTrafficPolicy,'Local');assert.equal(s.spec.ports[0].nodePort,30080);
  const policy=m.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='gateway-http-ingress');
- assert.deepEqual(policy.spec.ingress[0].from,[{ipBlock:{cidr:'10.80.0.1/32'}},{ipBlock:{cidr:'10.80.0.2/32'}},{ipBlock:{cidr:'172.27.0.0/16'}}]);
+ const allowedHosts=c.nodes.filter(n=>n.roles.fullApi).map(n=>n.vpnAddress+'/32');
+ assert.deepEqual(policy.spec.ingress[0].from,[...allowedHosts,...c.gatewayProxyCidrs].map(cidr=>({ipBlock:{cidr}})));
  const configMap=m.web.find(o=>o.kind==='ConfigMap'&&o.metadata.name==='local-gateway-config');
  assert.ok(configMap.data['site.conf'].includes('set_real_ip_from 172.27.0.0/16;'));
  assert.ok(configMap.data['site.conf'].includes('default "stage.taskforge.example";'));
@@ -388,7 +404,7 @@ test('VPN edge has an exact host binding and fixed origin for each full API node
  const original=buildClusterManifests(c,images);
  c.gatewayVpnPort=38180;
  const m=buildClusterManifests(c,images), edges=m.web.filter(o=>o.kind==='DaemonSet'&&o.metadata.name.startsWith('local-gateway--'));
- assert.equal(edges.length,2);
+ assert.equal(edges.length,c.nodes.filter(n=>n.roles.fullApi).length);
  assert.deepEqual(m.apps,original.apps);
  assert.deepEqual(m.jobs,original.jobs);
  for(const n of c.nodes.filter(n=>n.roles.fullApi)){

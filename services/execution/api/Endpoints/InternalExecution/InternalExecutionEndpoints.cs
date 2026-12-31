@@ -76,10 +76,16 @@ internal static partial class ExecutionApiEndpoints
             return Microsoft.AspNetCore.Http.Results.Ok(new { id = job.Id, status = job.Status });
         });
 
-        app.MapPost("/api/internal/execution/jobs/{jobId:guid}/claim", async (Guid jobId, ComputeClaim request, ExecutionDbContext db, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
+        app.MapPost("/api/internal/execution/worker-access", async (WorkerSubscription request, HttpContext http, CancellationToken ct) =>
+            await WorkerAdmission.RefusalAsync(http, request.Workload, request.WorkerId, ct, subscribe: true)
+                ?? Microsoft.AspNetCore.Http.Results.NoContent());
+
+        app.MapPost("/api/internal/execution/jobs/{jobId:guid}/claim", async (Guid jobId, ComputeClaim request, HttpContext http, ExecutionDbContext db, IConfiguration cfg, ILoggerFactory logs, CancellationToken ct) =>
         {
             if (!CodeExecutionLease.ValidWorker(request.WorkerId))
                 return Microsoft.AspNetCore.Http.Results.BadRequest(new { code = "EXECUTION_WORKER_REQUIRED" });
+            if (await WorkerAdmission.RefusalAsync(http, "execution-worker", request.WorkerId!, ct) is { } refusal)
+                return refusal;
             var logger = logs.CreateLogger("TaskForge.CodeQueue");
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var job = await db.ExecutionJobs.FromSqlInterpolated($"SELECT * FROM \"ExecutionJobs\" WHERE \"Id\"={jobId} FOR UPDATE").SingleOrDefaultAsync(ct);

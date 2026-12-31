@@ -122,12 +122,34 @@ internal sealed class SubmissionCompletionSignal(
         internal Guid Id => id;
         internal void Wake() => pending.Writer.TryWrite(true);
 
+        // The publishing node committed, but another pgEdge primary can still
+        // read Pending. Only readers that received the event and then observed
+        // a stale row get a short, bounded retry sequence.
+        private static readonly int[] ReplicaRetryMs = [50, 150, 400, 1000];
+        private int replicaRetry = -1;
+
+        internal TimeSpan NextWait(TimeSpan maximum)
+        {
+            if (replicaRetry < 0 || replicaRetry >= ReplicaRetryMs.Length) return maximum;
+            var retry = TimeSpan.FromMilliseconds(ReplicaRetryMs[replicaRetry]);
+            return retry < maximum ? retry : maximum;
+        }
+
         internal async Task<bool> WaitAsync(TimeSpan recoveryInterval, CancellationToken ct)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(recoveryInterval);
-            try { return await pending.Reader.ReadAsync(timeout.Token); }
-            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
+            timeout.CancelAfter(NextWait(recoveryInterval));
+            try
+            {
+                await pending.Reader.ReadAsync(timeout.Token);
+                if (replicaRetry < 0) replicaRetry = 0;
+                return true;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                if (replicaRetry >= 0 && replicaRetry < ReplicaRetryMs.Length) replicaRetry++;
+                return false;
+            }
         }
 
         public void Dispose()

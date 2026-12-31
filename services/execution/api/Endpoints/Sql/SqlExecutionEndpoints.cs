@@ -60,10 +60,12 @@ internal static partial class ExecutionApiEndpoints
             var result = await db.ExecutionResults.AsNoTracking().FirstOrDefaultAsync(x => x.JobId == jobId, ct);
             return Microsoft.AspNetCore.Http.Results.Ok(SqlQueueService.View(job, result));
         });
-        group.MapPost("/{jobId:guid}/claim", async (Guid jobId, SqlClaim request, ExecutionDbContext db, CancellationToken ct) =>
+        group.MapPost("/{jobId:guid}/claim", async (Guid jobId, SqlClaim request, HttpContext http, ExecutionDbContext db, CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(request.WorkerId) || request.WorkerId.Length > 160 || !SqlWire.IsHash(request.Target))
                 throw new ArgumentException("SQL claims require an identified consumer and exact target.");
+            if (await WorkerAdmission.RefusalAsync(http, "sql-worker", request.WorkerId, ct) is { } refusal)
+                return refusal;
             await using var tx = await db.Database.BeginTransactionAsync(ct);
             var job = await db.ExecutionJobs.FromSqlInterpolated($"SELECT * FROM \"ExecutionJobs\" WHERE \"Id\"={jobId} FOR UPDATE").SingleOrDefaultAsync(ct);
             if (job is null || !SqlWire.IsSqlKind(job.Kind) || job.Target != request.Target || !ComputeDispatch.CanClaim(job, request.Generation, 3))

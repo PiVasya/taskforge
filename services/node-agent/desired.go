@@ -24,6 +24,8 @@ func effectiveCompute(view controlView) bool {
 
 func defaultComputeReplicas(base string) int {
 	switch base {
+	case "image-analyzer":
+		return 0
 	case "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner":
 		return 2
 	default:
@@ -48,7 +50,7 @@ func validateDesired(view controlView) error {
 		return errors.New("invalid desired-state generation or map size")
 	}
 	for base, replicas := range view.ComputeReplicas {
-		if !computeNames[base] || replicas < 1 || replicas > 16 {
+		if !computeNames[base] || replicas < 0 || replicas > 2147483647 {
 			return fmt.Errorf("invalid desired replicas for %s", base)
 		}
 	}

@@ -79,13 +79,12 @@ internal static partial class ClusterControlModel
             && !(b[0] == 100 && b[1] is >= 64 and <= 127);
     }
     internal static bool ValidComputeReplicas(Dictionary<string, int>? values) => values is null ||
-        values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && x.Value >= 1);
+        values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && x.Value >= 0);
     internal static bool ValidComputeRestarts(Dictionary<string, string>? values) => values is null ||
         values.Count <= ComputeNames.Count && values.All(x => ComputeNames.Contains(x.Key) && RestartRegex().IsMatch(x.Value));
     internal static bool ValidNode(string id, ClusterNodeUpdate request, IReadOnlyList<ClusterNodeConfig> nodes)
         => ValidId(id) && request.ExpectedRevision >= 0 && request.Priority >= 0
             && request.Database == request.FullApi
-            && (request.FullApi || request.Compute || request.Database || !request.Enabled || request.Draining)
             && ValidComputeReplicas(request.ComputeReplicas)
             && (string.IsNullOrEmpty(request.OriginIp) || ValidOrigin(request.OriginIp))
             && (string.IsNullOrEmpty(request.OriginIp) || !nodes.Any(x => x.Id != id && x.OriginIp == request.OriginIp));

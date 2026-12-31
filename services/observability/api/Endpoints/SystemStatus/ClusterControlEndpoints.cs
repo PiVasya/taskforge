@@ -12,6 +12,15 @@ internal static partial class ObservabilityApiEndpoints
     private static WebApplication MapClusterControlEndpoints(WebApplication app)
     {
         if (!app.Configuration.GetValue("ClusterControl:Enabled", false)) return app;
+        app.MapPost("/api/internal/cluster/worker-access", async (WorkerAccess request, ObservabilityDbContext db,
+            KubernetesClusterService kubernetes, CancellationToken ct) =>
+        {
+            var state = await db.ClusterControlStates.AsNoTracking().SingleOrDefaultAsync(x => x.Id == 1, ct);
+            var registry = ClusterControlModel.Nodes(state);
+            if (state is { Revision: > 0 } && registry.Count == 0) return Results.StatusCode(409);
+            return await kubernetes.CanAcceptWorkAsync(request, registry, ct)
+                ? Results.NoContent() : Results.StatusCode(409);
+        });
         app.MapGet("/api/admin/cluster/topology", ReadTopologyAsync);
         app.MapPut("/api/admin/cluster/topology/nodes/{nodeId}", UpdateNodeAsync);
         app.MapPut("/api/admin/cluster/topology/nodes/{nodeId}/compute/{workload}", UpdateComputeAsync);
@@ -156,7 +165,9 @@ internal static partial class ObservabilityApiEndpoints
                 return Results.Conflict(new { code = "LOCAL_DATABASE_NOT_READY", nodeId, databaseHealth });
         }
         var oldConfig = ClusterControlModel.Nodes(current).SingleOrDefault(x => x.Id == nodeId);
-        var applyComputeConfiguration = request.ComputeReplicas is not null;
+        var applyComputeConfiguration = request.ComputeReplicas is not null ||
+            oldConfig?.Compute != request.Compute || oldConfig?.Enabled != request.Enabled ||
+            oldConfig?.Draining != request.Draining || !request.Compute || !request.Enabled || request.Draining;
         request = request with
         {
             Database = request.FullApi,
@@ -197,8 +208,8 @@ internal static partial class ObservabilityApiEndpoints
         ObservabilityDbContext db, KubernetesClusterService kubernetes, IConfiguration cfg, CancellationToken ct)
     {
         if (!IsSuperAdmin(http, cfg)) return Task.FromResult<IResult>(Results.StatusCode(StatusCodes.Status403Forbidden));
-        if (!ClusterControlModel.ComputeNames.Contains(workload) || request.Replicas < 1)
-            return Task.FromResult<IResult>(Results.BadRequest(new { code = "INVALID_COMPUTE_REPLICAS", message = "Укажите положительное число реплик для известного compute workload." }));
+        if (!ClusterControlModel.ComputeNames.Contains(workload) || request.Replicas < 0)
+            return Task.FromResult<IResult>(Results.BadRequest(new { code = "INVALID_COMPUTE_REPLICAS", message = "Укажите неотрицательное число реплик для известного compute workload." }));
         var effectiveReplicas = request.Replicas;
         return ChangeTopologyAsync(request.ExpectedRevision, "compute-scale", nodeId, http, db, cfg, ct, (state, nodes) =>
         {

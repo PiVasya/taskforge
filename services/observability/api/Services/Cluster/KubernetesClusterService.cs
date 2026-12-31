@@ -19,7 +19,7 @@ namespace TaskForge.Observability.Api.Services.Cluster;
 // configured app/database namespaces, and one explicit rollout patch permission.
 // No host mounts, exec, secret listing, Docker socket or user-supplied URLs.
 // The projected account is scoped to ONE Kubernetes cluster.
-internal sealed class KubernetesClusterService
+internal sealed partial class KubernetesClusterService
 {
     internal const string ClientName = "taskforge-kubernetes-api";
     internal const string HostMetricsClientName = "taskforge-node-exporter";
@@ -144,14 +144,15 @@ internal sealed class KubernetesClusterService
         long? MemoryTotalBytes = null, long? MemoryAvailableBytes = null, long? DiskTotalBytes = null, long? DiskFreeBytes = null, double? UptimeSeconds = null);
     private sealed record HostCpuCounterSample(DateTimeOffset At, double TotalCpuSeconds, double IdleCpuSeconds, double StealCpuSeconds);
     internal sealed record Pod(string Namespace, string Name, string? NodeName, string Phase, bool Ready, string? OwnerKind, string? OwnerName,
-        string? CreatedAt, string? DeletionTimestamp, Container[] Containers);
+        string? CreatedAt, string? DeletionTimestamp, Container[] Containers, string? WorkloadName = null);
     internal sealed record Node(string Id, bool Ready, string? KubeletVersion, string? OsImage, string? Architecture, string? CpuCapacity,
         string? MemoryCapacity, string? CpuAllocatable, string? MemoryAllocatable, string? CreatedAt, string[] Warnings,
         double? CpuPercent = null, long? MemoryUsedBytes = null, long? MemoryTotalBytes = null,
         long? DiskUsedBytes = null, long? DiskTotalBytes = null, string? StartedAt = null,
         DateTimeOffset? MetricsAt = null, string? MetricsError = null, NodeMetricSample[]? History = null,
         double? CpuStealPercent = null, double? TemperatureC = null, string? TemperatureLabel = null, DateTimeOffset? HostMetricsAt = null);
-    internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available);
+    internal sealed record Workload(string Namespace, string Kind, string Name, int Desired, int Ready, int Available,
+        bool Current = false, string? ComputeBase = null, string? NodeId = null);
     internal sealed record Event(string Namespace, string? Type, string? Reason, string? Object, string? Message, string? At, int Count);
     internal sealed record DatabaseCluster(string Namespace, string Name, string Phase, int Instances, int ReadyInstances,
         string? CurrentPrimary, bool Ready);
@@ -265,7 +266,7 @@ internal sealed class KubernetesClusterService
         if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" }.Contains(baseName, StringComparer.Ordinal) ||
             !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) || replicas < 0)
             throw new InvalidOperationException("Invalid compute workload request.");
-        var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(baseName + "--" + nodeId)}";
+        var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(ComputeName(baseName, nodeId))}";
         var workload = await GetObjectAsync(path, ct);
         var labels = Field(Field(workload, "metadata"), "labels");
         var templateLabels = Field(Field(Field(Field(workload, "spec"), "template"), "metadata"), "labels");
@@ -285,7 +286,7 @@ internal sealed class KubernetesClusterService
             !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) ||
             !Regex.IsMatch(restartMarker, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant))
             throw new InvalidOperationException("Invalid compute restart request.");
-        var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(baseName + "--" + nodeId)}";
+        var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(ComputeName(baseName, nodeId))}";
         var workload = await GetObjectAsync(path, ct);
         var labels = Field(Field(workload, "metadata"), "labels");
         var templateLabels = Field(Field(Field(Field(workload, "spec"), "template"), "metadata"), "labels");
@@ -306,7 +307,7 @@ internal sealed class KubernetesClusterService
         var pathPrefix = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/";
         foreach (var baseName in new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" })
         {
-            var name = baseName + "--" + nodeId;
+            var name = ComputeName(baseName, nodeId);
             JsonElement workload;
             try { workload = await GetObjectAsync(pathPrefix + Uri.EscapeDataString(name), ct); }
             catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
@@ -320,7 +321,7 @@ internal sealed class KubernetesClusterService
             if (Text(Field(metadata, "labels"), "taskforge.io/node") != nodeId ||
                 Text(templateLabels, "taskforge.io/node") != nodeId || Text(templateLabels, "app") != baseName)
                 throw new InvalidOperationException($"Compute workload {name} is not owned by the selected node.");
-            var defaultReplicas = baseName is "cpp-runner" or "csharp-runner" or "java-runner" or "python-runner" or "pascal-runner" ? 2 : 1;
+            var defaultReplicas = baseName == "image-analyzer" ? 0 : baseName is "cpp-runner" or "csharp-runner" or "java-runner" or "python-runner" or "pascal-runner" ? 2 : 1;
             var replicas = 0;
             if (enabled) replicas = configured is not null && configured.TryGetValue(baseName, out var saved) ? saved : defaultReplicas;
             var patch = JsonContent.Create(new { spec = new { replicas } },
@@ -434,7 +435,7 @@ internal sealed class KubernetesClusterService
             }
             workloads = workloads
                 .Where(item => Text(Field(Field(item.Item, "metadata"), "labels"), "taskforge.io/cluster") == _clusterName)
-                .OrderBy(item => item.Kind == "DaemonSet" && Text(Field(item.Item, "metadata"), "name") == "observability-api" ? 1 : 0)
+                .OrderBy(item => item.Kind == "DaemonSet" && Text(Field(item.Item, "metadata"), "name") == "observability-api" ? -1 : 0)
                 .ThenBy(item => item.Kind, StringComparer.Ordinal)
                 .ThenBy(item => Text(Field(item.Item, "metadata"), "name"), StringComparer.Ordinal)
                 .ToList();
@@ -1476,7 +1477,7 @@ internal sealed class KubernetesClusterService
         return pages.SelectMany(x => x).ToArray();
     }
 
-    private async Task<JsonElement[]> ListAsync(string path, CancellationToken ct)
+    private async Task<JsonElement[]> ListAsync(string path, CancellationToken ct, string? fieldSelector = null)
     {
         var items = new List<JsonElement>();
         var seenContinuations = new HashSet<string>(StringComparer.Ordinal);
@@ -1484,7 +1485,7 @@ internal sealed class KubernetesClusterService
         do
         {
             using var client = clients.CreateClient(ClientName);
-            using var request = await RequestAsync(path + "?limit=500" + (next == null ? "" : "&continue=" + Uri.EscapeDataString(next)), ct);
+            using var request = await RequestAsync(path + "?limit=500" + (fieldSelector == null ? "" : "&fieldSelector=" + Uri.EscapeDataString(fieldSelector)) + (next == null ? "" : "&continue=" + Uri.EscapeDataString(next)), ct);
             using var response = await TaskForgeLatency.MeasureAsync("http.send", "send", () => client.SendAsync(request, ct));
             if (!response.IsSuccessStatusCode)
             {
@@ -2020,17 +2021,21 @@ internal sealed class KubernetesClusterService
             Condition(status, "Ready"), Text(owner, "kind"), Text(owner, "name"), Text(meta, "creationTimestamp"), Text(meta, "deletionTimestamp"),
             Containers("containers", "containerStatuses", false)
                 .Concat(Containers("initContainers", "initContainerStatuses", true))
-                .Concat(Containers("ephemeralContainers", "ephemeralContainerStatuses", false, true)).ToArray());
+                .Concat(Containers("ephemeralContainers", "ephemeralContainerStatuses", false, true)).ToArray(),
+            Text(Field(meta, "labels"), "taskforge.io/workload"));
     }
 
     internal static Workload ParseWorkload(JsonElement x, string kind)
     {
         var meta = Field(x, "metadata"); var spec = Field(x, "spec"); var status = Field(x, "status");
+        var current = Long(meta, "generation") is long generation && Long(status, "observedGeneration") >= generation;
+        var labels = Field(meta, "labels");
         if (kind == "DaemonSet")
             return new Workload(Text(meta, "namespace") ?? "", kind, Text(meta, "name") ?? "unknown",
-                Int(status, "desiredNumberScheduled"), Int(status, "numberReady"), Int(status, "numberAvailable"));
+                Int(status, "desiredNumberScheduled"), Int(status, "numberReady"), Int(status, "numberAvailable"), current);
         return new Workload(Text(meta, "namespace") ?? "", kind, Text(meta, "name") ?? "unknown", Int(spec, "replicas", 1), Int(status, "readyReplicas"),
-            Int(status, "availableReplicas", Int(status, "readyReplicas")));
+            Int(status, "availableReplicas", Int(status, "readyReplicas")), current,
+            Text(labels, "taskforge.io/component"), Text(labels, "taskforge.io/node"));
     }
 
     internal static DatabaseCluster ParseDatabaseCluster(JsonElement x)

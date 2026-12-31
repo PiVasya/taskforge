@@ -40,3 +40,40 @@ export function percent(used, total) {
   const u = number(used), t = number(total);
   return u !== null && u >= 0 && t !== null && t > 0 ? Math.max(0, Math.min(100, u / t * 100)) : null;
 }
+
+const computeNames = ['execution-worker', 'sql-worker', 'code-analyzer', 'image-analyzer', 'cpp-runner', 'csharp-runner', 'java-runner', 'python-runner', 'pascal-runner', 'javascript-runner'];
+
+export function nodeComputeStatus(node, snapshot) {
+  const active = node.compute && node.enabled && !node.draining;
+  const connected = node.appliedRoles?.ready === true;
+  const eligible = connected && node.appliedRoles.schedulable && node.appliedRoles.compute;
+  const rows = [];
+  for (const w of snapshot?.workloads || []) {
+    if (w.kind !== 'Deployment' || w.namespace !== snapshot.appNamespace) continue;
+    const base = w.nodeId === node.id ? w.computeBase : !w.nodeId && computeNames.find(name => w.name === name + '--' + node.id);
+    if (!computeNames.includes(base)) continue;
+    const pods = (snapshot.pods || []).filter(p => p.namespace === w.namespace && p.nodeName === node.id &&
+      !['Failed', 'Succeeded'].includes(p.phase) && (p.workloadName ? p.workloadName === w.name : p.ownerKind === 'ReplicaSet' && p.ownerName?.startsWith(w.name + '-')));
+    const configured = node.computeReplicas?.[base] ?? (w.desired > 0 ? w.desired : base === 'image-analyzer' ? 0 : ['execution-worker', 'sql-worker', 'code-analyzer', 'javascript-runner'].includes(base) ? 1 : 2);
+    const target = active ? configured : 0;
+    const ready = eligible && target > 0 ? pods.filter(p => !p.deletionTimestamp && p.ready && p.phase === 'Running').length : 0;
+    const settled = !!w.current && w.desired === target && w.ready === target && ready === target && pods.length === target;
+    let status = 'Применяется';
+    if (!connected) status = target ? 'Нет связи' : 'Остановка не подтверждена';
+    else if (!target && pods.length) status = 'Останавливается';
+    else if (target && !eligible) status = 'Вычисления недоступны';
+    else if (settled) status = target ? 'Готово' : 'Отключено';
+    rows.push({ ...w, base, configured, target, ready, pods: pods.length, status, settled: connected && settled });
+  }
+  return rows;
+}
+
+export function computeSummary(node, snapshot) {
+  if (!node.appliedRoles?.ready) return 'Нет связи с узлом';
+  const rows = nodeComputeStatus(node, snapshot);
+  if (!rows.length) return node.compute || node.appliedRoles.compute ? 'Нет данных о воркерах' : 'Вычисления отключены';
+  const ready = rows.reduce((sum, w) => sum + w.ready, 0);
+  const target = rows.reduce((sum, w) => sum + w.target, 0);
+  if (!target) return rows.every(w => w.settled) ? 'Вычисления отключены' : 'Остановка не подтверждена';
+  return 'Вычисления ' + ready + '/' + target + (rows.every(w => w.settled) ? '' : ' · есть расхождения');
+}
