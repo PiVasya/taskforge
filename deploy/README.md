@@ -60,10 +60,12 @@ etcd-only узлах. Это сохраняет DNS доступным при о
 
 В `cluster.json` замените все адреса, SSH inventory, node names и placeholders.
 Namespace и `controlPlaneNode` должны соответствовать зафиксированной топологии.
-У выбранных трёх или четырёх server-нод установите `roles.controlPlane:true`,
+Как минимум у трёх серверов установите `roles.controlPlane:true`,
 у agents — `false`. Роли `fullApi` и `database` должны совпадать: узел с Full API
 обязан иметь локальную PostgreSQL primary, а compute-only и storage-only узлы
-PostgreSQL не запускают. Поддерживаются три и более Full API/primary узла.
+PostgreSQL не запускают. Для приложений нужны минимум два узла с Full API и
+PostgreSQL. Для etcd нужны минимум три голосующих участника. Третий сервер
+может участвовать в голосовании без Full API, PostgreSQL и вычислений.
 Новую primary можно добавлять по одной: менеджер оставляет уже существующие
 базы и сначала синхронизирует новую primary с одним здоровым участником через
 Spock. Удаление primary выполняется как отдельная проверяемая топологическая
@@ -78,6 +80,17 @@ compute-нодах; включать его нужно явно после пр�
 `fileStoreNodes` задаёт узлы SeaweedFS отдельно от Full API. В списке должны быть
 `storageNode` и все Full API-ноды; compute-only узел может хранить SeaweedFS
 workload и локальный PVC без локальной PostgreSQL.
+
+При смене `storageNode` сначала проверьте репликацию и содержимое S3 на новых
+узлах. Если у каждого из них уже есть собственный том SeaweedFS с именем
+`seaweedfs-<хеш узла>-data`, задайте `nodeScopedFileStores: true`, чтобы сохранить
+эти привязки и на новом `storageNode`. По умолчанию он использует `seaweedfs-data`.
+Для RabbitMQ по умолчанию используется `rabbitmq-data`. Чтобы подключить
+подготовленный том на новом узле, укажите его имя в `rabbitmqClaim`, например
+`rabbitmq-data-176`. Перед переключением остановите запись в старый брокер,
+перенесите его данные и проверьте привязку нового тома. Сами эти параметры
+данные не копируют. Сохраните старые тома до проверки нового размещения.
+
 В `images.json` замените каждый placeholder на immutable GHCR reference из
 успешного CI release: точный 40-символьный commit tag или SHA-256 digest. Runtime
 требует полный согласованный набор образов, а не частичный release.

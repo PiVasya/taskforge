@@ -81,6 +81,10 @@ def load(path):
     require(control_planes >= 3,
             "At least three embedded-etcd control-plane nodes are required for HA")
     require(c.get("storageNode") in names, "storageNode must name an existing node")
+    require(type(c.get("nodeScopedFileStores", False)) is bool, "nodeScopedFileStores must be boolean")
+    require(isinstance(c.get("rabbitmqClaim", "rabbitmq-data"), str) and
+            re.fullmatch(r"rabbitmq-data(?:-[a-z0-9][a-z0-9-]{0,47})?", c.get("rabbitmqClaim", "rabbitmq-data"))
+            and not c.get("rabbitmqClaim", "rabbitmq-data").endswith("-"), "Invalid RabbitMQ claim name")
     file_store_nodes = c.get("fileStoreNodes", [n["name"] for n in nodes
                                                   if n["roles"]["fullApi"] or n["name"] == c["storageNode"]])
     require(isinstance(file_store_nodes, list) and len(file_store_nodes) == len(set(file_store_nodes)) and
@@ -89,8 +93,8 @@ def load(path):
     require(c["storageNode"] in file_store_nodes and
             all(n["name"] in file_store_nodes for n in nodes if n["roles"]["fullApi"]),
             "fileStoreNodes must include storageNode and every full-API node")
-    require(sum(n["roles"]["database"] for n in nodes) >= 3,
-            "At least three PostgreSQL primary nodes are required for the full mesh")
+    require(sum(n["roles"]["database"] for n in nodes) >= 2,
+            "At least two PostgreSQL primary nodes are required for the full mesh")
     require(any(n["roles"]["fullApi"] for n in nodes), "At least one configured full-API node is required")
     database_config = c.get("database")
     require(isinstance(database_config, dict), "Database configuration is required")
@@ -131,7 +135,7 @@ def load(path):
                 "gatewayNodePort requires a valid port and gatewayProxyCidrs")
     database = c.get("database", {})
     require(database.get("engine") == "pgedge" and database.get("mode") == "new",
-            "The only supported database topology is a new scalable pgEdge/Spock mesh with at least three primaries")
+            "The only supported database topology is a new scalable pgEdge/Spock mesh with at least two primaries")
     dns(database.get("appName"), "database.appName")
     require(len(database["appName"]) <= 26, "database.appName is too long")
     for node in nodes:

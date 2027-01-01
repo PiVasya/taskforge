@@ -77,3 +77,58 @@ export function computeSummary(node, snapshot) {
   if (!target) return rows.every(w => w.settled) ? 'Вычисления отключены' : 'Остановка не подтверждена';
   return 'Вычисления ' + ready + '/' + target + (rows.every(w => w.settled) ? '' : ' · есть расхождения');
 }
+
+export function etcdSummary(members = []) {
+  const voters = members.filter(member => !member.learner);
+  const online = voters.filter(member => member.healthy);
+  const leaders = online.filter(member => member.leader);
+  const required = Math.floor(voters.length / 2) + 1;
+  return {
+    voters: voters.length, online: online.length, required,
+    leader: leaders.length === 1 ? leaders[0] : null,
+    quorum: online.length >= required,
+    canTransfer: voters.length > 1 && leaders.length === 1 && members.length === online.length,
+  };
+}
+
+export function containerState(pod, container) {
+  if (pod.deletionTimestamp) return ['Удаляется', 'muted'];
+  if (container?.state === 'terminated') {
+    if (container.reason === 'Completed' && !container.exitCode) return ['Завершён', 'muted'];
+    return [container.reason || 'Ошибка', 'bad'];
+  }
+  if (pod.phase === 'Failed') return ['Ошибка пода', 'bad'];
+  if (container?.state === 'running') {
+    if (!container.ready) return ['Не готов', 'warn'];
+    return pod.ready ? ['Работает', 'good'] : ['Под не готов', 'warn'];
+  }
+  if (pod.phase === 'Succeeded') return ['Завершён', 'muted'];
+  const reason = container?.reason;
+  return !reason || ['ContainerCreating', 'PodInitializing'].includes(reason)
+    ? ['Запускается', 'warn'] : [reason, 'bad'];
+}
+
+export function historySeries(history, now, minutes) {
+  const cutoff = now - minutes * 60000;
+  const samples = new Map();
+  for (const sample of history || []) {
+    const time = Date.parse(sample.at);
+    if (!Number.isFinite(time) || time < cutoff || time > now + 15000) continue;
+    const cpu = number(sample.cpuPercent);
+    const used = number(sample.memoryUsedBytes);
+    const total = number(sample.memoryTotalBytes);
+    samples.set(time, { time, cpu, used, total, memory: percent(used, total),
+      steal: cpu === null ? null : cpuStealPercent(sample.cpuStealPercent) });
+  }
+  const points = [];
+  for (const time of [...samples.keys()].sort((a, b) => a - b)) {
+    const previous = points[points.length - 1];
+    if (previous && time - previous.time > 45000) {
+      points.push({ time: (time + previous.time) / 2, cpu: null, memory: null, steal: null });
+    }
+    points.push(samples.get(time));
+  }
+  const end = Math.max(now, points[points.length - 1]?.time ?? now);
+  const start = Math.min(points[0]?.time ?? now, end - 60000);
+  return { points, start, end };
+}

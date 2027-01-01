@@ -96,7 +96,20 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("10.80.0.5", {x["ip"] for x in c["apiAccess"]})
         self.assertEqual(labels(c, c["nodes"][-1])["taskforge.io/control-plane"], "false")
 
-    def test_minimum_three_primaries_and_no_mutable_installer_pin(self):
+    def test_two_primaries_keep_a_separate_etcd_quorum(self):
+        value = copy.deepcopy(self.base)
+        value["nodes"] = value["nodes"][:3]
+        value["nodes"][0]["roles"].update(fullApi=False, compute=False, database=False)
+        value["storageNode"] = "taskforge-176"
+        value["fileStoreNodes"] = ["taskforge-176", "fedora"]
+        value["nodeScopedFileStores"] = True
+        value["rabbitmqClaim"] = "rabbitmq-data-176"
+        self.assertEqual(len(self.write(value)["nodes"]), 3)
+        value["nodes"][2]["roles"].update(fullApi=False, database=False)
+        with self.assertRaisesRegex(ValueError, "At least two PostgreSQL"):
+            self.write(value)
+
+    def test_full_api_primaries_and_no_mutable_installer_pin(self):
         value = copy.deepcopy(self.base)
         value["nodes"][2]["roles"]["database"] = False
         with self.assertRaisesRegex(ValueError, "enabled exactly on configured Full API"):

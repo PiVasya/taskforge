@@ -50,15 +50,24 @@ public sealed class ClusterControlModelTests
     public void DatabaseHealthUsesFreshPrimaryAndBothSpockChannels()
     {
         var now = DateTimeOffset.UtcNow;
+        var nodes = new HashSet<string> { "node-a", "node-b", "node-c" };
         var report = new DatabaseReport("node-a", "18.1", "taskforge_k3s_observability", true, 3,
             [new("a-b", "replicating", "node-b", 0.1, 0), new("a-c", "replicating", "node-c", null, null)], now, null);
         var row = new ClusterDatabaseObservation { NodeId = "node-a", ReportedAt = now,
             ReportJson = System.Text.Json.JsonSerializer.Serialize(report, ClusterControlModel.Json) };
-        Assert.Equal("Healthy", ClusterControlModel.DatabaseHealth(row, now));
-        Assert.Equal("Unknown", ClusterControlModel.DatabaseHealth(row, now.AddSeconds(46)));
+        Assert.Equal("Healthy", ClusterControlModel.DatabaseHealth(row, now, nodes));
+        Assert.Equal("Unknown", ClusterControlModel.DatabaseHealth(row, now.AddSeconds(46), nodes));
+        var pair = report with { NodeCount = 2, Channels = [report.Channels[0]] };
+        row.ReportJson = System.Text.Json.JsonSerializer.Serialize(pair, ClusterControlModel.Json);
+        Assert.Equal("Healthy", ClusterControlModel.DatabaseHealth(row, now, new HashSet<string> { "node-a", "node-b" }));
+        Assert.Equal("Unhealthy", ClusterControlModel.DatabaseHealth(row, now, nodes));
+        Assert.Equal("Unhealthy", ClusterControlModel.DatabaseHealth(row, now, new HashSet<string> { "node-a", "node-c" }));
+        var duplicate = report with { Channels = [report.Channels[0], report.Channels[0]] };
+        row.ReportJson = System.Text.Json.JsonSerializer.Serialize(duplicate, ClusterControlModel.Json);
+        Assert.Equal("Unhealthy", ClusterControlModel.DatabaseHealth(row, now, nodes));
         var down = report with { Channels = [report.Channels[0], report.Channels[1] with { Status = "down" }] };
         row.ReportJson = System.Text.Json.JsonSerializer.Serialize(down, ClusterControlModel.Json);
-        Assert.Equal("Unhealthy", ClusterControlModel.DatabaseHealth(row, now));
+        Assert.Equal("Unhealthy", ClusterControlModel.DatabaseHealth(row, now, nodes));
     }
 
     [Fact]

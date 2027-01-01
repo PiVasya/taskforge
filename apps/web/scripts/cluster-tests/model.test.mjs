@@ -66,3 +66,32 @@ test('compute status requires controller confirmation and matching live pods on 
   assert.equal(status().status, 'Отключено');
   assert.equal(status().settled, true);
 });
+
+test('etcd counts votes, excludes learners and blocks unsafe leader changes', () => {
+  const members = [{ healthy: true, leader: true }, { healthy: true }, { healthy: false }, { learner: true, healthy: true }];
+  const summary = model.etcdSummary(members);
+  assert.deepEqual([summary.voters, summary.required, summary.online], [3, 2, 2]);
+  assert.equal(summary.quorum, true);
+  assert.equal(summary.canTransfer, false);
+  assert.equal(model.etcdSummary(members.slice(0, 2)).canTransfer, true);
+  assert.equal(model.etcdSummary(members.slice(1)).quorum, false);
+  assert.equal(model.etcdSummary([]).quorum, false);
+});
+
+test('successful one-off jobs and init containers stay separate from failed containers', () => {
+  const ok = { state: 'terminated', reason: 'Completed' };
+  assert.equal(model.containerState({ phase: 'Succeeded' }, ok)[1], 'muted');
+  assert.equal(model.containerState({ phase: 'Running', ready: true }, ok)[1], 'muted');
+  assert.equal(model.containerState({ phase: 'Failed' }, { ...ok, exitCode: 1 })[1], 'bad');
+  assert.equal(model.containerState({ phase: 'Running', ready: true }, { state: 'waiting', reason: 'CrashLoopBackOff' })[1], 'bad');
+  assert.equal(model.containerState({ phase: 'Running', ready: false }, { state: 'running', ready: true })[1], 'warn');
+});
+
+test('history follows snapshot time, sorts, deduplicates and leaves gaps in telemetry', () => {
+  const now = Date.parse('2027-01-01T10:00:00Z');
+  const sample = (age, cpuPercent) => ({ at: new Date(now - age * 1000).toISOString(), cpuPercent });
+  const result = model.historySeries([sample(0, 9), sample(400, 44), sample(80, 0), sample(0, 25)], now, 5);
+  assert.deepEqual(result.points.map(p => p.cpu), [0, null, 25]);
+  assert.equal(result.end - result.start, 80000);
+  assert.equal(model.historySeries([sample(0, 2)], now, 15).start, now - 60000);
+});

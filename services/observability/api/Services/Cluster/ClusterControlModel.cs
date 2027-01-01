@@ -136,11 +136,17 @@ internal static partial class ClusterControlModel
         if (observation.Health == "Unhealthy" && stable >= UnhealthyWindow) return "Unhealthy";
         return "Unknown";
     }
-    internal static string DatabaseHealth(ClusterDatabaseObservation? observation, DateTimeOffset now)
+    internal static string DatabaseHealth(ClusterDatabaseObservation? observation, DateTimeOffset now, IReadOnlySet<string> expectedNodes)
     {
         if (observation is null || observation.ReportedAt > now || now - observation.ReportedAt > ReportFreshness) return "Unknown";
         var report = JsonSerializer.Deserialize<DatabaseReport>(observation.ReportJson, Json);
-        if (report is null || report.Error is not null || !report.Primary || report.NodeCount < 3 || report.Channels is null || report.Channels.Length != report.NodeCount - 1) return "Unhealthy";
-        return report.Channels.All(x => x.Status == "replicating") ? "Healthy" : "Unhealthy";
+        if (report is null || report.Error is not null || !report.Primary || expectedNodes.Count < 2 ||
+            report.NodeName != observation.NodeId || !expectedNodes.Contains(report.NodeName) ||
+            report.NodeCount != expectedNodes.Count || report.Channels is null ||
+            report.Channels.Length != expectedNodes.Count - 1) return "Unhealthy";
+        var peers = new HashSet<string>(expectedNodes, StringComparer.Ordinal);
+        peers.Remove(report.NodeName);
+        return report.Channels.All(x => x is not null && x.Status == "replicating" && peers.Remove(x.ProviderNode))
+            ? "Healthy" : "Unhealthy";
     }
 }

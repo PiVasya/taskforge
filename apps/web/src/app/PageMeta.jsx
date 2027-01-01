@@ -198,6 +198,11 @@ const pageMetaRules = [
     description: 'Состояние PostgreSQL и каналы репликации Spock между узлами TaskForge.',
   },
   {
+    path: '/admin/cluster/etcd',
+    title: 'админ · кворум etcd',
+    description: 'Голоса и лидер etcd в кластере TaskForge.',
+  },
+  {
     path: '/admin/cluster/events',
     title: 'админ · события кластера',
     description: 'Последние события Kubernetes и диагностика кластера TaskForge.',

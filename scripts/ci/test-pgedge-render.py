@@ -56,6 +56,22 @@ def main() -> int:
         # Exercise the next horizontal scale step too. This used to fail at
         # four primaries even though the runtime topology is additive.
         scaled_config = json.loads(CONFIG.read_text())
+        primaries = [node["name"] for node in scaled_config["nodes"] if node["roles"]["database"]]
+        require(len(primaries) >= 2, "the example must include at least two PostgreSQL primaries")
+        pair_config = json.loads(CONFIG.read_text())
+        for node in pair_config["nodes"]:
+            if node["name"] not in primaries[:2]:
+                node["roles"].update(database=False, fullApi=False)
+        pair_path = Path(output) / "cluster-pair.json"
+        pair_path.write_text(json.dumps(pair_config))
+        pair_output = Path(output) / "pair"
+        subprocess.run(
+            [sys.executable, str(MANAGER), "render", str(pair_path), str(pair_output)],
+            cwd=ROOT, check=True,
+        )
+        pair_values = json.loads((pair_output / "helm-values.json").read_text())
+        require(sorted(n["name"] for n in pair_values["pgEdge"]["nodes"]) == sorted(primaries[:2]),
+                "only the two Full API nodes may host PostgreSQL")
         existing_names = {node["name"] for node in scaled_config["nodes"]}
         existing_ips = {node["vpnAddress"] for node in scaled_config["nodes"]}
         probe_name = "scale-probe"
@@ -72,13 +88,13 @@ def main() -> int:
             "name": probe_name,
             "vpnAddress": probe_ip,
             "sshHost": f"pivasya@{probe_ip}",
-            "roles": {"controlPlane": True, "fullApi": False, "compute": False, "database": True},
+            "roles": {"controlPlane": True, "fullApi": True, "compute": False, "database": True},
             "enabled": True,
             "draining": False,
         })
-        scaled_config_path = Path(output) / "cluster-five-nodes.json"
+        scaled_config_path = Path(output) / "cluster-scaled.json"
         scaled_config_path.write_text(json.dumps(scaled_config))
-        scaled_output = Path(output) / "five-nodes"
+        scaled_output = Path(output) / "scaled"
         subprocess.run(
             [sys.executable, str(MANAGER), "render", str(scaled_config_path), str(scaled_output)],
             cwd=ROOT,
@@ -88,7 +104,8 @@ def main() -> int:
 
     pg_edge = values["pgEdge"]
     nodes = pg_edge["nodes"]
-    require(len(nodes) >= 3, "the rendered topology must contain at least three PostgreSQL primaries")
+    require(sorted(node["name"] for node in nodes) == sorted(primaries),
+            "the rendered PostgreSQL nodes must match the configured primaries")
     names = [node["name"] for node in nodes]
     require(len(set(names)) == len(nodes), "primary node names must be distinct")
     require(pg_edge["initSpock"] is True, "rendered values must enable Spock initialization")
@@ -107,7 +124,7 @@ def main() -> int:
     for node in scaled_nodes:
         parameters = node["clusterSpec"]["postgresql"]["parameters"]
         require(all(parameters.get(key) == value for key, value in expected_capacity.items()),
-                f'{node["name"]} must get replication limits derived from the five-node topology')
+                f'{node["name"]} must get replication limits derived from the {len(scaled_nodes)}-primary topology')
 
     cluster_names = []
     for node in nodes:

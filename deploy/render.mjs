@@ -67,7 +67,9 @@ export function validateClusterOptions(c,images){
   }
  }
  if(c.gatewayVpnPort!==undefined)assert(new Set(c.nodes.map(n=>n.vpnAddress)).size===c.nodes.length,'VPN IPs must be unique');
-  assert(names.has(c.storageNode),'storageNode must exist in the inventory');
+ assert(names.has(c.storageNode),'storageNode must exist in the inventory');
+ assert(c.nodeScopedFileStores===undefined||typeof c.nodeScopedFileStores==='boolean','nodeScopedFileStores must be boolean');
+ assert(c.rabbitmqClaim===undefined||(dns(c.rabbitmqClaim)&&/^rabbitmq-data(?:-[a-z0-9][a-z0-9-]{0,47})?$/.test(c.rabbitmqClaim)),'Invalid RabbitMQ claim name');
  const fileStoreNodes=c.fileStoreNodes??c.nodes.filter(n=>n.roles.fullApi||n.name===c.storageNode).map(n=>n.name);
  assert(Array.isArray(fileStoreNodes)&&new Set(fileStoreNodes).size===fileStoreNodes.length&&fileStoreNodes.every(n=>names.has(n)),
   'fileStoreNodes must be a unique list of configured nodes');
@@ -81,7 +83,7 @@ export function validateClusterOptions(c,images){
  assert(databaseEngine==='pgedge','Only the scalable pgEdge/Spock topology is supported');
  if(databaseEngine==='pgedge'){
   const databaseNodeCount=c.nodes.filter(n=>n.roles.database).length;
-  assert(databaseNodeCount>=3,'pgEdge requires at least three PostgreSQL primary nodes');
+  assert(databaseNodeCount>=2,'pgEdge requires at least two PostgreSQL primary nodes');
   assert(fullApiNodes.every(n=>n.roles.database),'Every Full API node must own a local PostgreSQL primary');
   assert(c.nodes.filter(n=>n.roles.database).every(n=>n.roles.fullApi||n.configuredFullApi===true),
    'A compute-only or storage-only node cannot own a PostgreSQL primary');
@@ -233,7 +235,7 @@ function nodeLocalCache(files,c){
 // their names: the existing data is not moved, deleted, or replaced.
 export const fileStoreLabel='taskforge.io/file-store';
 export const fileControlLabel='taskforge.io/file-control';
-export const fileStoreName=(c,node)=>node===c.storageNode?'seaweedfs':`seaweedfs-${createHash('sha256').update(node).digest('hex').slice(0,16)}`;
+export const fileStoreName=(c,node)=>!c.nodeScopedFileStores&&node===c.storageNode?'seaweedfs':`seaweedfs-${createHash('sha256').update(node).digest('hex').slice(0,16)}`;
 export const filePeerName=node=>`seaweedfs-peer-${createHash('sha256').update(node).digest('hex').slice(0,16)}`;
 export const fileSyncName=(a,b)=>`seaweedfs-sync-${createHash('sha256').update([a,b].sort().join('\n')).digest('hex').slice(0,16)}`;
 export const fileNodes=c=>(c.fileStoreNodes??c.nodes.filter(n=>n.roles.fullApi||n.name===c.storageNode).map(n=>n.name)).slice().sort();
@@ -278,7 +280,7 @@ function nodeLocalFiles(files,c){
  const tcp=(...ports)=>ports.map(port=>({protocol:'TCP',port}));
  const dnsEgress={to:[{namespaceSelector:{matchLabels:{'kubernetes.io/metadata.name':'kube-system'}}}],ports:[{protocol:'UDP',port:53},{protocol:'TCP',port:53}]};
  for(const n of nodes){
-  const name=fileStoreName(c,n), store=n===c.storageNode?base:clone(original);
+  const name=fileStoreName(c,n), store=name==='seaweedfs'?base:clone(original);
   if(store!==base){
    store.metadata.name=name;store.spec.selector.matchLabels={app:name};
    store.spec.template.metadata.labels={app:name};
@@ -297,6 +299,7 @@ function nodeLocalFiles(files,c){
  }
  // This is the ordinary application entry point. Peer endpoints are explicit
  // and are used only for replication, verification and read-on-miss.
+ if(c.nodeScopedFileStores)files.infra=files.infra.filter(o=>o!==base&&o!==claim);
  client.spec.selector=scope.matchLabels;
  client.spec.internalTrafficPolicy='Local';
  delete client.spec.trafficDistribution;
@@ -531,6 +534,14 @@ export function buildClusterManifests(config,imageMap){
  const cachePolicy=files.infra.find(o=>o.kind==='NetworkPolicy'&&o.metadata.name==='node-cache-redis-isolation');
  assert(cachePolicy,'Missing node-local Redis isolation policy');
  cachePolicy.spec.ingress[0].from.push({podSelector:{matchLabels:{app:'support-bot'}}});
+ if(config.rabbitmqClaim){
+  const broker=files.infra.find(o=>o.kind==='Deployment'&&o.metadata.name==='rabbitmq');
+  const pvc=files.infra.find(o=>o.kind==='PersistentVolumeClaim'&&o.metadata.name==='rabbitmq-data');
+  const data=podOf(broker).volumes.find(v=>v.persistentVolumeClaim?.claimName==='rabbitmq-data');
+  assert(pvc&&data,'Missing RabbitMQ storage');
+  pvc.metadata.name=config.rabbitmqClaim;
+  data.persistentVolumeClaim.claimName=config.rabbitmqClaim;
+ }
  nodeLocalFiles(files,config);
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');

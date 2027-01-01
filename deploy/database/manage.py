@@ -90,8 +90,8 @@ def load_config(path):
                 and roles['database'] == roles['fullApi'],
                 f'PostgreSQL must be enabled exactly on configured Full API nodes ({node.get("name", "unknown")})')
     nodes = [n for n in c['nodes'] if n.get('roles', {}).get('database') is True]
-    require(len(nodes) >= 3 and len({n['name'] for n in nodes}) == len(nodes),
-            'pgEdge requires at least three distinct PostgreSQL primary nodes')
+    require(len(nodes) >= 2 and len({n['name'] for n in nodes}) == len(nodes),
+            'pgEdge requires at least two distinct PostgreSQL primary nodes')
     for node in nodes:
         require(isinstance(node.get('name'), str) and NAME.fullmatch(node['name']),
                 'Invalid PostgreSQL node name')
@@ -364,7 +364,7 @@ def helm_pgedge_node_names(c):
     except (AttributeError, KeyError, TypeError) as error:
         raise ValueError('Existing pgEdge Helm values do not contain a readable node inventory') from error
     require(names and all(isinstance(name, str) and NAME.fullmatch(name) for name in names)
-            and len(names) == len(set(names)) and len(names) >= 3,
+            and len(names) == len(set(names)) and len(names) >= 2,
             'Existing pgEdge Helm node inventory is invalid')
     return names
 
@@ -416,8 +416,8 @@ def retire_database_node(c, previous_nodes, retired_name):
     desired_nodes = {node['name'] for node in c['databaseNodes']}
     previous_by_name = {node['name']: node for node in previous_nodes}
     require(retired_name in previous_by_name and retired_name not in desired_nodes
-            and len(desired_nodes) >= 3 and set(previous_by_name) - {retired_name} == desired_nodes,
-            'Database retirement must remove exactly one primary and leave at least three')
+            and len(desired_nodes) >= 2 and set(previous_by_name) - {retired_name} == desired_nodes,
+            'Database retirement must remove exactly one primary and leave at least two')
     retired = previous_by_name[retired_name]
     cluster = cluster_name(c, retired)
     cluster_json = kubectl(c, '-n', c['dbNamespace'], 'get', 'clusters.postgresql.cnpg.io', cluster,
@@ -587,7 +587,7 @@ def install_pgedge(c, credentials, pending_database_nodes=(), retiring_database_
         removed = sorted(set(installed_nodes) - set(desired_nodes))
         additions = sorted(set(desired_nodes) - set(installed_nodes))
         if removed:
-            require(not additions and set(removed) == set(retiring_database_nodes) and len(desired_nodes) >= 3,
+            require(not additions and set(removed) == set(retiring_database_nodes) and len(desired_nodes) >= 2,
                     'PostgreSQL primary removal requires a verified single-node retirement operation')
         else:
             additions = validate_additive_database_change(installed_nodes, desired_nodes)
@@ -942,8 +942,8 @@ def ensure(c, credential_file):
                 additions = sorted(set(desired_nodes) - set(installed_nodes))
                 removals = sorted(set(installed_nodes) - set(desired_nodes))
                 if current_data.get('configHash') != config_hash and removals:
-                    require(phase == 'ready' and len(removals) == 1 and not additions and len(desired_nodes) >= 3,
-                            'pgEdge can retire exactly one primary per reviewed change and must retain at least three')
+                    require(phase == 'ready' and len(removals) == 1 and not additions and len(desired_nodes) >= 2,
+                            'pgEdge can retire exactly one primary per reviewed change and must retain at least two')
                     retiring_database_nodes = removals
                     current_data = dict(current_data, phase='retiring-preflight', configHash=config_hash,
                                         previousDatabaseNodes=json.dumps(installed_nodes),

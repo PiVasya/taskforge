@@ -195,6 +195,21 @@ test('API readiness retains DB check with 15-second steady-state period',()=>{
   assert.equal(c.startupProbe.periodSeconds,5);
  }
 });
+test('storage migration keeps existing per-node file claims and a separate broker claim',()=>{
+ const c=config();
+ Object.assign(c.nodes[0].roles,{fullApi:false,database:false,compute:false});
+ Object.assign(c,{storageNode:'node-b',nodeScopedFileStores:true,rabbitmqClaim:'rabbitmq-data-b'});
+ const m=buildClusterManifests(c,images);
+ const claims=m.infra.filter(o=>o.kind==='PersistentVolumeClaim').map(o=>o.metadata.name);
+ const get=name=>m.infra.find(o=>o.kind==='Deployment'&&o.metadata.name===name);
+ assert.ok(!get('seaweedfs'));
+ assert.deepEqual(new Set(claims),new Set(['rabbitmq-data-b',...['node-b','node-c'].map(n=>fileStoreName(c,n)+'-data')]));
+ assert.equal(pod(get('rabbitmq')).volumes[0].persistentVolumeClaim.claimName,'rabbitmq-data-b');
+ assert.deepEqual(onlyNode(get('rabbitmq')),['node-b']);
+ assert.equal(m.infra.filter(o=>o.kind==='Deployment'&&o.metadata.name.startsWith('seaweedfs-sync-')).length,1);
+ c.rabbitmqClaim='seaweedfs-data';
+ assert.throws(()=>buildClusterManifests(c,images),/Invalid RabbitMQ/);
+});
 test('database role is coupled to Full API and storage requires a local primary',()=>{
  const c=config();c.nodes[1].roles.database=false;
  assert.throws(()=>buildClusterManifests(c,images),/exactly on configured Full API nodes/);
