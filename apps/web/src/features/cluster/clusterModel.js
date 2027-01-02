@@ -41,7 +41,7 @@ export function percent(used, total) {
   return u !== null && u >= 0 && t !== null && t > 0 ? Math.max(0, Math.min(100, u / t * 100)) : null;
 }
 
-const computeNames = ['execution-worker', 'sql-worker', 'code-analyzer', 'image-analyzer', 'cpp-runner', 'csharp-runner', 'java-runner', 'python-runner', 'pascal-runner', 'javascript-runner'];
+const computeNames = ['execution-worker', 'sql-worker', 'code-analyzer', 'image-analyzer', 'cpp-runner', 'csharp-runner', 'java-runner', 'python-runner', 'pascal-runner', 'javascript-runner', 'sql-postgres', 'sql-mysql'];
 
 export function nodeComputeStatus(node, snapshot) {
   const active = node.compute && node.enabled && !node.draining;
@@ -54,7 +54,7 @@ export function nodeComputeStatus(node, snapshot) {
     if (!computeNames.includes(base)) continue;
     const pods = (snapshot.pods || []).filter(p => p.namespace === w.namespace && p.nodeName === node.id &&
       !['Failed', 'Succeeded'].includes(p.phase) && (p.workloadName ? p.workloadName === w.name : p.ownerKind === 'ReplicaSet' && p.ownerName?.startsWith(w.name + '-')));
-    const configured = node.computeReplicas?.[base] ?? (w.desired > 0 ? w.desired : base === 'image-analyzer' ? 0 : ['execution-worker', 'sql-worker', 'code-analyzer', 'javascript-runner'].includes(base) ? 1 : 2);
+    const configured = node.computeReplicas?.[base] ?? (w.desired > 0 ? w.desired : base === 'image-analyzer' ? 0 : ['execution-worker', 'sql-worker', 'code-analyzer', 'javascript-runner', 'sql-postgres', 'sql-mysql'].includes(base) ? 1 : 2);
     const target = active ? configured : 0;
     const ready = eligible && target > 0 ? pods.filter(p => !p.deletionTimestamp && p.ready && p.phase === 'Running').length : 0;
     const settled = !!w.current && w.desired === target && w.ready === target && ready === target && pods.length === target;

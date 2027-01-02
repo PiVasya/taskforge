@@ -22,7 +22,7 @@ func validID(s string) bool { return idPattern.MatchString(s) && !strings.Contai
 
 // Keep this allowlist synchronized with the narrowly scoped RBAC. No generic
 // patch, exec, secret access, host mounts or infrastructure scaling endpoint.
-var computeNames = map[string]bool{"execution-worker": true, "sql-worker": true, "code-analyzer": true, "image-analyzer": true, "cpp-runner": true, "csharp-runner": true, "java-runner": true, "python-runner": true, "pascal-runner": true, "javascript-runner": true}
+var computeNames = map[string]bool{"execution-worker": true, "sql-worker": true, "code-analyzer": true, "image-analyzer": true, "cpp-runner": true, "csharp-runner": true, "java-runner": true, "python-runner": true, "pascal-runner": true, "javascript-runner": true, "sql-postgres": true, "sql-mysql": true}
 var fullAPI = []string{"identity-api", "education-api", "tasks-api", "solutions-api", "execution-api", "ai-api", "support-api", "minecraft-api", "files-api", "notifications-api", "observability-api", "front", "local-gateway"}
 
 type kubeClient struct {

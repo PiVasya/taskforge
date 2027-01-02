@@ -237,6 +237,14 @@ test('compute-only nodes join the same queues and headless pool; slot ownership 
   assert.equal(service.spec.internalTrafficPolicy,'Local',name);
   assert.equal(service.spec.trafficDistribution,undefined,name);
  }
+ const tuned=config();
+ tuned.nodes[1].computeReplicas['sql-mysql']=3;
+ tuned.nodes[1].computeReplicas['sql-postgres']=0;
+ const tunedM=buildClusterManifests(tuned,images);
+ assert.equal(tunedM.apps.find(o=>o.metadata.name==='sql-mysql--node-b').spec.replicas,3);
+ assert.equal(tunedM.apps.find(o=>o.metadata.name==='sql-postgres--node-b').spec.replicas,0);
+ tuned.nodes[1].computeReplicas['sql-mysql']=-1;
+ assert.throws(()=>buildClusterManifests(tuned,images),/Invalid per-node compute replicas/);
  const pool=m.apps.find(o=>o.kind==='Service'&&o.metadata.name==='cpp-runner-pool');
  assert.equal(pool.spec.clusterIP,'None');assert.deepEqual(pool.spec.selector,{app:'cpp-runner'});
  for(const o of computes.filter(o=>o.metadata.name.startsWith('execution-worker--'))){

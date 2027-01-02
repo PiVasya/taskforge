@@ -68,7 +68,7 @@ export function validateClusterOptions(c,images){
   assert(n.roles.database===configuredFullApi,'PostgreSQL must be enabled exactly on configured Full API nodes');
   if(n.computeReplicas!==undefined){
    assert(n.computeReplicas && !Array.isArray(n.computeReplicas),'computeReplicas must be an object');
-   for(const [name,count] of Object.entries(n.computeReplicas))assert(computeNames.has(name)&&Number.isInteger(count)&&count>=0&&count<=2147483647,'Invalid per-node compute replicas');
+   for(const [name,count] of Object.entries(n.computeReplicas))assert((computeNames.has(name)||sqlEngineNames.has(name))&&Number.isInteger(count)&&count>=0&&count<=2147483647,'Invalid per-node compute replicas');
   }
  }
  if(c.gatewayVpnPort!==undefined)assert(new Set(c.nodes.map(n=>n.vpnAddress)).size===c.nodes.length,'VPN IPs must be unique');

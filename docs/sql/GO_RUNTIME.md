@@ -91,7 +91,9 @@ cache. Shared datasets deduplicate materialization, not assignment expected answ
 Pool identity is the dataset content plus the physical runtime profile, so certified
 profile aliases share one materialization and one ready-sandbox pool. SQL sandbox
 engines run per compute node next to sql-worker with internalTrafficPolicy Local:
-the sandbox protocol never crosses nodes.
+the sandbox protocol never crosses nodes. They are ordinary per-node compute
+components and can be scaled or restarted from the cluster admin page like other
+compute workloads.
 
 The provider interface is independent of the engine. Reflink/COW/full-instance
 providers, SQL Server, engine sharding and active-active execution are not added by

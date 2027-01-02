@@ -47,7 +47,7 @@ internal static partial class ClusterControlModel
     internal static readonly HashSet<string> ComputeNames = new(StringComparer.Ordinal)
     {
         "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner",
-        "java-runner", "python-runner", "pascal-runner", "javascript-runner"
+        "java-runner", "python-runner", "pascal-runner", "javascript-runner", "sql-postgres", "sql-mysql"
     };
     [GeneratedRegex("^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")]
     private static partial Regex NodeIdRegex();

@@ -263,7 +263,7 @@ internal sealed partial class KubernetesClusterService
 
     internal async Task ApplyComputeReplicasAsync(string nodeId, string baseName, int replicas, CancellationToken ct)
     {
-        if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" }.Contains(baseName, StringComparer.Ordinal) ||
+        if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner", "sql-postgres", "sql-mysql" }.Contains(baseName, StringComparer.Ordinal) ||
             !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) || replicas < 0)
             throw new InvalidOperationException("Invalid compute workload request.");
         var path = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/{Uri.EscapeDataString(ComputeName(baseName, nodeId))}";
@@ -282,7 +282,7 @@ internal sealed partial class KubernetesClusterService
 
     internal async Task RestartComputeWorkloadAsync(string nodeId, string baseName, string restartMarker, CancellationToken ct)
     {
-        if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" }.Contains(baseName, StringComparer.Ordinal) ||
+        if (!new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner", "sql-postgres", "sql-mysql" }.Contains(baseName, StringComparer.Ordinal) ||
             !Regex.IsMatch(nodeId, @"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\z", RegexOptions.CultureInvariant) ||
             !Regex.IsMatch(restartMarker, @"\A[a-f0-9]{32}\z", RegexOptions.CultureInvariant))
             throw new InvalidOperationException("Invalid compute restart request.");
@@ -305,7 +305,7 @@ internal sealed partial class KubernetesClusterService
         CancellationToken ct)
     {
         var pathPrefix = $"apis/apps/v1/namespaces/{Uri.EscapeDataString(_namespaces[0])}/deployments/";
-        foreach (var baseName in new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner" })
+        foreach (var baseName in new[] { "execution-worker", "sql-worker", "code-analyzer", "image-analyzer", "cpp-runner", "csharp-runner", "java-runner", "python-runner", "pascal-runner", "javascript-runner", "sql-postgres", "sql-mysql" })
         {
             var name = ComputeName(baseName, nodeId);
             JsonElement workload;

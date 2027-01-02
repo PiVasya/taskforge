@@ -103,14 +103,17 @@ public sealed class ComputeAdmissionTests
         Assert.False(await api.Allowed(api.Access with { Subscribe = true }));
     }
 
-    [Fact]
-    public void SnapshotShowsUnobservedDeploymentAndPodOwner()
+    [Theory]
+    [InlineData("sql-worker")]
+    [InlineData("sql-mysql")]
+    [InlineData("sql-postgres")]
+    public void SnapshotShowsUnobservedDeploymentAndPodOwner(string name)
     {
-        using var api = new Inventory("sql-worker");
+        using var api = new Inventory(name);
         var workload = KubernetesClusterService.ParseWorkload(JsonSerializer.SerializeToElement(api.Deployment), "Deployment");
         Assert.False(workload.Current);
         Assert.Equal("fedora", workload.NodeId);
-        Assert.Equal("sql-worker", workload.ComputeBase);
+        Assert.Equal(name, workload.ComputeBase);
         Assert.Equal(workload.Name, KubernetesClusterService.ParsePod(JsonSerializer.SerializeToElement(api.Pod)).WorkloadName);
         api.Deployment["status"]!["observedGeneration"] = 9;
         Assert.True(KubernetesClusterService.ParseWorkload(JsonSerializer.SerializeToElement(api.Deployment), "Deployment").Current);

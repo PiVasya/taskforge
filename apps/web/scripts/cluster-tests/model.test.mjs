@@ -67,6 +67,19 @@ test('compute status requires controller confirmation and matching live pods on 
   assert.equal(status().settled, true);
 });
 
+test('sql sandbox engines appear as per-node compute components', () => {
+  const node = { id: 'a', enabled: true, compute: true, appliedRoles: { ready: true, schedulable: true, compute: true } };
+  const dep = { namespace: 'tf', kind: 'Deployment', name: 'sql-mysql--a', computeBase: 'sql-mysql', nodeId: 'a', ready: 1, desired: 1, current: true };
+  const pod = { namespace: 'tf', nodeName: 'a', workloadName: dep.name, phase: 'Running', ready: true };
+  const snapshot = { appNamespace: 'tf', workloads: [dep], pods: [pod] };
+  const rows = model.nodeComputeStatus(node, snapshot);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].base, 'sql-mysql');
+  assert.equal(rows[0].target, 1);
+  assert.equal(rows[0].status, 'Готово');
+  assert.equal(rows[0].settled, true);
+});
+
 test('etcd counts votes, excludes learners and blocks unsafe leader changes', () => {
   const members = [{ healthy: true, leader: true }, { healthy: true }, { healthy: false }, { learner: true, healthy: true }];
   const summary = model.etcdSummary(members);
