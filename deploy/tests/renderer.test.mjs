@@ -511,3 +511,48 @@ test('host node metrics egress is limited to configured private node addresses',
  assert.ok(pod.containers[0].volumeMounts.some(v=>v.name==='host-node-metrics-token'&&v.mountPath==='/var/run/secrets/taskforge-host-node'&&v.readOnly));
  assert.ok(!pod.containers[0].env.some(e=>e.name==='KubernetesTelemetry__HostNodeMetricsToken'));
 });
+
+
+test('Full API schedules an HTTPS endpoint without pinning a node, host certificate or a NodePort',()=>{
+ const c=config();
+ assert.ok(!all(buildClusterManifests(c,images)).some(o=>o.metadata.name==='public-https'));
+ Object.assign(c,{publicEdge:true,vpnInterface:'wg-taskforge',podCIDR:'10.52.0.0/16'});
+ const files=buildClusterManifests(c,images);
+ const pick=(kind,name)=>files.web.find(o=>o.kind===kind&&o.metadata.name===name);
+ const spec=pod(pick('DaemonSet','public-https'));
+ assert.deepEqual(spec.nodeSelector,{'taskforge.io/cluster-id':c.clusterId,'taskforge.io/member':'true','taskforge.io/full-api':'true'});
+ assert.equal(spec.automountServiceAccountToken,false);
+ assert.equal(spec.hostNetwork,true);
+ assert.ok(spec.volumes.every(v=>!v.hostPath));
+ assert.deepEqual(spec.containers[0].ports.map(p=>p.hostPort),[80,443]);
+ assert.equal(spec.containers[0].securityContext.allowPrivilegeEscalation,false);
+ assert.equal(spec.containers[0].securityContext.readOnlyRootFilesystem,true);
+ assert.ok(spec.containers[0].image.includes('@sha256:'));
+ assert.ok(!spec.containers[0].securityContext.capabilities.add.includes('NET_ADMIN'));
+ const secret=spec.volumes.find(v=>v.name==='tls').secret;
+ assert.equal(secret.secretName,pick('Certificate','public-https').spec.secretName);
+ assert.equal(secret.optional,true);
+ assert.deepEqual(pick('Certificate','public-https').spec.dnsNames,['stage.taskforge.example']);
+ const solver=pick('Issuer','public-https').spec.acme.solvers[0].http01.ingress;
+ assert.deepEqual(solver.podTemplate.metadata.labels,pick('Service','public-https-acme').spec.selector);
+ assert.equal(solver.serviceType,'ClusterIP');
+ const policy=pick('NetworkPolicy','public-https-acme').spec;
+ assert.deepEqual(policy.podSelector.matchLabels,solver.podTemplate.metadata.labels);
+ assert.deepEqual(policy.ingress,[{from:[{ipBlock:{cidr:c.podCIDR}}],ports:[{protocol:'TCP',port:8089}]}]);
+ assert.equal(pick('Service','local-gateway').spec.internalTrafficPolicy,'Local');
+ assert.ok(!all(files).some(o=>o.kind==='Service'&&o.spec.ports.some(p=>p.nodePort)));
+ const conf=pick('ConfigMap','public-https').data['nginx.conf'];
+ assert.match(conf,/proxy_set_header X-Forwarded-For \$remote_addr;/);
+ assert.match(conf,/if \(\$host != stage\.taskforge\.example\) \{ return 410;/);
+ assert.ok(!conf.includes('10.80.0.1'));
+ const args=pod(pick('DaemonSet','local-gateway')).containers[0].args[0];
+ assert.match(args,/ip -4 route show default/);
+ assert.match(args,/s\/__EDGE_BRIDGE__\/\$TF_BRIDGE/);
+ const scaled=structuredClone(c);
+ scaled.nodes.push({name:'node-new',vpnAddress:'10.80.0.9',roles:{fullApi:true,compute:false,database:true}});
+ const next=buildClusterManifests(scaled,images);
+ assert.deepEqual(next.web.find(o=>o.kind==='DaemonSet'&&o.metadata.name==='public-https'),pick('DaemonSet','public-https'));
+ for(const change of [{gatewayProxyCidrs:['10.80.0.2/32']},{publicUrl:'http://localhost'},{publicEdge:{node:'old'}},{gatewayNodePort:30080}]){
+  assert.throws(()=>buildClusterManifests({...c,...change},images),/publicEdge/);
+ }
+});

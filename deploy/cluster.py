@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from config import effective, labels, load, load_images, node, require
 from enforce import discover, execute
+from edge_firewall import install as install_edge_firewall
 from kube import Kube
 from secrets import Secrets, private, write_private
 
@@ -370,6 +371,7 @@ def ensure_host_network(c, n):
     ensure_ufw_flannel(c, n)
     ensure_ufw_control_plane(c, n)
     ensure_firewalld_pod_mesh(c)
+    install_edge_firewall(c, n)
 
 
 def setup_kubeconfig(c):

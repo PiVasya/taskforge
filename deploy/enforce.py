@@ -50,8 +50,15 @@ def plan(desired, observed, app_namespace, db_namespace):
     desired = [copy.deepcopy(x) for x in desired]
     desired_keys = {key(x) for x in desired}
     desired_uids = {x["uid"] for x in observed if key(x) in desired_keys and x.get("uid")}
+    edge_cert_uids = {x["uid"] for x in observed if key(x) in desired_keys and x.get("uid")
+                      and x["apiVersion"] == "cert-manager.io/v1" and x["kind"] == "Certificate"
+                      and x["name"] == "public-https" and x.get("namespace") == app_namespace}
     desired_services = {x["name"] for x in desired if x["kind"] == "Service" and x.get("namespace") == app_namespace}
     by_uid = {x.get("uid"): x for x in observed if x.get("uid")}
+    if edge_cert_uids:
+        desired_services.update(x["name"] for x in observed if x["kind"] == "Service"
+                                and x.get("namespace") == app_namespace
+                                and owned_by_desired(x, by_uid, edge_cert_uids))
     deletes, conflicts, generated, protected = [], [], [], []
     for item in observed:
         identity = key(item)
@@ -65,6 +72,11 @@ def plan(desired, observed, app_namespace, db_namespace):
             continue
         if (kind, name) in EXTERNAL or kind == "Event":
             generated.append({**public(item), "reason": "explicit platform default or event"})
+            continue
+        # Keep transient HTTP-01 resources only while tied to our actual Certificate UID.
+        if (kind in {"CertificateRequest", "Order", "Challenge", "Ingress", "Pod", "Service", "EndpointSlice"}
+                and edge_cert_uids and owned_by_desired(item, by_uid, edge_cert_uids)):
+            generated.append({**public(item), "reason": "cert-manager child of the public HTTPS certificate"})
             continue
         if kind in CHILD_DELETE and owned_by_desired(item, by_uid, desired_uids):
             generated.append({**public(item), "reason": "controller owner UID chain reaches desired workload"})

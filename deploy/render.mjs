@@ -2,6 +2,7 @@
 // One Kubernetes API, namespace and service network. Reuse the reviewed runtime
 // templates so the single-cluster path does not fork sandbox/security settings.
 import fs from 'node:fs';
+import {configureLocalGateway,publicEdgeResources,validatePublicEdge} from './public-edge.mjs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {isIP} from 'node:net';
@@ -97,6 +98,7 @@ export function validateClusterOptions(c,images){
  assert(!url.username&&!url.password&&!url.search&&!url.hash&&url.pathname==='/'&&
   (url.protocol==='https:' || (url.protocol==='http:'&&['127.0.0.1','localhost','[::1]'].includes(url.hostname))),'publicUrl must be HTTPS (HTTP only for loopback)');
  if(c.gatewayVpnPort!==undefined)assert(url.protocol==='http:'&&['127.0.0.1','localhost'].includes(url.hostname),'VPN HTTP access is for an isolated loopback-configured lab only');
+ validatePublicEdge(c);
  const proxyCidrs=c.gatewayProxyCidrs??[];
  assert(Array.isArray(proxyCidrs)&&proxyCidrs.every(privateIpv4Cidr)&&new Set(proxyCidrs).size===proxyCidrs.length,
   'gatewayProxyCidrs must contain unique private IPv4 CIDRs');
@@ -546,13 +548,19 @@ export function buildClusterManifests(config,imageMap){
  const gateway=files.web.find(x=>x.kind==='DaemonSet'&&x.metadata.name==='local-gateway');
  const gatewayConfig=files.web.find(x=>x.kind==='ConfigMap'&&x.metadata.name==='local-gateway-config');
  const rawSite=rebase(renderGatewayConfig(minecraftEnabled,true),config);
- const site=configuredGateway(rawSite,config.publicUrl,config.gatewayProxyCidrs||[]);
+ const site=configuredGateway(rawSite,config.publicUrl,config.publicEdge?
+  ['__EDGE_HOST__/32','__EDGE_BRIDGE__/32']:(config.gatewayProxyCidrs||[]));
  // The ordinary gateway DaemonSet uses its own node identity from the
  // Downward API. VPN gateways render the same header as a fixed literal.
  const gatewayContainer=podOf(gateway).containers[0];
  gatewayContainer.env=[...(gatewayContainer.env||[]),{name:'TASKFORGE_SESSION_SITE',valueFrom:{fieldRef:{fieldPath:'spec.nodeName'}}}];
  gatewayContainer.args[0]=gatewayContainer.args[0].replace('sed "s/__DNS__/$DNS/g"',
   'case "$TASKFORGE_SESSION_SITE" in \'\'|*[!a-z0-9-]*) exit 1 ;; esac; sed "s/__DNS__/$DNS/g; s/__TF_SESSION_SITE__/$TASKFORGE_SESSION_SITE/g"');
+ if(config.publicEdge){
+  configureLocalGateway(files,gatewayContainer);
+  gatewayConfig.metadata.name='local-gateway-config-auto';
+  podOf(gateway).volumes.find(v=>v.name==='gateway-config').configMap.name=gatewayConfig.metadata.name;
+ }
  gatewayConfig.data['site.conf']=site;
  gateway.spec.template.metadata.annotations['taskforge.io/gateway-config-sha256']=createHash('sha256').update(site).digest('hex');
  if(config.gatewayVpnPort!==undefined){
@@ -583,7 +591,7 @@ export function buildClusterManifests(config,imageMap){
   assert(Number.isInteger(config.gatewayNodePort)&&config.gatewayNodePort>=30000&&config.gatewayNodePort<=32767,'Invalid gatewayNodePort');
   const service=files.web.find(x=>x.kind==='Service'&&x.metadata.name==='local-gateway');
   service.spec.type='NodePort';service.spec.externalTrafficPolicy='Local';service.spec.ports[0].nodePort=config.gatewayNodePort;
-  const allowed=[...config.nodes.filter(n=>n.roles.fullApi).map(n=>n.vpnAddress+'/32'),...(config.gatewayProxyCidrs||[])];
+  const allowed=[...new Set([...config.nodes.filter(n=>n.roles.fullApi).map(n=>n.vpnAddress+'/32'),...(config.gatewayProxyCidrs||[])])];
   files.infra.push({apiVersion:'networking.k8s.io/v1',kind:'NetworkPolicy',metadata:{name:'gateway-http-ingress',namespace:config.namespace},
    spec:{podSelector:{matchLabels:{app:'local-gateway'}},policyTypes:['Ingress'],ingress:[{from:allowed.map(cidr=>({ipBlock:{cidr}})),ports:[{protocol:'TCP',port:8080}]}]}});
  }
@@ -645,6 +653,7 @@ export function buildClusterManifests(config,imageMap){
   job.metadata.name=job.metadata.name.replace(/-lab1$/,`-${config.releaseId}`);
   job.spec.template.spec.nodeSelector={[member]:'true','taskforge.io/full-api':'true'};
  }
+ files.web.push(...publicEdgeResources(config));
  for(const object of [...files.infra,...files.jobs,...files.apps,...files.web]){
   object.metadata.labels={...(object.metadata.labels||{}),'taskforge.io/cluster':config.clusterName};
   if(object.metadata.labels['taskforge.io/release'])object.metadata.labels['taskforge.io/release']=config.releaseId;

@@ -27,6 +27,16 @@ class ConfigTests(unittest.TestCase):
         path.write_text(json.dumps(value))
         return load(path)
 
+    def test_automatic_edge_requires_https_and_no_manual_ports(self):
+        value = copy.deepcopy(self.base)
+        value.update(publicUrl="https://stage.taskforge.example", publicEdge=True)
+        self.assertTrue(self.write(value)["publicEdge"])
+        for bad in [{"publicUrl": "http://127.0.0.1"}, {"publicUrl": "https://example.com:8443"},
+                    {"publicEdge": {"node": "static"}}, {"gatewayProxyCidrs": ["10.80.0.2/32"]},
+                    {"gatewayNodePort": 30080, "gatewayProxyCidrs": ["10.80.0.2/32"]}]:
+            with self.assertRaises(ValueError):
+                self.write({**value, **bad})
+
     def test_effective_roles_do_not_rewrite_configuration(self):
         c = self.write(copy.deepcopy(self.base))
         c["nodes"][1]["computeReplicas"] = {"python-runner": 4}

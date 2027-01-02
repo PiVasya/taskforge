@@ -133,6 +133,12 @@ def load(path):
     if "gatewayNodePort" in c:
         require(type(c["gatewayNodePort"]) is int and 30000 <= c["gatewayNodePort"] <= 32767 and proxy_cidrs,
                 "gatewayNodePort requires a valid port and gatewayProxyCidrs")
+    require(type(c.get("publicEdge", False)) is bool, "publicEdge must be a boolean")
+    if c.get("publicEdge"):
+        require("gatewayNodePort" not in c and "gatewayVpnPort" not in c and not proxy_cidrs and
+                public.scheme == "https" and public.port in (None, 443) and
+                re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", public.hostname),
+                "publicEdge requires an HTTPS hostname without manual gateway ports or proxy ranges")
     database = c.get("database", {})
     require(database.get("engine") == "pgedge" and database.get("mode") == "new",
             "The only supported database topology is a new scalable pgEdge/Spock mesh with at least two primaries")

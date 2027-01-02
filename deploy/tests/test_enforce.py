@@ -17,6 +17,20 @@ def obj(kind, name, uid, namespace="taskforge-v2", api="apps/v1", resource="depl
 
 
 class EnforceTests(unittest.TestCase):
+    def test_http01_ownership_chain_is_anchored_to_the_desired_certificate(self):
+        root = obj("Certificate", "public-https", "cert", api="cert-manager.io/v1")
+        children = [obj("CertificateRequest", "request", "req", owners=[{"uid": "cert"}], api="cert-manager.io/v1"),
+                    obj("Order", "order", "ord", owners=[{"uid": "req"}], api="acme.cert-manager.io/v1"),
+                    obj("Challenge", "challenge", "acme", owners=[{"uid": "ord"}], api="acme.cert-manager.io/v1"),
+                    obj("Service", "solver", "serv", owners=[{"uid": "acme"}], api="v1", resource="services"),
+                    obj("Endpoints", "solver", "ends", api="v1", resource="endpoints"),
+                    obj("Pod", "solver", "pod", owners=[{"uid": "acme"}], api="v1", resource="pods")]
+        orphan = obj("Pod", "stale", "old", owners=[{"uid": "missing"}], api="v1", resource="pods")
+        result = plan([root], [root, *children, orphan], "taskforge-v2", "taskforge-v2-db")
+        self.assertTrue(result["executable"])
+        self.assertEqual(len(result["generated"]), len(children))
+        self.assertEqual([x["name"] for x in result["delete"]], ["stale"])
+
     def test_two_extra_redis_roots_are_physically_deleted(self):
         desired = [obj("Deployment", "cache-redis-expected", "want", resource="deployments")]
         observed = [obj("Deployment", "cache-redis-expected", "want", resource="deployments"),
