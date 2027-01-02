@@ -86,8 +86,18 @@ func ValidatePayload(job Job, profile Profile) error {
 	}
 	return nil
 }
+
+// runtimePoolPayload binds pool lookups to the physical runtime profile rather
+// than to the certified alias carried by the job. The alias still identifies the
+// assignment contract, queue target and expected artifact, but it must not split
+// the disposable dataset cache into per-alias copies.
+func runtimePoolPayload(p Payload, runtimeProfile Profile) Payload {
+	out := p
+	out.Profile = runtimeProfile
+	return out
+}
 func (r *JobRunner) executeOnce(ctx context.Context, a EngineAdapter, p Payload, runtimeProfile Profile, source string) (snapshot Snapshot, err error) {
-	lease, e := r.Pool.Acquire(ctx, a, p)
+	lease, e := r.Pool.Acquire(ctx, a, runtimePoolPayload(p, runtimeProfile))
 	if e != nil {
 		return EmptySnapshot(), e
 	}
@@ -174,7 +184,7 @@ func (r *JobRunner) Run(ctx context.Context, job Job, a EngineAdapter, profile P
 		r.Metrics.Inc("sql_queue_wait_seconds_count", a.Engine(), 1)
 	}
 	if job.Kind == "sql-materialize" {
-		if err = r.Pool.Warm(ctx, a, p); err != nil {
+		if err = r.Pool.Warm(ctx, a, runtimePoolPayload(p, runtimeProfile)); err != nil {
 			return
 		}
 		datasetValid = true

@@ -129,7 +129,7 @@ func (w *Worker) maintain(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				a, profile, _, release, e := w.Registry.Acquire(target)
+				a, profile, runtimeProfile, release, e := w.Registry.Acquire(target)
 				if e != nil {
 					success = false
 					break
@@ -139,7 +139,7 @@ func (w *Worker) maintain(ctx context.Context) {
 					success = false
 					break
 				}
-				e = w.Pool.Warm(ctx, a, p)
+				e = w.Pool.Warm(ctx, a, runtimePoolPayload(p, runtimeProfile))
 				release()
 				if e != nil {
 					success = false

@@ -718,129 +718,187 @@ func inspectMySQL(s MetadataSession) (Schema, error) {
 	if len(rows) > 64 {
 		return out, OutputLimit()
 	}
+	// Read the metadata once per information_schema table and group rows locally.
+	// Issuing the same metadata queries once per sandbox table multiplied network
+	// round trips and server-side information_schema joins by the table count,
+	// which is fatal when the worker and the engine sit on different nodes.
+	type tableMeta struct {
+		columns []map[string]any
+		cons    map[string][][]native.Value
+		keys    []string
+		indexes []map[string]any
+		im      map[string]int
+	}
+	metas := map[string]*tableMeta{}
+	hasChecks, hasViews := false, false
 	for _, r := range rows {
 		if len(r) != 2 {
 			return out, Unavailable("Invalid MySQL metadata.")
 		}
 		name, kind := sVal(r[0]), sVal(r[1])
-		where := " TABLE_SCHEMA=DATABASE() AND TABLE_NAME=" + textLiteral(name)
-		colRows, e := s.Meta("SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,EXTRA,COLLATION_NAME,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE" + where + " ORDER BY ORDINAL_POSITION")
-		if e != nil {
-			return out, e
+		metas[name] = &tableMeta{columns: []map[string]any{}, cons: map[string][][]native.Value{}, keys: []string{}, indexes: []map[string]any{}, im: map[string]int{}}
+		if kind == "VIEW" {
+			hasViews = true
 		}
-		if len(colRows) > 256 {
+	}
+	if len(metas) == 0 {
+		return out, nil
+	}
+	colRows, e := s.Meta("SELECT TABLE_NAME,COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,EXTRA,COLLATION_NAME,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() ORDER BY TABLE_NAME,ORDINAL_POSITION")
+	if e != nil {
+		return out, e
+	}
+	colCounts := map[string]int{}
+	for _, c := range colRows {
+		if len(c) != 8 {
+			return out, Unavailable("Invalid MySQL column metadata.")
+		}
+		m := metas[sVal(c[0])]
+		if m == nil {
+			// A table dropped between the listing and this batched read must not
+			// reappear in the inspected schema.
+			continue
+		}
+		name := sVal(c[0])
+		colCounts[name]++
+		if colCounts[name] > 256 {
 			return out, OutputLimit()
 		}
-		columns := []map[string]any{}
-		for _, c := range colRows {
-			if len(c) != 7 {
-				return out, Unavailable("Invalid MySQL column metadata.")
-			}
-			if sVal(c[6]) != "" {
-				return out, Fail("SQL_SCHEMA_UNSUPPORTED", "Generated columns need an advanced schema profile.")
-			}
-			item := TypeInfo(sVal(c[1]))
-			extra := strings.ToLower(sVal(c[4]))
-			item["name"] = sVal(c[0])
-			item["nullable"] = sVal(c[2]) == "YES"
-			item["default"] = nullableText(c[3])
-			if strings.Contains(extra, "default_generated") {
-				item["default"] = nullableExpr(c[3])
-			}
-			item["identity"] = strings.Contains(extra, "auto_increment")
-			item["extra"] = strings.TrimSpace(strings.ReplaceAll(extra, "default_generated", ""))
-			item["collation"] = nullableText(c[5])
-			columns = append(columns, item)
+		if sVal(c[7]) != "" {
+			return out, Fail("SQL_SCHEMA_UNSUPPORTED", "Generated columns need an advanced schema profile.")
 		}
-		cons, e := s.Meta(`SELECT tc.CONSTRAINT_NAME,tc.CONSTRAINT_TYPE,kcu.COLUMN_NAME,kcu.REFERENCED_TABLE_NAME,kcu.REFERENCED_COLUMN_NAME,rc.DELETE_RULE,rc.UPDATE_RULE FROM information_schema.TABLE_CONSTRAINTS tc LEFT JOIN information_schema.KEY_COLUMN_USAGE kcu ON kcu.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND kcu.TABLE_NAME=tc.TABLE_NAME AND kcu.CONSTRAINT_NAME=tc.CONSTRAINT_NAME LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND rc.TABLE_NAME=tc.TABLE_NAME AND rc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME=` + textLiteral(name) + ` ORDER BY tc.CONSTRAINT_NAME,kcu.ORDINAL_POSITION`)
+		item := TypeInfo(sVal(c[2]))
+		extra := strings.ToLower(sVal(c[5]))
+		item["name"] = sVal(c[1])
+		item["nullable"] = sVal(c[3]) == "YES"
+		item["default"] = nullableText(c[4])
+		if strings.Contains(extra, "default_generated") {
+			item["default"] = nullableExpr(c[4])
+		}
+		item["identity"] = strings.Contains(extra, "auto_increment")
+		item["extra"] = strings.TrimSpace(strings.ReplaceAll(extra, "default_generated", ""))
+		item["collation"] = nullableText(c[6])
+		m.columns = append(m.columns, item)
+	}
+	cons, e := s.Meta(`SELECT tc.TABLE_NAME,tc.CONSTRAINT_NAME,tc.CONSTRAINT_TYPE,kcu.COLUMN_NAME,kcu.REFERENCED_TABLE_NAME,kcu.REFERENCED_COLUMN_NAME,rc.DELETE_RULE,rc.UPDATE_RULE FROM information_schema.TABLE_CONSTRAINTS tc LEFT JOIN information_schema.KEY_COLUMN_USAGE kcu ON kcu.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND kcu.TABLE_NAME=tc.TABLE_NAME AND kcu.CONSTRAINT_NAME=tc.CONSTRAINT_NAME LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc ON rc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND rc.TABLE_NAME=tc.TABLE_NAME AND rc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() ORDER BY tc.TABLE_NAME,tc.CONSTRAINT_NAME,kcu.ORDINAL_POSITION`)
+	if e != nil {
+		return out, e
+	}
+	for _, c := range cons {
+		if len(c) != 8 {
+			return out, Unavailable("Invalid MySQL constraint metadata.")
+		}
+		m := metas[sVal(c[0])]
+		if m == nil {
+			continue
+		}
+		key := sVal(c[1]) + "\x00" + sVal(c[2])
+		if _, ok := m.cons[key]; !ok {
+			m.keys = append(m.keys, key)
+		}
+		m.cons[key] = append(m.cons[key], c)
+		if sVal(c[2]) == "CHECK" {
+			hasChecks = true
+		}
+	}
+	checkDefinitions := map[string][]native.Value{}
+	if hasChecks {
+		checkRows, e := s.Meta("SELECT tc.TABLE_NAME,cc.CONSTRAINT_NAME,cc.CHECK_CLAUSE,tc.ENFORCED FROM information_schema.CHECK_CONSTRAINTS cc JOIN information_schema.TABLE_CONSTRAINTS tc ON tc.CONSTRAINT_SCHEMA=cc.CONSTRAINT_SCHEMA AND tc.CONSTRAINT_NAME=cc.CONSTRAINT_NAME WHERE cc.CONSTRAINT_SCHEMA=DATABASE()")
 		if e != nil {
 			return out, e
 		}
-		groups := map[string][][]native.Value{}
-		keys := []string{}
-		for _, c := range cons {
-			if len(c) != 7 {
-				return out, Unavailable("Invalid MySQL constraint metadata.")
+		for _, row := range checkRows {
+			if len(row) != 4 {
+				return out, Unavailable("Missing MySQL check definition.")
 			}
-			key := sVal(c[0]) + "\x00" + sVal(c[1])
-			if _, ok := groups[key]; !ok {
-				keys = append(keys, key)
-			}
-			groups[key] = append(groups[key], c)
+			checkDefinitions[sVal(row[0])+"\x00"+sVal(row[1])] = row
 		}
+	}
+	ix, e := s.Meta("SELECT TABLE_NAME,INDEX_NAME,NON_UNIQUE,COLUMN_NAME,COLLATION,SUB_PART,EXPRESSION,IS_VISIBLE,INDEX_TYPE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND INDEX_NAME<>'PRIMARY' ORDER BY TABLE_NAME,INDEX_NAME,SEQ_IN_INDEX")
+	if e != nil {
+		return out, e
+	}
+	for _, r := range ix {
+		if len(r) != 9 {
+			return out, Unavailable("Invalid MySQL index metadata.")
+		}
+		m := metas[sVal(r[0])]
+		if m == nil {
+			continue
+		}
+		idxName := sVal(r[1])
+		at, ok := m.im[idxName]
+		if !ok {
+			at = len(m.indexes)
+			m.im[idxName] = at
+			m.indexes = append(m.indexes, map[string]any{"name": idxName, "unique": !bVal(r[2]), "parts": []map[string]any{}})
+		}
+		var prefix any
+		if !r[5].Null {
+			prefix = iVal(r[5])
+		}
+		part := map[string]any{"column": nullableText(r[3]), "order": nullableText(r[4]), "prefix": prefix, "expression": nullableExpr(r[6]), "visible": sVal(r[7]) == "YES", "indexType": sVal(r[8])}
+		m.indexes[at]["parts"] = append(m.indexes[at]["parts"].([]map[string]any), part)
+	}
+	viewDefinitions := map[string][]native.Value{}
+	if hasViews {
+		views, e := s.Meta("SELECT TABLE_NAME,VIEW_DEFINITION,CHECK_OPTION,IS_UPDATABLE,SECURITY_TYPE FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE()")
+		if e != nil {
+			return out, e
+		}
+		for _, v := range views {
+			if len(v) != 5 {
+				return out, Unavailable("Missing MySQL view definition.")
+			}
+			viewDefinitions[sVal(v[0])] = v
+		}
+	}
+	for _, r := range rows {
+		name, kind := sVal(r[0]), sVal(r[1])
+		m := metas[name]
 		pk := []string{}
 		primary := ""
 		unique, foreign, checks := []map[string]any{}, []map[string]any{}, []map[string]any{}
-		for _, key := range keys {
-			g := groups[key]
-			cname, ctype := sVal(g[0][0]), sVal(g[0][1])
+		for _, key := range m.keys {
+			g := m.cons[key]
+			cname, ctype := sVal(g[0][1]), sVal(g[0][2])
 			cols, refs := []any{}, []any{}
 			for _, c := range g {
-				cols = append(cols, nullableText(c[2]))
-				refs = append(refs, nullableText(c[4]))
+				cols = append(cols, nullableText(c[3]))
+				refs = append(refs, nullableText(c[5]))
 			}
 			switch ctype {
 			case "PRIMARY KEY":
 				for _, c := range g {
-					pk = append(pk, sVal(c[2]))
+					pk = append(pk, sVal(c[3]))
 				}
 				primary = cname
 			case "UNIQUE":
 				unique = append(unique, map[string]any{"name": cname, "columns": cols})
 			case "FOREIGN KEY":
-				foreign = append(foreign, map[string]any{"name": cname, "columns": cols, "referenceTable": sVal(g[0][3]), "referenceColumns": refs, "onDelete": strings.ReplaceAll(strings.ToLower(sVal(g[0][5])), " ", "_"), "onUpdate": strings.ReplaceAll(strings.ToLower(sVal(g[0][6])), " ", "_")})
+				foreign = append(foreign, map[string]any{"name": cname, "columns": cols, "referenceTable": sVal(g[0][4]), "referenceColumns": refs, "onDelete": strings.ReplaceAll(strings.ToLower(sVal(g[0][6])), " ", "_"), "onUpdate": strings.ReplaceAll(strings.ToLower(sVal(g[0][7])), " ", "_")})
 			case "CHECK":
-				check, e := s.Meta("SELECT cc.CHECK_CLAUSE,tc.ENFORCED FROM information_schema.CHECK_CONSTRAINTS cc JOIN information_schema.TABLE_CONSTRAINTS tc ON tc.CONSTRAINT_SCHEMA=cc.CONSTRAINT_SCHEMA AND tc.CONSTRAINT_NAME=cc.CONSTRAINT_NAME WHERE cc.CONSTRAINT_SCHEMA=DATABASE() AND cc.CONSTRAINT_NAME=" + textLiteral(cname))
-				if e != nil {
-					return out, e
-				}
-				if len(check) != 1 || len(check[0]) != 2 {
+				check, ok := checkDefinitions[name+"\x00"+cname]
+				if !ok {
 					return out, Unavailable("Missing MySQL check definition.")
 				}
-				checks = append(checks, map[string]any{"name": cname, "expression": Expression(sVal(check[0][0])), "enforced": sVal(check[0][1]) == "YES"})
+				checks = append(checks, map[string]any{"name": cname, "expression": Expression(sVal(check[2])), "enforced": sVal(check[3]) == "YES"})
 			default:
 				return out, Fail("SQL_SCHEMA_UNSUPPORTED", "Unsupported MySQL constraint kind.")
 			}
-		}
-		ix, e := s.Meta("SELECT INDEX_NAME,NON_UNIQUE,COLUMN_NAME,COLLATION,SUB_PART,EXPRESSION,IS_VISIBLE,INDEX_TYPE FROM information_schema.STATISTICS WHERE" + where + " AND INDEX_NAME<>'PRIMARY' ORDER BY INDEX_NAME,SEQ_IN_INDEX")
-		if e != nil {
-			return out, e
-		}
-		indexes := []map[string]any{}
-		im := map[string]int{}
-		for _, r := range ix {
-			if len(r) != 8 {
-				return out, Unavailable("Invalid MySQL index metadata.")
-			}
-			idxName := sVal(r[0])
-			at, ok := im[idxName]
-			if !ok {
-				at = len(indexes)
-				im[idxName] = at
-				indexes = append(indexes, map[string]any{"name": idxName, "unique": !bVal(r[1]), "parts": []map[string]any{}})
-			}
-			var prefix any
-			if !r[4].Null {
-				prefix = iVal(r[4])
-			}
-			part := map[string]any{"column": nullableText(r[2]), "order": nullableText(r[3]), "prefix": prefix, "expression": nullableExpr(r[5]), "visible": sVal(r[6]) == "YES", "indexType": sVal(r[7])}
-			indexes[at]["parts"] = append(indexes[at]["parts"].([]map[string]any), part)
 		}
 		tableKind := "table"
 		if kind == "VIEW" {
 			tableKind = "view"
 		}
-		t := map[string]any{"name": name, "kind": tableKind, "columns": columns, "primaryKey": pk, "foreignKeys": foreign, "unique": unique, "indexes": indexes, "checks": checks, "primaryKeyName": optionalName(primary)}
+		t := map[string]any{"name": name, "kind": tableKind, "columns": m.columns, "primaryKey": pk, "foreignKeys": foreign, "unique": unique, "indexes": m.indexes, "checks": checks, "primaryKeyName": optionalName(primary)}
 		if kind == "VIEW" {
-			v, e := s.Meta("SELECT VIEW_DEFINITION,CHECK_OPTION,IS_UPDATABLE,SECURITY_TYPE FROM information_schema.VIEWS WHERE" + where)
-			if e != nil {
-				return out, e
-			}
-			if len(v) != 1 || len(v[0]) != 4 {
+			v, ok := viewDefinitions[name]
+			if !ok {
 				return out, Unavailable("Missing MySQL view definition.")
 			}
-			t["viewDefinition"] = Expression(sVal(v[0][0]))
-			t["options"] = map[string]any{"checkOption": sVal(v[0][1]), "updatable": sVal(v[0][2]), "securityType": sVal(v[0][3])}
+			t["viewDefinition"] = Expression(sVal(v[1]))
+			t["options"] = map[string]any{"checkOption": sVal(v[2]), "updatable": sVal(v[3]), "securityType": sVal(v[4])}
 		}
 		out.Tables = append(out.Tables, t)
 	}

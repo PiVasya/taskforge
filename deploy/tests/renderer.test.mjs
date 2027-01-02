@@ -219,7 +219,8 @@ test('database role is coupled to Full API and storage requires a local primary'
 test('compute-only nodes join the same queues and headless pool; slot ownership is per physical node',()=>{
  const m=buildClusterManifests(config(),images);
  const computes=m.apps.filter(o=>o.kind==='Deployment'&&o.metadata.labels?.['taskforge.io/component']);
- assert.equal(computes.length,3*EXECUTION_IMAGES.length);
+ // EXECUTION_IMAGES plus the two disposable SQL sandbox engines per node.
+ assert.equal(computes.length,3*(EXECUTION_IMAGES.length+2));
  for(const n of config().nodes)for(const base of EXECUTION_IMAGES){
   const d=computes.find(o=>o.metadata.name===workloadName(base,n.name));
   assert.ok(d);assert.deepEqual(onlyNode(d),[n.name]);
@@ -227,6 +228,15 @@ test('compute-only nodes join the same queues and headless pool; slot ownership 
   assert.equal(d.spec.selector.matchLabels['taskforge.io/node'],n.name);
  }
  const cpp=computes.find(o=>o.metadata.name==='cpp-runner--node-b');assert.equal(cpp.spec.replicas,4);
+ for(const n of config().nodes)for(const base of ['sql-postgres','sql-mysql']){
+  const d=computes.find(o=>o.metadata.name===workloadName(base,n.name));
+  assert.ok(d);assert.deepEqual(onlyNode(d),[n.name]);assert.equal(d.spec.replicas,1);
+ }
+ for(const name of ['sql-postgres','sql-mysql']){
+  const service=all(m).find(o=>o.kind==='Service'&&o.metadata.name===name);
+  assert.equal(service.spec.internalTrafficPolicy,'Local',name);
+  assert.equal(service.spec.trafficDistribution,undefined,name);
+ }
  const pool=m.apps.find(o=>o.kind==='Service'&&o.metadata.name==='cpp-runner-pool');
  assert.equal(pool.spec.clusterIP,'None');assert.deepEqual(pool.spec.selector,{app:'cpp-runner'});
  for(const o of computes.filter(o=>o.metadata.name.startsWith('execution-worker--'))){

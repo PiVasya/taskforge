@@ -264,6 +264,7 @@ func TestPoolLRUAndInFlightRetirementFence(t *testing.T) {
 	_ = l.Release()
 	second := v
 	second.MaterializationKey = textHash("second")
+	second.Seed = map[string][]map[string]any{}
 	l, e = p.Acquire(context.Background(), a, second)
 	if e != nil {
 		t.Fatal(e)
@@ -290,6 +291,38 @@ func TestPoolIdleShrinkAndGoldenGC(t *testing.T) {
 	eventually(t, func() bool { return p.Stats()["ready"] > 0 })
 	eventually(t, func() bool { return p.Stats()["materializations"] == 0 })
 	eventually(t, func() bool { a.mu.Lock(); defer a.mu.Unlock(); return len(a.live) == 0 && a.drops > 0 })
+}
+func TestPoolAliasesSharePhysicalDataset(t *testing.T) {
+	a := &fakeAdapter{}
+	p, v := fakePool(t, a, nil)
+	if e := p.Warm(context.Background(), a, v); e != nil {
+		t.Fatal(e)
+	}
+	alias := v
+	alias.MaterializationKey = textHash("historical-alias-materialization")
+	alias.DatasetHash = textHash("historical-alias-dataset")
+	alias.ArtifactKey = textHash("historical-alias-artifact")
+	// The same physical dataset on the same runtime must not be materialized
+	// again just because the job carries another certified profile alias.
+	if e := p.Warm(context.Background(), a, alias); e != nil {
+		t.Fatal(e)
+	}
+	a.mu.Lock()
+	prepares := a.prepares
+	a.mu.Unlock()
+	if prepares != 1 {
+		t.Fatalf("alias forced a duplicate materialization: %d", prepares)
+	}
+	if p.Stats()["materializations"] != 1 {
+		t.Fatalf("alias split the dataset cache: %+v", p.Stats())
+	}
+	l, e := p.Acquire(context.Background(), a, alias)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = l.Release(); e != nil {
+		t.Fatal(e)
+	}
 }
 func TestPoolReadyLeaseDoesNotWaitForRefill(t *testing.T) {
 	a := &fakeAdapter{}

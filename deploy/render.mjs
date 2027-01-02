@@ -14,6 +14,10 @@ import {buildLocalManifests,localImageNames,LOCAL_NAMESPACE,LOCAL_IMAGE_PREFIX,
 const member='taskforge.io/member', owner='taskforge.io/node', workload='taskforge.io/workload';
 const apiNames=new Set(DATABASE_SERVICES.map(s=>s.name));
 const computeNames=new Set(EXECUTION_IMAGES);
+// Disposable SQL sandbox engines are expanded per compute node just like
+// sql-worker, but stay outside the application image matrix: their images are
+// pinned third-party digests from cluster.json sqlImages.
+const sqlEngineNames=new Set(['sql-postgres','sql-mysql']);
 const interactive=new Set(LANGUAGE_RUNNERS.filter(name=>name!=='javascript-runner'));
 const clone=value=>structuredClone(value);
 const dns=value=>typeof value==='string' && /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(value);
@@ -420,7 +424,7 @@ export function buildClusterManifests(config,imageMap){
  files.apps=files.apps.flatMap(obj=>{
   if(obj.kind!=='Deployment')return [obj];
   if(apiNames.has(obj.metadata.name))return [asDaemonSet(obj)];
-  if(computeNames.has(obj.metadata.name))return config.nodes.map(n=>namedCompute(obj,n));
+  if(computeNames.has(obj.metadata.name)||sqlEngineNames.has(obj.metadata.name))return config.nodes.map(n=>namedCompute(obj,n));
   if(obj.metadata.name==='support-bot'){
    const item=clone(obj),pod=podOf(item);
    pod.nodeSelector={...(pod.nodeSelector||{}),[member]:'true','taskforge.io/full-api':'true'};

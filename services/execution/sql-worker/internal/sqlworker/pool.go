@@ -107,12 +107,17 @@ func cachePayload(v Payload) Payload {
 	return Payload{Profile: v.Profile, MaterializationKey: v.MaterializationKey, Definition: v.Definition, Seed: v.Seed, EngineOverrides: v.EngineOverrides}
 }
 func poolIdentity(a EngineAdapter, v Payload) (string, string, error) {
-	if !hashRE.MatchString(v.MaterializationKey) || v.Profile.Engine != a.Engine() {
+	if !hashRE.MatchString(v.MaterializationKey) || v.Profile.Engine != a.Engine() || !hashRE.MatchString(v.Profile.Fingerprint) {
 		return "", "", Unavailable("Invalid pool materialization identity.")
 	}
 	// Recheck the contents even when an upstream caller supplied an existing key.
+	// The cache is keyed by the physical dataset content and the runtime that
+	// actually executes it, not by the historical alias fingerprint that arrived
+	// in the job. Compatible profile aliases describe the same execution contract
+	// and must share one materialization and one ready-sandbox pool instead of
+	// rebuilding the same dataset once per alias.
 	hash, e := ContentHash(map[string]any{"definition": v.Definition, "seed": v.Seed, "engineOverrides": v.EngineOverrides, "profile": v.Profile.Fingerprint})
-	return a.Engine() + ":" + v.Profile.Fingerprint + ":" + v.MaterializationKey, hash, e
+	return a.Engine() + ":" + v.Profile.Fingerprint + ":" + hash, hash, e
 }
 func (p *Pool) target(e *poolEntry, now time.Time) int {
 	if now.Sub(e.lastUsed) > p.options.IdleReady {

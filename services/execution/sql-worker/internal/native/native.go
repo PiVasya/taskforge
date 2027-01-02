@@ -179,10 +179,11 @@ func Open(cfg Config) (s *Session, err error) {
 		if s.my == nil || C.mysql_errno(s.my) != 0 {
 			return nil, &Error{Engine: cfg.Engine, Code: "2002", Message: "Cannot connect to the dedicated database."}
 		}
-		for _, sql := range []string{"SET SESSION sql_mode='STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,ERROR_FOR_DIVISION_BY_ZERO,NO_ZERO_DATE,NO_ZERO_IN_DATE,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES'", "SET time_zone='+00:00'", "SET autocommit=1"} {
-			if _, err = s.Query(context.Background(), sql, 4096, 4<<20); err != nil {
-				return nil, err
-			}
+		// MySQL accepts several assignments in one SET statement. Issuing the three
+		// session settings together avoids three round trips on every connection,
+		// which matters when the worker and the sandbox engine are on different nodes.
+		if _, err = s.Query(context.Background(), "SET SESSION sql_mode='STRICT_ALL_TABLES,ONLY_FULL_GROUP_BY,ERROR_FOR_DIVISION_BY_ZERO,NO_ZERO_DATE,NO_ZERO_IN_DATE,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES', time_zone='+00:00', autocommit=1", 4096, 4<<20); err != nil {
+			return nil, err
 		}
 	case "sqlite":
 		path, f := cstring(cfg.Path)

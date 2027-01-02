@@ -141,7 +141,10 @@ function supportBotWorkload(){
 function sqlProvider(engine,image){
  const pg=engine==='postgres', name=pg?'sql-postgres':'sql-mysql', port=pg?5432:3306;
  const args=pg?['-c','shared_buffers=64MB','-c','max_connections=32','-c','fsync=off','-c','full_page_writes=off','-c','log_min_error_statement=panic','-c','log_error_verbosity=terse']:
-  ['--innodb-buffer-pool-size=134217728','--innodb-redo-log-capacity=67108864','--performance-schema=OFF','--skip-log-bin','--mysqlx=OFF','--local-infile=OFF','--secure-file-priv=NULL','--max-connections=32'];
+  // These are disposable sandbox engines, not durable databases. Keep the
+  // disposable-runtime tuning from the compose stack: no per-commit fsync and
+  // no binlog, so dataset materialization does not turn into a disk stall.
+  ['--innodb-buffer-pool-size=134217728','--innodb-redo-log-capacity=67108864','--innodb-flush-log-at-trx-commit=0','--performance-schema=OFF','--skip-log-bin','--mysqlx=OFF','--local-infile=OFF','--secure-file-priv=NULL','--max-connections=32'];
  const env=[envSecret('SQL_SANDBOX_MARKER','SQL_SANDBOX_MARKER','taskforge-sql-secrets'),
   ...(pg?[{name:'POSTGRES_USER',value:'postgres'},envSecret('POSTGRES_PASSWORD','SQL_POSTGRES_PASSWORD','taskforge-sql-secrets')]:
    [{name:'MYSQL_ROOT_HOST',value:'%'},envSecret('MYSQL_ROOT_PASSWORD','SQL_MYSQL_PASSWORD','taskforge-sql-secrets')])];
@@ -155,7 +158,10 @@ function sqlProvider(engine,image){
  c.securityContext={runAsUser:0,runAsGroup:0,allowPrivilegeEscalation:false,readOnlyRootFilesystem:true,
   capabilities:{drop:['ALL'],add:['CHOWN','DAC_OVERRIDE','FOWNER','SETGID','SETUID']},seccompProfile:{type:'RuntimeDefault'}};
  c.resources={requests:{cpu:'50m',memory:'128Mi','ephemeral-storage':'64Mi'},limits:{cpu:'1',memory:pg?'768Mi':'1Gi','ephemeral-storage':'1Gi'}};
- pod.volumes=[{name:'data',emptyDir:{sizeLimit:pg?'384Mi':'512Mi'}},{name:'socket',emptyDir:{sizeLimit:'8Mi'}},
+ // Sandbox data is rebuilt from immutable datasets and must never be persisted
+ // or fsynced to node storage. A memory-backed emptyDir matches the old tmpfs
+ // runtime and removes the disk I/O cost of constant CREATE/DROP DATABASE churn.
+ pod.volumes=[{name:'data',emptyDir:{medium:'Memory',sizeLimit:pg?'384Mi':'512Mi'}},{name:'socket',emptyDir:{sizeLimit:'8Mi'}},
   {name:'tmp',emptyDir:{sizeLimit:'32Mi'}},{name:'init',configMap:{name:`${name}-init`,defaultMode:365}}];
  c.volumeMounts=[{name:'data',mountPath:pg?'/var/lib/postgresql':'/var/lib/mysql'},
   {name:'socket',mountPath:pg?'/var/run/postgresql':'/var/run/mysqld'},
@@ -165,7 +171,12 @@ function sqlProvider(engine,image){
  c.startupProbe={exec:{command:['sh','-ec',probe]},periodSeconds:5,timeoutSeconds:4,failureThreshold:100};
  c.readinessProbe={exec:{command:['sh','-ec',probe]},periodSeconds:10,timeoutSeconds:4};
  const source=fs.readFileSync(new URL(`../../infrastructure/sql/${engine}-init/10-sandbox-guard.sh`,import.meta.url),'utf8');
- return [configMap(`${name}-init`,{'10-sandbox-guard.sh':source}),d,svc(name,port)];
+ const service=svc(name,port);
+ // One disposable engine per compute node. Local is a hard routing boundary,
+ // not a preference: a sql-worker must never be sent to a sandbox engine on
+ // another node through the shared ClusterIP.
+ service.spec.internalTrafficPolicy='Local';
+ return [configMap(`${name}-init`,{'10-sandbox-guard.sh':source}),d,service];
 }
 function sqlWorker(){
  const d=dep('sql-worker',execImage('sql-worker'),8081,{local:true,memory:'768Mi',ready:'/ready'});
@@ -181,7 +192,7 @@ function sqlWorker(){
  c.startupProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4,failureThreshold:100};
  c.readinessProbe={httpGet:{path:'/ready',port:'http'},periodSeconds:5,timeoutSeconds:4};
  c.livenessProbe={httpGet:{path:'/health',port:'http'},periodSeconds:15,timeoutSeconds:3,failureThreshold:4};
- c.env=[{name:'TASKFORGE_DEBUG_LOGS',value:'1'},{name:'TASKFORGE_NODE_ID',valueFrom:{fieldRef:{fieldPath:'metadata.uid'}}},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'2'},{name:'SQL_REQUIRE_ALL_ENGINES',value:'1'},
+ c.env=[{name:'TASKFORGE_DEBUG_LOGS',value:'1'},{name:'TASKFORGE_NODE_ID',valueFrom:{fieldRef:{fieldPath:'metadata.uid'}}},{name:'SQL_CONCURRENCY',value:'1'},{name:'SQL_POOL_MAX_READY',value:'4'},{name:'SQL_POOL_IDLE_READY_SECONDS',value:'300'},{name:'SQL_REQUIRE_ALL_ENGINES',value:'1'},
   {name:'TASKS_API_URL',value:'http://tasks-api:8080'},{name:'EXECUTION_API_URL',value:'http://execution-api:8080'},
   {name:'RABBITMQ_HOST',value:'rabbitmq'},{name:'RABBITMQ_USER',value:'taskforge'},
   envSecret('TASKFORGE_INTERNAL_KEY','InternalApi__Key'),envSecret('RABBITMQ_PASSWORD','RABBITMQ_PASSWORD')];
@@ -689,7 +700,10 @@ export function buildLocalManifests(profile='core',apiAccess=null,sqlImages=SQL_
    {name:'EnergyRedis__Node',value:node},envSecret('EnergyRedis__Password','REDIS_PASSWORD'));
  }
  if(profile==='all-api'){
-  infra.push(...sqlProvider('postgres',sqlImages.postgres),...sqlProvider('mysql',sqlImages.mysql));
+  // SQL sandbox engines are per-node compute workloads next to sql-worker,
+  // not singleton infra pinned to storageNode: the chatty sandbox protocol
+  // (materialization, execution, schema inspection) stays on the same node.
+  apps.push(...sqlProvider('postgres',sqlImages.postgres),...sqlProvider('mysql',sqlImages.mysql));
   apps.push(...supportBotWorkload());
   apps.push(...isolatedRuntime('code-analyzer',{uid:1000,analyzer:true}),
    ...LANGUAGE_RUNNERS.flatMap(name=>isolatedRuntime(name,{signed:true,interactive:name!=='javascript-runner',memory:name==='pascal-runner'?'1536Mi':'1Gi'})),

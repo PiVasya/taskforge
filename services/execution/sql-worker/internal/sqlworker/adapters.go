@@ -416,11 +416,30 @@ func (a *ServerAdapter) withAdminStage(ctx context.Context, database, stage stri
 	}
 	// Guard EVERY administrative batch, not just startup: a restarted endpoint must
 	// never redirect orphan cleanup at a different, non-sandbox database server.
+	const guardQuery = "SELECT token FROM taskforge_sql_guard.runtime WHERE singleton=1"
+	// MySQL resolves taskforge_sql_guard.runtime cross-database, so one admin
+	// session covers the whole batch instead of connecting twice (TCP/auth plus
+	// the guard query) just to switch databases.
+	if a.Engine() == "mysql" {
+		c, e := a.admin(database)
+		if e != nil {
+			return e
+		}
+		defer c.Close()
+		marker, e := readScalar(ctx, c, guardQuery)
+		if e != nil || subtle.ConstantTimeCompare([]byte(marker), []byte(a.config.Marker)) != 1 {
+			return Unavailable("Refusing engine administration: dedicated SQL sandbox marker is absent or mismatched.")
+		}
+		return f(c)
+	}
+	// PostgreSQL cannot query across databases: the guard table lives in the
+	// maintenance ("postgres") database, so the marker is checked on that
+	// connection before opening the target database connection.
 	root, e := a.admin("")
 	if e != nil {
 		return e
 	}
-	marker, e := readScalar(ctx, root, "SELECT token FROM taskforge_sql_guard.runtime WHERE singleton=1")
+	marker, e := readScalar(ctx, root, guardQuery)
 	if e != nil || subtle.ConstantTimeCompare([]byte(marker), []byte(a.config.Marker)) != 1 {
 		root.Close()
 		return Unavailable("Refusing engine administration: dedicated SQL sandbox marker is absent or mismatched.")

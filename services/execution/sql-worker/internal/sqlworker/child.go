@@ -230,11 +230,11 @@ func ExecuteChild(req ChildRequest) (out Snapshot) {
 			return
 		}
 	} else if req.Engine == "mysql" {
-		for _, sql := range []string{fmt.Sprintf("SET SESSION max_execution_time=%d", req.Limits.TimeoutMS), "SET SESSION tmp_table_size=16777216", "SET SESSION max_heap_table_size=16777216", "SET SESSION cte_max_recursion_depth=1000"} {
-			if _, e = s.Meta(sql); e != nil {
-				snapshotFailure(&out, setupFailure(e))
-				return
-			}
+		// One SET statement carries all session limits; four separate round trips
+		// here could consume a large part of the bounded setup budget remotely.
+		if _, e = s.Meta(fmt.Sprintf("SET SESSION max_execution_time=%d, tmp_table_size=16777216, max_heap_table_size=16777216, cte_max_recursion_depth=1000", req.Limits.TimeoutMS)); e != nil {
+			snapshotFailure(&out, setupFailure(e))
+			return
 		}
 	}
 	// There is deliberately no environment switch that bypasses this boundary.
