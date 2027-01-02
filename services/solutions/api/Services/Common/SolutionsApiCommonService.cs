@@ -238,7 +238,7 @@ internal static class SolutionsApiCommonService
         }
 
         var taskCapacity = System.Math.Clamp(cfg.GetValue("Quotas:Tasks:Capacity", 10), 1, 1000);
-        var taskSeconds = System.Math.Clamp(cfg.GetValue("Quotas:Tasks:RefillSeconds", 90), 1, 86400);
+        var taskSeconds = System.Math.Clamp(cfg.GetValue("Quotas:Tasks:RefillSeconds", 30), 1, 86400);
         return (taskCapacity, TimeSpan.FromSeconds(taskSeconds));
     }
 
